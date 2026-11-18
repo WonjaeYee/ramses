@@ -616,7 +616,7 @@ contains
         if (.not. allocated(rtg_warm)) call rtg_allocate()
         ic = dinfo%icell
         if (ic < 1 .or. ic > nvector) ic = nvector + 1
-        predict = rtg_predict_tol > 0d0 .and. ic <= nvector .and. .not. rtg_lattice
+        predict = rtg_predict_tol > 0d0 .and. ic <= nvector
         do ii = 1, dinfo%ndust
             paths(ii) = -1
             co%Dmode(ii) = 0
@@ -669,19 +669,20 @@ contains
                         rtg_Zguess(ii) = zz
                     end if
                     if (rtg_lattice) then
-                        ! the lattice closure LG5 (no warm window, no predictions): its Coulomb factors
+                        ! the lattice closure LG5 (no warm window; predictions from its anchor): its Coulomb factors
                         ! (Dmode 2), or the Gaussian ones for a wide P(Z) whose tail does not carry them
                         lg_zg = rtg_Zguess(ii)
                         if (st%valid) lg_zg = st%Zstar
                         call rtgroups_solve_lg(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, n_Hp, n_Hep, n_Hepp, &
                                                dinfo%G0_background, lg_zg, RTG_DLNT, &
                                                merge(RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, dust_ion_recombination), rr, &
-                                               lg_D, lg_dg, with_D=Coulomb_precompute .and. dustbins_props(ii)%need_coulomb)
+                                               lg_D, lg_dg, with_D=Coulomb_precompute .and. dustbins_props(ii)%need_coulomb, &
+                                               st=st, sens=predict)
                         st%valid = .true.
                         st%discrete = rr%discrete
                         st%Zstar = rr%Zstar
                         st%Zsigma = rr%Zsigma
-                        st%anchored = .false.
+                        if (.not. predict) st%anchored = .false.
                         st%Dratio = 1d0
                         st%Dabs = .false.
                         if (.not. lg_dg .and. Coulomb_precompute .and. dustbins_props(ii)%need_coulomb) then
