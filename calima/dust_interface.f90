@@ -586,7 +586,7 @@ contains
     subroutine charge_rtgroups(dinfo, G0_total, Tk, ne, nElement, xelem_ions, Np, co)
         ! charging_model = 'WDB06rt' with the cell's RT photons
         use dust_charging, only: rtgroups_solve_bin, rtgroups_refine_alpha, rtgroups_uniform_lookup, &
-                                 rtgroups_predict, rtgroups_coulomb_ratio, isrf_lookup, isrf_have
+                                 rtgroups_predict, rtgroups_coulomb_ratio, isrf_lookup, isrf_have, rtgroups_solve_lg
         implicit none
         class(DustChemistryInfo), intent(inout) :: dinfo
         real(dp), intent(in) :: G0_total, Tk, ne
@@ -601,7 +601,8 @@ contains
         integer, dimension(1:ndust) :: paths
         real(dp) :: rate(RTG_NRI, 1:ndust), tot(RTG_NRI)
         integer :: ii
-        logical :: no_local, predict, ok
+        logical :: no_local, predict, ok, lg_dg
+        real(dp) :: lg_D(ISRF_ND), lg_zg
 
         co%has_pe = .true.
         co%has_alpha = .true.
@@ -615,7 +616,7 @@ contains
         if (.not. allocated(rtg_warm)) call rtg_allocate()
         ic = dinfo%icell
         if (ic < 1 .or. ic > nvector) ic = nvector + 1
-        predict = rtg_predict_tol > 0d0 .and. ic <= nvector
+        predict = rtg_predict_tol > 0d0 .and. ic <= nvector .and. .not. rtg_lattice
         do ii = 1, dinfo%ndust
             paths(ii) = -1
             co%Dmode(ii) = 0
@@ -667,7 +668,27 @@ contains
                         call isrf_lookup(ii, G0_total, Tk, ne, zz, ss, gg, ll, Dj_guess)
                         rtg_Zguess(ii) = zz
                     end if
-                    if (Coulomb_precompute .and. dustbins_props(ii)%need_coulomb) then
+                    if (rtg_lattice) then
+                        ! the lattice closure LG5 (no warm window, no predictions): its Coulomb factors
+                        ! (Dmode 2), or the Gaussian ones for a wide P(Z) whose tail does not carry them
+                        lg_zg = rtg_Zguess(ii)
+                        if (st%valid) lg_zg = st%Zstar
+                        call rtgroups_solve_lg(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, n_Hp, n_Hep, n_Hepp, &
+                                               dinfo%G0_background, lg_zg, RTG_DLNT, &
+                                               merge(RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, dust_ion_recombination), rr, &
+                                               lg_D, lg_dg, with_D=Coulomb_precompute .and. dustbins_props(ii)%need_coulomb)
+                        st%valid = .true.
+                        st%discrete = rr%discrete
+                        st%Zstar = rr%Zstar
+                        st%Zsigma = rr%Zsigma
+                        st%anchored = .false.
+                        st%Dratio = 1d0
+                        st%Dabs = .false.
+                        if (.not. lg_dg .and. Coulomb_precompute .and. dustbins_props(ii)%need_coulomb) then
+                            st%Dratio = lg_D
+                            st%Dabs = .true.
+                        end if
+                    else if (Coulomb_precompute .and. dustbins_props(ii)%need_coulomb) then
                         ! narrow P(Z): its exact Coulomb factors over the Gaussian ones (kept for the
                         ! predictions from this solve), from the solve's window; a wide one is close to its
                         ! Gaussian (1). Only for the bins whose Coulomb factors a process reads (need_coulomb)
