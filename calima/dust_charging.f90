@@ -2268,60 +2268,64 @@ module dust_charging
         dn = rate_down(cell, je, sticking(cell, Z), ptr)
     end subroutine ud_int
 
-    subroutine tail_sums(cell, m, sl, n, kw, gw, lnPm, want_a, want_d, used, alpha, Dm)
-        ! The grain-assisted recombination alpha_i and the Coulomb factors D_j of a P(Z) whose tail toward Z = 0
-        ! carries them (charge_lg5_20261118). On a positive grain alpha and D(+j) come from P(Z) near and below
-        ! Z = 0, where g = ln Up(Z) - ln Down(Z + 1) bends at the kink of the Coulomb factors, and a closure that
-        ! continues g from the window (linearly, or as a Gaussian) puts far too much P there: D(+1) too large by
-        ! up to e^6. (On a negative grain the Gaussian D(-1) is accurate, 5e-3: not modelled.)
+    subroutine tail_sums(cell, m, sl, n, kw, gw, lnPm, zmean, want_a, want_d, used, alpha, Dm)
+        ! The grain-assisted recombination alpha_i and the Coulomb factors D_j of a positive grain's P(Z) whose tail
+        ! toward Z = 0 carries them (charge_lg5_20261118). alpha and D(+j) come from P(Z) near and below Z = 0, where
+        ! g = ln Up(Z) - ln Down(Z + 1) bends at the kink of the Coulomb factors, and a closure that continues g from
+        ! the window (linearly, or as a Gaussian) puts far too much P there: D(+1) too large by up to e^6. (On a
+        ! negative grain the Gaussian D(-1) is accurate, 5e-3: not modelled.)
         !   m: the mode of P(Z); sl: its central width; kw(1:n), gw: g on the window charges (consecutive);
-        !   lnPm: ln P(m) of the closure (normalised).
-        ! The tail is used if, with g continued linearly from the window's lower edge, the alpha or D(+1)
-        ! integrand at Z = 1 .. -2 comes within e^-TAIL_CUT of its maximum on the window. Then g is also
-        ! taken at the kink charges -2 .. 1 and at two charges between them and the window (ud_int), PCHIP between
-        ! the nodes, linear beyond them, and P(Z) = P(m) exp(cumulative g) from m; alpha_i and D(+j) summed from
-        ! Z = -6 up until their (log-concave) terms are past their peak and below e^-TAIL_STOP of the sums. Only
-        ! those are set (D floored at 1e-10): D(-1) is the caller's. used = .false.: alpha and Dm untouched.
+        !   lnPm, zmean: ln P(m) (normalised) and <Z> of the closure.
+        ! The tail is used if, with g continued linearly from the window's lower edge, the alpha or D(+1) integrand
+        ! at Z = 1, 0, -2 comes within e^-TAIL_CUT of its value on the window (at its lowest charges and the mode).
+        ! Then g is also taken at the kink charges -2 .. 1 and at two charges between them and the window (ud_int),
+        ! PCHIP between the nodes, linear beyond them; ln P(lo) - ln P(m) is minus the sum of that g over lo .. m-1,
+        ! in closed form on each piece (the sums of a cubic over the integers), and P(Z) = P(m) exp(...) is carried
+        ! up from lo = -6 charge by charge only as far as the sums go: alpha_i (case-A thresholds) and D(+j) until
+        ! their terms are past their peak (the integrands are log-concave) and below e^-TAIL_STOP of their sums;
+        ! D(-1) = 1 + C1 <Z> plus its exact difference from that on Z <= 0. D floored at 1e-10. used = .false.:
+        ! alpha and Dm untouched.
         implicit none
         type(CellState), intent(in) :: cell
         integer, intent(in) :: m, n
         integer, intent(in) :: kw(n)
-        real(dp), intent(in) :: sl, gw(n), lnPm
+        real(dp), intent(in) :: sl, gw(n), lnPm, zmean
         logical, intent(in) :: want_a, want_d
         logical, intent(out) :: used
         real(dp), intent(inout) :: alpha(RTG_NRI), Dm(ISRF_ND)
-        real(dp), parameter :: TAIL_CUT = 25d0, TAIL_STOP = 30d0
+        real(dp), parameter :: TAIL_CUT = 25d0, TAIL_STOP = 20d0
         integer, parameter :: NNODE = 2*MAX_DISCRETE_STATES + 8
-        real(dp) :: C1, sq, lpw(0:n), peak, sl_e, lpt, xn(NNODE), yn(NNODE), dk(NNODE), x, p, hh, ww, gq, s0, s1
-        real(dp) :: w1, w2, uc(-2:3), dc(-2:3), al(RTG_NRI), dd(ISRF_ND), zthmax, q1, qk, A, ta, td, ef
-        real(dp) :: tap, tdp
-        logical :: hc(-2:3)
-        integer :: klo, khi, i, j, q, k, nn, zt, dz, lo, hi, kq, iseg, a0, b0
-        logical :: pos, dup
-        real(dp), allocatable :: lp(:)
+        real(dp) :: C1, sq, lpw(0:n), peak, sl_e, lpt, xn(NNODE), yn(NNODE), dk(NNODE), x, p, gq, s0, s1
+        real(dp) :: w1, w2, uc(-2:3), dc(-2:3), al(RTG_NRI), dd(ISRF_ND), q1, qk, A, ta, td, ef, lp, sa, cr, f
+        real(dp) :: tap, tdp, est
+        logical :: hc(-2:3), adone
+        integer :: klo, khi, i, j, q, k, nn, zt, dz, lo, hi, kq, iseg, a0, b0, ord(RTG_NRI), jp
+        logical :: dup
         used = .false.
         if (.not. (want_a .or. want_d) .or. n < 2) return
         klo = rtg(cell%bin)%iZmin
         khi = nint(rtg(cell%bin)%Zmax)
-        pos = m >= 1 .and. kw(1) >= -1
-        if (.not. pos) return
+        if (.not. (m >= 1 .and. kw(1) >= -1)) return
         C1 = RTG_ESTATC**2/(RTG_KB*cell%T*rtg(cell%bin)%a)
         sq = sqrt(RTG_PI*C1/2d0)
         lpw(0) = 0d0
         do i = 1, n
             lpw(i) = lpw(i-1) + gw(i)
         end do
-        peak = -huge(1d0)
-        do i = 0, n
-            peak = max(peak, lpw(i) + lnw(kw(1) + i))
-        end do
+        ! the integrand on the window: P rises to the mode while the weights fall, so its maximum is at the lowest
+        ! charges or the mode
+        peak = max(lpw(0) + lnw(kw(1)), lpw(1) + lnw(kw(1) + 1), lpw(m - kw(1)) + lnw(m))
         sl_e = gw(2) - gw(1)
         if (.not. (sl_e < 0d0)) sl_e = -1d0/max(sl*sl, 1d-12)
         do zt = 1, -2, -1
+            if (zt == -1) cycle
             if (zt >= kw(1) .or. zt < klo) cycle
             dz = kw(1) - zt
             lpt = -(dble(dz)*gw(1) - sl_e*dble(dz)*dble(dz + 1)/2d0)
-            if (lpt + lnw(zt) > peak - TAIL_CUT) used = .true.
+            if (lpt + lnw(zt) > peak - TAIL_CUT) then
+                used = .true.
+                exit
+            end if
         end do
         if (.not. used) return
         ! the nodes of g: the window, the kink charges -2 .. 1, two between them and the window
@@ -2380,74 +2384,95 @@ module dust_charging
                 dk(i) = 0d0
             end if
         end do
-        ! ln P(Z) - ln P(m) on lo .. hi from the model of g
-        lo = max(klo, -6)
-        hi = min(khi, m + ceiling(8d0*sl + 5d0))
-        lo = min(lo, kw(1), m)
-        hi = max(hi, kw(n) + 1, m)
-        allocate(lp(lo:hi))
-        lp(m) = 0d0
-        iseg = nn - 1
-        do k = m - 1, lo, -1
-            lp(k) = lp(k + 1) - gmod(k)
+        ! P(Z) carried up from lo; ln P(lo) - ln P(m) in closed form
+        lo = min(max(klo, -6), kw(1))
+        hi = max(min(khi, m + ceiling(8d0*sl + 5d0)), kw(n) + 1)
+        lp = -gsum(lo, m - 1)
+        ! the ions by their thresholds: alpha_i is the running sum when Z passes Zth_i
+        do j = 1, RTG_NRI
+            ord(j) = j
         end do
-        zthmax = maxval(rtg(cell%bin)%Zth)
+        do i = 2, RTG_NRI
+            jp = ord(i)
+            j = i - 1
+            do while (j >= 1)
+                if (rtg(cell%bin)%Zth(ord(j)) <= rtg(cell%bin)%Zth(jp)) exit
+                ord(j+1) = ord(j)
+                j = j - 1
+            end do
+            ord(j+1) = jp
+        end do
+        jp = 1
+        adone = .not. want_a
+        al = 0d0
+        sa = 0d0
+        dd = 0d0
+        cr = 0d0
+        tap = 0d0
+        tdp = 0d0
         q1 = 0d0
         if (C1 < 745d0) q1 = exp(-C1)
-        if (pos) then
-            ! alpha and D(+j) up from lo, the terms of D(+1) and alpha_H as the stop
-            al = 0d0
-            dd = 0d0
-            qk = 1d0
-            tap = 0d0
-            tdp = 0d0
-            iseg = 1
-            do k = lo, hi
-                if (k > m) lp(k) = lp(k - 1) + gmod(k - 1)      ! above the mode: only as far as the sums go
-                ef = lp(k) + lnPm
-                if (ef < -745d0) cycle
-                p = exp(ef)
-                ta = 0d0
-                if (want_a .and. dble(k) <= zthmax) then
-                    A = cell%geoA*ds87_J_int(cell, dble(k), abs(k), 1d0, cell%tau_ion(1))
-                    ta = p*A
-                    do j = 1, RTG_NRI
-                        if (dble(k) <= rtg(cell%bin)%Zth(j)) al(j) = al(j) + ta
-                    end do
-                end if
-                td = 0d0
-                if (want_d) then
-                    if (k > 0) then
-                        qk = q1**k
-                        td = p*qk
-                        dd(2) = dd(2) + td
-                        dd(3) = dd(3) + p*qk*qk
-                        dd(4) = dd(4) + p*qk*qk*qk
-                    else
-                        if (k == 0) then
-                            dd(2) = dd(2) + p*(1d0 + sq)
-                            dd(3) = dd(3) + p*(1d0 + 2d0*sq)
-                            dd(4) = dd(4) + p*(1d0 + 3d0*sq)
-                        else
-                            dd(2) = dd(2) + p*(1d0 - dble(k)*C1)
-                            dd(3) = dd(3) + p*(1d0 - 2d0*dble(k)*C1)
-                            dd(4) = dd(4) + p*(1d0 - 3d0*dble(k)*C1)
-                        end if
-                    end if
-                end if
-                ! the integrands are unimodal (log-concave): past their peak and below e^-TAIL_STOP of their sums,
-                ! the rest is negligible
+        iseg = 1
+        do k = lo, hi
+            if (k > lo) lp = lp + gmod(k - 1)
+            ef = lp + lnPm
+            if (.not. adone) then
+                do while (jp <= RTG_NRI)
+                    if (dble(k) <= rtg(cell%bin)%Zth(ord(jp))) exit
+                    al(ord(jp)) = sa
+                    jp = jp + 1
+                end do
+                if (jp > RTG_NRI) adone = .true.
+            end if
+            if (ef < -745d0) cycle
+            p = exp(ef)
+            ta = 0d0
+            if (.not. adone) then
+                A = cell%geoA*ds87_J_int(cell, dble(k), abs(k), 1d0, cell%tau_ion(1))
+                ta = p*A
+                sa = sa + ta
+            end if
+            td = 0d0
+            if (want_d) then
                 if (k > 0) then
-                    if ((.not. want_a .or. dble(k) > zthmax .or. (ta < tap .and. ta <= exp(-TAIL_STOP)*al(1))) .and. &
-                        (.not. want_d .or. (td < tdp .and. td <= exp(-TAIL_STOP)*dd(2)))) exit
+                    qk = q1**k
+                    td = p*qk
+                    dd(2) = dd(2) + td
+                    dd(3) = dd(3) + td*qk
+                    dd(4) = dd(4) + td*qk*qk
+                else if (k == 0) then
+                    dd(2) = dd(2) + p*(1d0 + sq)
+                    dd(3) = dd(3) + p*(1d0 + 2d0*sq)
+                    dd(4) = dd(4) + p*(1d0 + 3d0*sq)
+                    cr = cr + p*sq                                    ! D(-1): 1 + sq against 1 + 0 C1
+                else
+                    dd(2) = dd(2) + p*(1d0 - dble(k)*C1)
+                    dd(3) = dd(3) + p*(1d0 - 2d0*dble(k)*C1)
+                    dd(4) = dd(4) + p*(1d0 - 3d0*dble(k)*C1)
+                    f = 0d0
+                    if (dble(k)*C1 > -745d0) f = exp(dble(k)*C1)        ! electrons repelled
+                    cr = cr + p*(f - (1d0 + dble(k)*C1))
                 end if
-                tap = ta
-                tdp = td
+            end if
+            ! past the peak and below e^-TAIL_STOP of the sums: the rest is negligible
+            if (k > 0) then
+                if ((adone .or. (ta < tap .and. ta <= exp(-TAIL_STOP)*sa)) .and. &
+                    (.not. want_d .or. (td < tdp .and. td <= exp(-TAIL_STOP)*dd(2)))) exit
+            end if
+            tap = ta
+            tdp = td
+        end do
+        if (want_a) then
+            do while (jp <= RTG_NRI)
+                al(ord(jp)) = sa
+                jp = jp + 1
             end do
-            if (want_a) alpha = al/sqrt(RI_MASS)
-            if (want_d) Dm(2:ISRF_ND) = max(dd(2:ISRF_ND), 1d-10)
+            alpha = al/sqrt(RI_MASS)
         end if
-        deallocate(lp)
+        if (want_d) then
+            dd(1) = 1d0 + C1*zmean + cr
+            Dm = max(dd, 1d-10)
+        end if
     contains
         real(dp) function lnw(kz)
             ! the steepest wanted integrand weight at charge kz (ln): alpha's capture rate, D(+1)
@@ -2467,10 +2492,9 @@ module dust_charging
             end if
         end function lnw
         real(dp) function gmod(kz)
-            ! the model of g at charge kz: the node's value, PCHIP between nodes, linear beyond (iseg: the last
-            ! segment, walked from)
+            ! the model of g at charge kz: the node's value, PCHIP between nodes, linear beyond (iseg: walked from)
             integer, intent(in) :: kz
-            real(dp) :: xx
+            real(dp) :: xx, hh, ww
             xx = dble(kz)
             if (xx <= xn(1)) then
                 gmod = yn(1) + dk(1)*(xx - xn(1))
@@ -2490,6 +2514,54 @@ module dust_charging
                        + (-2d0*ww**3 + 3d0*ww**2)*yn(iseg + 1) + (ww**3 - ww**2)*hh*dk(iseg + 1)
             end if
         end function gmod
+        real(dp) function gsum(ka, kb)
+            ! sum of gmod over the integers ka .. kb, in closed form on each piece: the linear continuations beyond
+            ! the end nodes (arithmetic series) and each PCHIP cubic (sums of t^p over its integers t = k - x_i)
+            integer, intent(in) :: ka, kb
+            integer :: i0, ta_, tb_, k1, k2
+            real(dp) :: hh, c0, c1_, c2, c3
+            gsum = 0d0
+            if (kb < ka) return
+            ! below the first node: g = yn(1) + dk(1) (k - xn(1)), k = ka .. min(kb, xn(1) - 1)
+            k2 = min(kb, nint(xn(1)) - 1)
+            if (k2 >= ka) gsum = gsum + dble(k2 - ka + 1)*(yn(1) + dk(1)*(0.5d0*dble(ka + k2) - xn(1)))
+            ! above the last node: k = max(ka, xn(nn)) .. kb
+            k1 = max(ka, nint(xn(nn)))
+            if (kb >= k1) gsum = gsum + dble(kb - k1 + 1)*(yn(nn) + dk(nn)*(0.5d0*dble(k1 + kb) - xn(nn)))
+            ! each piece [x_i, x_{i+1}): its integers in ka .. kb
+            do i0 = 1, nn - 1
+                k1 = max(ka, nint(xn(i0)))
+                k2 = min(kb, nint(xn(i0 + 1)) - 1)
+                if (k2 < k1) cycle
+                hh = xn(i0 + 1) - xn(i0)
+                ! the Hermite cubic in t = k - x_i: c0 + c1 t + c2 t^2 + c3 t^3
+                c0 = yn(i0)
+                c1_ = dk(i0)
+                c2 = (-3d0*yn(i0) - 2d0*hh*dk(i0) + 3d0*yn(i0 + 1) - hh*dk(i0 + 1))/hh**2
+                c3 = (2d0*yn(i0) + hh*dk(i0) - 2d0*yn(i0 + 1) + hh*dk(i0 + 1))/hh**3
+                ta_ = k1 - nint(xn(i0))
+                tb_ = k2 - nint(xn(i0))
+                gsum = gsum + c0*(sp(0, tb_) - sp(0, ta_ - 1)) + c1_*(sp(1, tb_) - sp(1, ta_ - 1)) &
+                       + c2*(sp(2, tb_) - sp(2, ta_ - 1)) + c3*(sp(3, tb_) - sp(3, ta_ - 1))
+            end do
+        end function gsum
+        real(dp) function sp(pw, nt)
+            ! sum_{t=0}^{nt} t^pw (0 for nt < 0)
+            integer, intent(in) :: pw, nt
+            real(dp) :: r
+            r = dble(nt)
+            if (nt < 0) then
+                sp = 0d0
+            else if (pw == 0) then
+                sp = r + 1d0
+            else if (pw == 1) then
+                sp = 0.5d0*r*(r + 1d0)
+            else if (pw == 2) then
+                sp = r*(r + 1d0)*(2d0*r + 1d0)/6d0
+            else
+                sp = (0.5d0*r*(r + 1d0))**2
+            end if
+        end function sp
         real(dp) function gk(kz)
             ! g at a kink charge (-2 .. 1): Up and Down of -2 .. 2, each evaluated once
             integer, intent(in) :: kz
@@ -3193,12 +3265,16 @@ module dust_charging
             r%Zmean = Zs + 0.5d0
             r%Zsigma = sigma
             call heating_cooling(cell, Zs + 0.5d0, r%Gamma, r%Lambda)
-            if (alpha_mode == RTG_ALPHA_GAUSS) then
-                call recomb_gauss(cell, Zs, sigma, lg)
-                r%alpha = exp(lg)
-            end if
-            ! alpha and D from the tail toward Z = 0 where it carries them (tail_sums)
+            ! alpha and D from the tail toward Z = 0 where it carries them (tail_sums), else the Gaussian estimate
             if (alpha_mode == RTG_ALPHA_GAUSS .or. want_cr) call wide_tail()
+            if (alpha_mode == RTG_ALPHA_GAUSS) then
+                if (wtail) then
+                    lg = log(max(r%alpha, RTG_TINY))
+                else
+                    call recomb_gauss(cell, Zs, sigma, lg)
+                    r%alpha = exp(lg)
+                end if
+            end if
             if (want_d) then
                 cell1 = cell
                 call set_cell_T(cell1, T*(1d0 + dlnT))
@@ -3223,11 +3299,11 @@ module dust_charging
             end if
         end subroutine wide_closure
         subroutine wide_tail()
-            ! g on m-2 .. m+1 around the lattice mode m = ceiling(Z*) of the wide P(Z) (ud_int), then tail_sums;
-            ! D(-1): the Gaussian one, as without the tail
+            ! g on m-2 .. m+1 around the lattice mode m = ceiling(Z*) of the wide P(Z) (ud_int), then tail_sums
             integer :: mq, iq, kw4(4)          ! (not t: Fortran would take it for the host's T)
-            real(dp) :: uq(5), dq(5), gq(4), aq(RTG_NRI), lnpm, dgw(-1:3)
+            real(dp) :: uq(5), dq(5), gq(4), aq(RTG_NRI), lnpm
             mq = min(max(ceiling(Zs), nint(rtg(ii)%Zmin) + 2), nint(rtg(ii)%Zmax) - 3)
+            if (mq < 1) return                 ! tail_sums models a positive grain's tail only
             do iq = 1, 5
                 call ud_int(cell, mq - 3 + iq, uq(iq), dq(iq))
             end do
@@ -3239,16 +3315,9 @@ module dust_charging
             Dw = 1d0
             ! the closure: a Gaussian of mean Z* + 1/2 and width sigma; its P at the mode
             lnpm = -0.5d0*((dble(mq) - Zs - 0.5d0)/sigma)**2 - log(sqrt(2d0*RTG_PI)*sigma)
-            call tail_sums(cell, mq, sigma, 4, kw4, gq, lnpm, alpha_mode == RTG_ALPHA_GAUSS, want_cr, wtail, aq, Dw)
-            if (.not. wtail) return
-            if (alpha_mode == RTG_ALPHA_GAUSS) r%alpha = aq
-            if (want_cr) then
-                dgw = 1d0
-                call compute_Coulomb_focusing_ions(ii, T, Zs + 0.5d0, sigma, 3, dgw)
-                do iq = 1, ISRF_ND
-                    if (iq == 1) Dw(iq) = max(dgw(ISRF_DCHARGE(iq)), 1d-10)
-                end do
-            end if
+            call tail_sums(cell, mq, sigma, 4, kw4, gq, lnpm, Zs + 0.5d0, alpha_mode == RTG_ALPHA_GAUSS, want_cr, &
+                           wtail, aq, Dw)
+            if (wtail .and. alpha_mode == RTG_ALPHA_GAUSS) r%alpha = aq
         end subroutine wide_tail
         subroutine discrete_sens()
             ! d ln P(Z): cumulative sums of d ln Up - d ln Down, as the d/d ln T; heating ~ S, cooling and autoionisation ~ N
@@ -3611,16 +3680,16 @@ module dust_charging
                 r%dLambda = (b_lam(k + 1) - b_lam(k))*dmu + (1d0 - fr)*b_dlam(k) + fr*b_dlam(k + 1)
             end if
             dgauss = .true.
-            if (want_a) then
-                call recomb_gauss(cell, r%Zstar, r%Zsigma, lga)
-                r%alpha = exp(lga)
-            end if
             ! the closure's P at the mode: the lattice distribution j g(m) + s j (j - 1)/2, its sum by its Gaussian
             jst = 0.5d0 - gb/sc
             lmx = jst*gb + 0.5d0*sc*jst*(jst - 1d0)
             lnpm_t = -lmx - 0.5d0*log(2d0*RTG_PI/(-sc))
             call lg_tail()
             if (used_t .and. wD) dgauss = .false.
+            if (want_a .and. .not. used_t) then
+                call recomb_gauss(cell, r%Zstar, r%Zsigma, lga)
+                r%alpha = exp(lga)
+            end if
             call clear_ev()
             return
         end if
@@ -3755,7 +3824,7 @@ module dust_charging
                 if (jt >= 0 .and. jt <= nw - 1) then
                     qa = b_A(k0 + jt - b_base)
                 else
-                    qa = exp(max(ln_capture_z1(cell, x), -745d0))
+                    qa = cell%geoA*ds87_J_int(cell, x, abs(k0 + jt), 1d0, cell%tau_ion(1))
                 end if
                 do j = 1, RTG_NRI
                     if (x <= rtg(ii)%Zth(j)) r%alpha(j) = r%alpha(j) + pr(jt)*qa
@@ -3788,24 +3857,17 @@ module dust_charging
         subroutine lg_tail()
             ! alpha and the Coulomb factors from the tail of P(Z) toward Z = 0 where it carries them (tail_sums)
             integer :: kwt(2*MAX_DISCRETE_STATES), q2
-            real(dp) :: at(RTG_NRI), Dt(ISRF_ND), dgw(-1:3)
+            real(dp) :: at(RTG_NRI), Dt(ISRF_ND)
             do q2 = 0, nw - 2
                 kwt(q2 + 1) = k0 + q2
             end do
             at = r%alpha
             Dt = Dcl
-            call tail_sums(cell, m, sl, nw - 1, kwt(1:nw - 1), gg(0:nw - 2), lnpm_t, want_a, wD, used_t, at, Dt)
+            call tail_sums(cell, m, sl, nw - 1, kwt(1:nw - 1), gg(0:nw - 2), lnpm_t, r%Zmean, want_a, wD, used_t, &
+                           at, Dt)
             if (used_t) then
                 if (want_a) r%alpha = at
-                if (wD) then
-                    ! a wide P(Z): D(-1) the Gaussian one, as without the tail; a narrow one keeps its own
-                    if (.not. r%discrete) then
-                        dgw = 1d0
-                        call compute_Coulomb_focusing_ions(ii, T, r%Zmean, r%Zsigma, 3, dgw)
-                        Dt(1) = max(dgw(-1), 1d-10)
-                    end if
-                    Dcl = Dt
-                end if
+                if (wD) Dcl = Dt
             end if
         end subroutine lg_tail
         subroutine need(kq)
