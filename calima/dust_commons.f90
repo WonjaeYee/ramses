@@ -155,6 +155,7 @@ module dust_commons
     real(dp) :: rtg_predict_tol=0.2d0                  ! WDB06rt: first-order prediction from the cell's last full solve while
     real(dp) :: rtg_predict_tol_shape=0.3d0            ! |d ln| of the inputs <= tol and of each group's spectrum shape <= tol_shape
     logical  :: rtg_lattice=.false.                    ! WDB06rt: the lattice closure LG5 of the charge (rtgroups_solve_lg) in place of the root and window
+    logical  :: rtg_wide_moments=.true.                ! WDB06rt, LG5: <Z>, sigma of a wide P(Z) from a model of g (wide_moments), not the Gaussian's
                                                        ! (0: always a full solve)
 
     ! ==== PAH modelling options (read from nml) ====

@@ -43,6 +43,8 @@ module dust_charging
     !    segmented Chebyshev reconstruction of ln P (recomb_fit), for the bins dust_interface
     !    finds important; else the Gaussian estimate (recomb_gauss), or, where the tail of P(Z)
     !    toward Z = 0 carries alpha, its sum over a model of g exact at the kink (tail_sums);
+    !  - <Z> and sigma of a Gaussian from a model of g over its width (wide_moments: g at m -+ 1.5 sigma, PCHIP,
+    !    Gauss-Hermite), Gamma and Lambda at that <Z>; Z* and the derivatives the Gaussian's;
     !  - Coulomb factors of a Gaussian (dust_interface Dmode 1): the Gaussian ones (ratio 1), or
     !    where the tail carries them the tail_sums factors themselves (Dmode 2, dabs).
     ! tail_sums (charge_lg5_20261118) is not in pyCALIMA yet: there a wide P(Z)'s alpha estimate and
@@ -1042,6 +1044,7 @@ module dust_charging
                     z1 = zs + 0.5d0
                     if (z0*z1 <= 0d0 .or. min(abs(z0), abs(z1)) < PREDICT_WIDE_ZERO + 0.5d0) return
                     if (abs(z1 - z0) > max(1d0, PREDICT_WIDE_DZ*a%Zsigma)) return
+                    if (rtg_wide_moments) z1 = z1 + (a%Zmean - a%Zstar - 0.5d0)   ! the anchor's shift of <Z> (wide_moments)
                     call heating_cooling(cell, z1, r%Gamma, r%Lambda)
                     r%Zstar = zs
                     r%Zmean = z1
@@ -2269,6 +2272,156 @@ module dust_charging
         dn = rate_down(cell, je, sticking(cell, Z), ptr)
     end subroutine ud_int
 
+    subroutine wide_moments(cell, m, gm1, g0, sl, zmean, zsig, lnpm, used)
+        ! <Z>, sigma and ln P(m) of a wide P(Z) from a model of g (charge_lg5_20261118). The Gaussian of the central
+        ! pair g(m-1), g(m) (both closures) puts <Z> ~0.4 charges low and is off in sigma by up to 4%: g bends over the
+        ! width. g is also taken at m -+ h, h = round(1.5 sl) (ud_int), PCHIP through the four, linear beyond; ln P is
+        ! its lattice sum, ln P(m + z) - ln P(m) ~ int_{-1/2}^{z-1/2} g (Euler-Maclaurin: exact to e^-2 pi^2 sl^2 for a
+        ! smooth g); the moments by 8-point Gauss-Hermite quadrature around its peak (the root of g(z - 1/2)), with
+        ! importance weights exp(L - the Gaussian of L's curvature there). used = .false. (h does not fit in the
+        ! bin's charges, or no peak): the outputs untouched.
+        implicit none
+        type(CellState), intent(in) :: cell
+        integer, intent(in) :: m
+        real(dp), intent(in) :: gm1, g0, sl
+        real(dp), intent(inout) :: zmean, zsig, lnpm
+        logical, intent(out) :: used
+        integer, parameter :: NGH = 8
+        real(dp), parameter :: XGH(NGH) = (/-2.930637420257244d0, -1.981656756695843d0, -1.157193712446780d0, &
+                                            -0.381186990207322d0, 0.381186990207322d0, 1.157193712446780d0, &
+                                            1.981656756695843d0, 2.930637420257244d0/)
+        real(dp), parameter :: WGH(NGH) = (/1.996040722113676d-4, 1.707798300741348d-2, 2.078023258148919d-1, &
+                                            6.611470125582413d-1, 6.611470125582413d-1, 2.078023258148919d-1, &
+                                            1.707798300741348d-2, 1.996040722113676d-4/)
+        real(dp) :: xn(4), yn(4), dk(4), ci(4), u0, d0, u1, d1, s0, s1, w1, w2, z, gz, dgz, dz, swd, zi(NGH), lr(NGH)
+        real(dp) :: rw(NGH), rs, mu, var, lmax, Lz
+        integer :: h, klo, khi, i, it
+        used = .false.
+        klo = rtg(cell%bin)%iZmin
+        khi = nint(rtg(cell%bin)%Zmax)
+        h = max(2, nint(1.5d0*sl))
+        if (m - h < klo .or. m + h + 1 > khi) return
+        call ud_int(cell, m - h, u0, d0)
+        call ud_int(cell, m - h + 1, u1, d1)
+        xn(1) = dble(-h)
+        yn(1) = log(max(u0, RTG_TINY)) - log(max(d1, RTG_TINY))
+        xn(2) = -1d0
+        yn(2) = gm1
+        xn(3) = 0d0
+        yn(3) = g0
+        call ud_int(cell, m + h, u0, d0)
+        call ud_int(cell, m + h + 1, u1, d1)
+        xn(4) = dble(h)
+        yn(4) = log(max(u0, RTG_TINY)) - log(max(d1, RTG_TINY))
+        ! the PCHIP slopes (Fritsch-Carlson)
+        dk(1) = (yn(2) - yn(1))/(xn(2) - xn(1))
+        dk(4) = (yn(4) - yn(3))/(xn(4) - xn(3))
+        do i = 2, 3
+            s0 = (yn(i) - yn(i-1))/(xn(i) - xn(i-1))
+            s1 = (yn(i+1) - yn(i))/(xn(i+1) - xn(i))
+            if (s0*s1 > 0d0) then
+                w1 = 2d0*(xn(i+1) - xn(i)) + (xn(i) - xn(i-1))
+                w2 = (xn(i+1) - xn(i)) + 2d0*(xn(i) - xn(i-1))
+                dk(i) = (w1 + w2)/(w1/s0 + w2/s1)
+            else
+                dk(i) = 0d0
+            end if
+        end do
+        ! the integrals of the pieces from their left node (ci(i): x_1 .. x_i)
+        ci(1) = 0d0
+        do i = 1, 3
+            ci(i + 1) = ci(i) + pint(i, xn(i + 1) - xn(i))
+        end do
+        ! the peak: the root of g(z - 1/2), Newton from the Gaussian's, kept in the pieces
+        z = 0.5d0 - g0/(g0 - gm1)
+        do it = 1, 30
+            call gval(z - 0.5d0, gz, dgz)
+            if (.not. (dgz < 0d0)) exit
+            dz = -gz/dgz
+            dz = min(max(dz, -sl), sl)
+            z = min(max(z + dz, xn(1) + 0.5d0), xn(4) + 0.5d0)
+            if (abs(dz) < 1d-10) exit
+        end do
+        call gval(z - 0.5d0, gz, dgz)
+        if (.not. (dgz < 0d0) .or. abs(gz) > 1d-6) return
+        swd = sqrt(-1d0/dgz)
+        Lz = Gint(z - 0.5d0)
+        lmax = -huge(1d0)
+        do i = 1, NGH
+            zi(i) = z + sqrt(2d0)*swd*XGH(i)
+            lr(i) = Gint(zi(i) - 0.5d0) - Lz + XGH(i)**2
+            lmax = max(lmax, lr(i))
+        end do
+        rs = 0d0
+        mu = 0d0
+        var = 0d0
+        do i = 1, NGH
+            rw(i) = WGH(i)*exp(lr(i) - lmax)
+            rs = rs + rw(i)
+            mu = mu + rw(i)*zi(i)
+        end do
+        mu = mu/rs
+        do i = 1, NGH
+            var = var + rw(i)*(zi(i) - mu)**2
+        end do
+        var = var/rs
+        zmean = dble(m) + mu
+        zsig = sqrt(max(var, 0d0))
+        ! ln P(m) = L(0) - ln int exp(L) = -(L(z*) - L(0) + lmax + ln(sqrt(2) swd sum w e^...)); L(0) = Gint(-1/2)
+        lnpm = Gint(-0.5d0) - (Lz + lmax + log(sqrt(2d0)*swd*rs))
+        used = .true.
+    contains
+        real(dp) function pint(i, t)
+            ! int_0^t of piece i's Hermite cubic (t from its left node)
+            integer, intent(in) :: i
+            real(dp), intent(in) :: t
+            real(dp) :: hh, c2, c3
+            hh = xn(i + 1) - xn(i)
+            c2 = (-3d0*yn(i) - 2d0*hh*dk(i) + 3d0*yn(i + 1) - hh*dk(i + 1))/hh**2
+            c3 = (2d0*yn(i) + hh*dk(i) - 2d0*yn(i + 1) + hh*dk(i + 1))/hh**3
+            pint = yn(i)*t + dk(i)*t*t/2d0 + c2*t**3/3d0 + c3*t**4/4d0
+        end function pint
+        real(dp) function Gint(x)
+            ! int_{x_1}^x of the model g (linear beyond the end nodes)
+            real(dp), intent(in) :: x
+            integer :: j
+            if (x <= xn(1)) then
+                Gint = yn(1)*(x - xn(1)) + 0.5d0*dk(1)*(x - xn(1))**2
+            else if (x >= xn(4)) then
+                Gint = ci(4) + yn(4)*(x - xn(4)) + 0.5d0*dk(4)*(x - xn(4))**2
+            else
+                j = 1
+                if (x > xn(2)) j = 2
+                if (x > xn(3)) j = 3
+                Gint = ci(j) + pint(j, x - xn(j))
+            end if
+        end function Gint
+        subroutine gval(x, gv, dgv)
+            ! the model g and its slope at x
+            real(dp), intent(in) :: x
+            real(dp), intent(out) :: gv, dgv
+            integer :: j
+            real(dp) :: hh, t, c2, c3
+            if (x <= xn(1)) then
+                gv = yn(1) + dk(1)*(x - xn(1))
+                dgv = dk(1)
+            else if (x >= xn(4)) then
+                gv = yn(4) + dk(4)*(x - xn(4))
+                dgv = dk(4)
+            else
+                j = 1
+                if (x > xn(2)) j = 2
+                if (x > xn(3)) j = 3
+                hh = xn(j + 1) - xn(j)
+                t = x - xn(j)
+                c2 = (-3d0*yn(j) - 2d0*hh*dk(j) + 3d0*yn(j + 1) - hh*dk(j + 1))/hh**2
+                c3 = (2d0*yn(j) + hh*dk(j) - 2d0*yn(j + 1) + hh*dk(j + 1))/hh**3
+                gv = yn(j) + dk(j)*t + c2*t*t + c3*t**3
+                dgv = dk(j) + 2d0*c2*t + 3d0*c3*t*t
+            end if
+        end subroutine gval
+    end subroutine wide_moments
+
     subroutine tail_sums(cell, m, sl, n, kw, gw, lnPm, zmean, want_a, want_d, used, alpha, Dm)
         ! The grain-assisted recombination alpha_i and the Coulomb factors D_j of a positive grain's P(Z) whose tail
         ! toward Z = 0 carries them (charge_lg5_20261118). alpha and D(+j) come from P(Z) near and below Z = 0, where
@@ -2778,6 +2931,9 @@ module dust_charging
         logical, intent(out), optional :: dabs
         real(dp) :: Dw(ISRF_ND)
         logical :: wtail, want_cr
+        ! a wide P(Z): its window around the lattice mode mq (wide_window), ln P(mq) (wide_moments)
+        integer :: mq, kw4(4)
+        real(dp) :: gq(4), lnpm_w
         logical :: want_s
         ! c, cS, cN: indexed by charge - lo + 1, from the lowest charge below the window in the recombination
         real(dp) :: cS(1 - MAX_DISCRETE_STATES:NBUF), cN(1 - MAX_DISCRETE_STATES:NBUF)
@@ -3262,10 +3418,26 @@ module dust_charging
             if (r%Zsigma > 0d0) r%dZsigma = 0.5d0*dvar/r%Zsigma
         end subroutine discrete_dlnT
         subroutine wide_closure()
-            ! a wide P(Z), averaged at its mean Z* + 1/2 (pyCALIMA _wide_nodes): the rates, the Gaussian alpha, d/d ln T from the root at T(1 + dlnT)
+            ! a wide P(Z): its mean and width from a model of g over the width (wide_moments; the Gaussian of
+            ! Z* + 1/2 and the chord's sigma where it cannot be made), the rates there, the Gaussian alpha; d/d ln T
+            ! from the root at T(1 + dlnT), carried with the model's shift of <Z>
+            real(dp) :: zm_w, zs_w, shift
+            logical :: used_w
             r%Zmean = Zs + 0.5d0
             r%Zsigma = sigma
-            call heating_cooling(cell, Zs + 0.5d0, r%Gamma, r%Lambda)
+            if (rtg_wide_moments .or. alpha_mode == RTG_ALPHA_GAUSS .or. want_cr) call wide_window()
+            shift = 0d0
+            lnpm_w = -0.5d0*((dble(mq) - Zs - 0.5d0)/sigma)**2 - log(sqrt(2d0*RTG_PI)*sigma)
+            zm_w = r%Zmean
+            zs_w = r%Zsigma
+            used_w = .false.
+            if (rtg_wide_moments) call wide_moments(cell, mq, gq(2), gq(3), sigma, zm_w, zs_w, lnpm_w, used_w)
+            if (used_w) then
+                shift = zm_w - r%Zmean
+                r%Zmean = zm_w
+                r%Zsigma = zs_w
+            end if
+            call heating_cooling(cell, r%Zmean, r%Gamma, r%Lambda)
             ! alpha and D from the tail toward Z = 0 where it carries them (tail_sums), else the Gaussian estimate
             if (alpha_mode == RTG_ALPHA_GAUSS .or. want_cr) call wide_tail()
             if (alpha_mode == RTG_ALPHA_GAUSS) then
@@ -3291,7 +3463,7 @@ module dust_charging
                     sig1 = sigma
                     if (s1 < 0d0) sig1 = sqrt(-1d0/s1)
                 end if
-                call heating_cooling(cell1, Zs1 + 0.5d0, gam1, lam1)
+                call heating_cooling(cell1, Zs1 + 0.5d0 + shift, gam1, lam1)
                 h = log1p(dlnT)
                 r%dZmean = (Zs1 - Zs)/h
                 r%dZsigma = (sig1 - sigma)/h
@@ -3299,12 +3471,11 @@ module dust_charging
                 r%dLambda = (lam1 - r%Lambda)/h
             end if
         end subroutine wide_closure
-        subroutine wide_tail()
-            ! g on m-2 .. m+1 around the lattice mode m = ceiling(Z*) of the wide P(Z) (ud_int), then tail_sums
-            integer :: mq, iq, kw4(4)          ! (not t: Fortran would take it for the host's T)
-            real(dp) :: uq(5), dq(5), gq(4), aq(RTG_NRI), lnpm
+        subroutine wide_window()
+            ! g on m-2 .. m+1 around the lattice mode m = ceiling(Z*) of the wide P(Z) (ud_int)
+            integer :: iq
+            real(dp) :: uq(5), dq(5)
             mq = min(max(ceiling(Zs), nint(rtg(ii)%Zmin) + 2), nint(rtg(ii)%Zmax) - 3)
-            if (mq < 1) return                 ! tail_sums models a positive grain's tail only
             do iq = 1, 5
                 call ud_int(cell, mq - 3 + iq, uq(iq), dq(iq))
             end do
@@ -3312,11 +3483,14 @@ module dust_charging
                 kw4(iq) = mq - 3 + iq
                 gq(iq) = log(max(uq(iq), RTG_TINY)) - log(max(dq(iq + 1), RTG_TINY))
             end do
+        end subroutine wide_window
+        subroutine wide_tail()
+            ! tail_sums on the window of wide_window, P(m) of the closure (wide_moments'); a positive grain only
+            real(dp) :: aq(RTG_NRI)
+            if (mq < 1) return
             aq = r%alpha
             Dw = 1d0
-            ! the closure: a Gaussian of mean Z* + 1/2 and width sigma; its P at the mode
-            lnpm = -0.5d0*((dble(mq) - Zs - 0.5d0)/sigma)**2 - log(sqrt(2d0*RTG_PI)*sigma)
-            call tail_sums(cell, mq, sigma, 4, kw4, gq, lnpm, Zs + 0.5d0, alpha_mode == RTG_ALPHA_GAUSS, want_cr, &
+            call tail_sums(cell, mq, sigma, 4, kw4, gq, lnpm_w, r%Zmean, alpha_mode == RTG_ALPHA_GAUSS, want_cr, &
                            wtail, aq, Dw)
             if (wtail .and. alpha_mode == RTG_ALPHA_GAUSS) r%alpha = aq
         end subroutine wide_tail
@@ -3476,8 +3650,9 @@ module dust_charging
         !    linearly in Z on the tails; Dcl: the Coulomb factors of ISRF_DCHARGE over that P(Z); alpha (alpha_mode
         !    /= RTG_ALPHA_NONE) over it; d/d ln T from the cumulative d g / d ln T, continued the same way;
         !  - else (wide): the lattice distribution of g linear through g(m - 1), g(m), i.e. a Gaussian of mean
-        !    Z* + 1/2 (Z* = m - g(m)/s, s = g(m) - g(m - 1)) and sigma^2 = -1/s; Gamma, Lambda linear between the
-        !    integers around the mean (WDB06rt's wide closure: the rates at the mean); alpha: the Gaussian
+        !    Z* + 1/2 (Z* = m - g(m)/s, s = g(m) - g(m - 1)) and sigma^2 = -1/s, its <Z> and sigma corrected by a
+        !    model of g over the width (wide_moments); Gamma, Lambda linear between the integers around the mean
+        !    (WDB06rt's wide closure: the rates at the mean); alpha: the Gaussian
         !    estimate (recomb_gauss); dgauss = .true.: the Coulomb factors are the Gaussian ones (ratio 1);
         !  - either width: where the tail of P(Z) toward Z = 0 carries alpha or the Coulomb factors (tail_sums),
         !    those from it (and dgauss = .false.).
@@ -3510,8 +3685,9 @@ module dust_charging
         logical :: wD, want_a, used_t
         integer :: hw, j
         real(dp) :: lga(RTG_NRI), qa, lnpm_t, jst, lmx
-        logical :: want_s
+        logical :: want_s, used_w
         real(dp) :: cS(-LGT:2*MAX_DISCRETE_STATES+LGT), dgs, dgs1, dsls, dvS, sw, cb, dlj
+        real(dp) :: zm_w, zs_w
         integer :: kb
         real(dp) :: gva(-LGT:2*MAX_DISCRETE_STATES+LGT), lva(-LGT:2*MAX_DISCRETE_STATES+LGT), dla(-LGT:2*MAX_DISCRETE_STATES+LGT), qk
         real(dp) :: Zs, sigma, pair(4)
@@ -3675,6 +3851,19 @@ module dust_charging
             r%Zmean = mz + mu
             r%Zsigma = sqrt(var)
             r%Zstar = r%Zmean - 0.5d0
+            ! the closure's P at the mode: the lattice distribution j g(m) + s j (j - 1)/2, its sum by its Gaussian
+            jst = 0.5d0 - gb/sc
+            lmx = jst*gb + 0.5d0*sc*jst*(jst - 1d0)
+            lnpm_t = -lmx - 0.5d0*log(2d0*RTG_PI/(-sc))
+            ! <Z>, sigma and P(m) of a model of g over the width (wide_moments); Z* stays the Gaussian's
+            zm_w = r%Zmean
+            zs_w = r%Zsigma
+            used_w = .false.
+            if (rtg_wide_moments) call wide_moments(cell, k0 + tm, gg(tm - 1), gb, sl, zm_w, zs_w, lnpm_t, used_w)
+            if (used_w) then
+                r%Zmean = zm_w
+                r%Zsigma = zs_w
+            end if
             jt = min(max(floor(r%Zmean) - k0, 0), nw - 2)
             fr = r%Zmean - dble(k0 + jt)
             k = k0 + jt - b_base
@@ -3705,10 +3894,6 @@ module dust_charging
                 r%dLambda_N = (b_lam(k + 1) - b_lam(k))*r%dZmean_N + r%Lambda
             end if
             dgauss = .true.
-            ! the closure's P at the mode: the lattice distribution j g(m) + s j (j - 1)/2, its sum by its Gaussian
-            jst = 0.5d0 - gb/sc
-            lmx = jst*gb + 0.5d0*sc*jst*(jst - 1d0)
-            lnpm_t = -lmx - 0.5d0*log(2d0*RTG_PI/(-sc))
             call lg_tail()
             if (used_t .and. wD) dgauss = .false.
             if (want_a .and. .not. used_t) then
