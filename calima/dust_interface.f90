@@ -656,7 +656,7 @@ contains
                     path = 4
                     if (Coulomb_precompute) then
                         co%D(:, ii) = st%Dratio
-                        co%Dmode(ii) = 1
+                        co%Dmode(ii) = merge(2, 1, st%Dabs)
                     end if
                 else
                     ! full solve; the recombination of a wide P(Z) is the Gaussian estimate here
@@ -674,17 +674,18 @@ contains
                         call rtgroups_solve_bin(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, &
                                                 n_Hp, n_Hep, n_Hepp, dinfo%G0_background, rtg_Zguess(ii), &
                                                 st, RTG_DLNT, merge(RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, dust_ion_recombination), &
-                                                rr, sens=predict, cratio=st%Dratio)
+                                                rr, sens=predict, cratio=st%Dratio, dabs=st%Dabs)
                     else
                         call rtgroups_solve_bin(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, &
                                                 n_Hp, n_Hep, n_Hepp, dinfo%G0_background, rtg_Zguess(ii), &
                                                 st, RTG_DLNT, merge(RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, dust_ion_recombination), &
                                                 rr, sens=predict)
                         st%Dratio = 1d0
+                        st%Dabs = .false.
                     end if
                     if (Coulomb_precompute) then
                         co%D(:, ii) = st%Dratio
-                        co%Dmode(ii) = 1
+                        co%Dmode(ii) = merge(2, 1, st%Dabs)
                     end if
                 end if
                 rtg_last(ii)%valid = .true.
