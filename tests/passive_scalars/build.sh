@@ -32,6 +32,7 @@ vars=($($PY -c "import sys; sys.path.insert(0,'$HERE/common'); import ps_cases a
 $PY $ADAPT $TREE $TREE/bin_dust/Makefile $B/Makefile ${vars[@]} PATCH=$PATCH > /dev/null || exit 1
 mkdir -p ${OUT:h}
 log=${OUT}.build.log
+rm -f $B/ramses*[123]d(N)   # a failed make must not leave the previous executable to be copied
 (cd $B && timeout 2400 make > $log 2>&1)
 exes=($B/ramses*[123]d(N.))
 if [ ${#exes} -eq 0 ]; then

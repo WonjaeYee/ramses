@@ -39,6 +39,9 @@ SPECIES_SETS = {
                      ndust=4, npah=2, ndchemtype=1),
     "full":     dict(elements=ALL, h2=True, co=True, ndust=4, npah=2, ndchemtype=2),
     "full_np0": dict(elements=ALL, h2=False, co=False, ndust=4, npah=0, ndchemtype=2),
+    # HHeCO with the two-moment GSD (NGSD=1): every PAH and dust bin also carries its number
+    "HHeCO_gsd": dict(elements=["H", "He", "C", "O"], nions={"C": 3, "O": 3}, h2=True, co=True,
+                      ndust=4, npah=2, ndchemtype=1, gsd=True),
     # 3D sink test (individual stars need all ten elements; no CALIMA, to keep it light)
     "full_nodust": dict(elements=ALL, h2=True, co=True, ndust=0, npah=0),
 }
@@ -57,6 +60,8 @@ def make_vars(setname, ndim=1):
     if s["ndust"] + s["npah"] > 0:
         v.update(CALIMA="1", NDUST=str(s["ndust"]), NPAH=str(s["npah"]),
                  NDCHEMTYPE=str(s.get("ndchemtype", 1)))
+        if s.get("gsd"):
+            v.update(NGSD="1")
     else:
         v.update(CALIMA="0")
     return v
@@ -79,6 +84,16 @@ class Layout:
             self._add(f"PAH{j+1}", -1, "pah", f"PAHBin_{j+1:02d}")
         for j in range(s["ndust"]):
             self._add(f"dust{j+1}", -1, "dust", f"DustBin_{j+1:02d}")
+        # GSD (NGSD=1): each bin's number, Ntilde = N m_ref (calima/dust_gsd.f90), outside the constraint
+        # tree (parent -2); gsd_pairs: (mass slot, number slot) of every bin, in RAMSES's order
+        self.gsd_pairs = []
+        if s.get("gsd"):
+            bins = [k for k in range(len(self.names)) if self.kind[k] in ("pah", "dust")]
+            for k in bins:
+                tag = "PAHBinN_" if self.kind[k] == "pah" else "DustBinN_"
+                num = self.rnames[k].split("_")[-1]
+                self.gsd_pairs.append((k, len(self.names)))
+                self._add("N_" + self.names[k], -2, "gsdN", tag + num)
         self.ion_idx = {}
         for e in s["elements"]:
             n = (s.get("nions") or {}).get(e, z[e] + 1)
@@ -91,7 +106,7 @@ class Layout:
             self._add("H2", self.elem_idx["H"], "ion", "H2")
         self.parent = np.array(self.parent)
         self.n = len(self.names)
-        self.top = np.where(self.parent < 0)[0]
+        self.top = np.where(self.parent == -1)[0]
         self.children = {int(p): np.where(self.parent == p)[0] for p in self.top
                          if np.any(self.parent == p)}
         self.tva = np.array([k for k in range(self.n) if self.kind[k] in ("dust", "pah")], int)
@@ -107,7 +122,7 @@ class Layout:
 # ----------------------------------------------------------------------------------------------
 # compositions (natural fractions) and physical mixtures
 # ----------------------------------------------------------------------------------------------
-def composition(lay, Z=1.0, dtg=0.0, ion="neutral", trace=1e-10, co=0.0, pah=0.0, seed=0):
+def composition(lay, Z=1.0, dtg=0.0, ion="neutral", trace=1e-10, co=0.0, pah=0.0, seed=0, gsd_r=0.5):
     rng = np.random.default_rng(seed)
     f = np.zeros(lay.n)
     sol = {e[0]: e[3] for e in ELEMENTS}
@@ -140,6 +155,8 @@ def composition(lay, Z=1.0, dtg=0.0, ion="neutral", trace=1e-10, co=0.0, pah=0.0
         else:
             raise ValueError(ion)
         f[ks] = y / y.sum()
+    for k, kn in lay.gsd_pairs:          # the parcel's grains at mean mass gsd_r m_ref: Ntilde = M / gsd_r
+        f[kn] = f[k] / gsd_r
     return f
 
 
@@ -183,8 +200,14 @@ def _tanh(x, x0, w):
     return 0.5 * (1 + np.tanh((x - x0) / max(w, 1e-12)))
 
 
-def profile(lay, name, x, conc="solar", rho_contrast=1.0, w=0.0, m=1, u0=1.0, **_):
-    A, B, C = (composition(lay, **c) for c in CONCENTRATIONS[conc])
+# the in-bin states of the three parcels (their grains' mean mass / the bin's reference mass, the same in every
+# bin): one state, three different ones, and two near the bins' bounds (the tightest: PAH bin 2's lower, 0.2416,
+# and PAH bin 1's upper, 1.857)
+GSD_STATES = {"uniform": (0.5, 0.5, 0.5), "varying": (0.3, 1.5, 0.7), "edge": (0.245, 1.85, 0.245)}
+
+
+def profile(lay, name, x, conc="solar", rho_contrast=1.0, w=0.0, m=1, u0=1.0, gsd="uniform", **_):
+    A, B, C = (composition(lay, gsd_r=r, **c) for c, r in zip(CONCENTRATIONS[conc], GSD_STATES[gsd]))
     N = len(x); dx = x[1] - x[0]
     rho = np.ones(N); u = np.full(N, u0); p = np.ones(N)
     one = np.ones(N)
@@ -230,7 +253,7 @@ def profile(lay, name, x, conc="solar", rho_contrast=1.0, w=0.0, m=1, u0=1.0, **
 # test matrix
 # ----------------------------------------------------------------------------------------------
 SKIP_IN_NAME = ("test", "id", "ndim", "levelmin", "levelmax", "tend", "crossings", "bc", "u0",
-                "calima_extra", "chem")
+                "calima_extra", "chem", "amr")
 
 
 def case_name(c):
@@ -323,8 +346,37 @@ def source_cases(quick=False):
     return _finish(out)
 
 
+def gsd_cases(quick=False):
+    """gsd: the two-moment GSD's bins (NGSD=1) advected with the mixture, on a uniform grid (one crossing) and on an
+    AMR grid refined on the contacts, for three sets of in-bin states (GSD_STATES). Run with gsd/run_gsd.py, which
+    also runs each case's NGSD=0 twin (set HHeCO) and holds every shared field to bit equality."""
+    out = []
+    for (p, kw), state, grid, conc in itertools.product(
+            [("step3", {"rho_contrast": 100.0}), ("smooth", {"m": 4}), ("spike", {})], list(GSD_STATES),
+            ["uniform", "amr"], ["solar", "extreme"]):
+        if quick and conc == "solar":
+            continue
+        c = dict(test="gsd", set="HHeCO_gsd", prof=p, conc=conc, gsd=state, grid=grid, slope=1, tend=1.0)
+        if grid == "uniform":
+            c.update(levelmin=7, levelmax=7, crossings=1)
+        else:
+            c.update(levelmin=6, levelmax=8, amr=True)
+        c.update(kw)
+        out.append(c)
+    # the dust update moves the masses only: the numbers must follow at a fixed in-bin state, also next to a bin's
+    # bound. Hot dense gas (1e6 K, n_H ~ 100) with grain and PAH sputtering, which empties the PAH bins in the run (the
+    # grain bins do not sputter in this 1D setup, as in source_cases' hot regime: for the dust update's own tests)
+    for state in ("uniform", "edge"):
+        if quick and state == "uniform":
+            continue
+        out.append(dict(test="source", set="HHeCO_gsd", prof="uniform", conc="solar", gsd=state, slope=1,
+                        regime="hot", levelmin=3, levelmax=3, tend=2.0, chem=True, rho_contrast=100.0, w=13900.0,
+                        calima_extra="dust_sputtering=.true.\npah_sputtering=.true.\n"))
+    return _finish(out)
+
+
 TESTS = {"advect": advect_cases, "sod": sod_cases, "amr": amr_cases, "tva": tva_cases,
-         "source": source_cases}
+         "source": source_cases, "gsd": gsd_cases}
 
 
 def write_ic_table(path, lay, x, rho, u, p, fnat):

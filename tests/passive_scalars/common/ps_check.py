@@ -38,7 +38,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ps_cases as C  # noqa: E402
 
-ROUNDOFF = dict(top=1e-12, child=1e-10, child_abs=1e-12, slot=1e-12, ionmass=1e-12,
+ROUNDOFF = dict(top=1e-12, child=1e-10, child_abs=1e-12, slot=1e-12, ionmass=1e-12, gsd_real=1e-12, gsd_state=1e-12,
+                gsd_nmass=1e-12,
                 mass=1e-12, neg=-1e-14)
 
 
@@ -91,6 +92,56 @@ def guaranteed(scheme, case):
     return g
 
 
+def gsd_clips(rundir):
+    """The GSD bins RAMSES clipped back to their bounds over the run (the 'GSD check' lines of the log)."""
+    import re
+    n = 0
+    for line in open(os.path.join(rundir, "run.log"), errors="replace"):
+        m = re.match(r"\s*GSD check: bins clipped to their bounds\s+(\d+)", line)
+        if m:
+            n += int(m.group(1))
+    return n
+
+
+def gsd_bounds(rundir):
+    """{bin k (0-based): (r_lo, r_hi)} of the GSD bins' M/Ntilde, from the run log (calima/dust_gsd.f90)."""
+    import re
+    out = {}
+    for line in open(os.path.join(rundir, "run.log"), errors="replace"):
+        m = re.match(r"\s*CALIMA GSD bin\s+(\d+): slots M, N\s+\d+\s+\d+; M/Ntilde bounds\s+(\S+)\s+(\S+)", line)
+        if m:
+            out[int(m.group(1)) - 1] = (float(m.group(2)), float(m.group(3)))
+    return out
+
+
+def gsd_metrics(lay, snaps, case, bounds):
+    """GSD (NGSD=1): the worst excursion of a bin's M/Ntilde beyond its bounds (gsd_real); the worst relative change of
+    a number slot's box mass (gsd_nmass); for a uniform in-bin state, the worst |M/Ntilde / r0 - 1| (gsd_state)."""
+    ndim = case.get("ndim", 1)
+    res = dict(gsd_real=[], gsd_nmass=[])
+    n0 = None
+    if case.get("gsd") == "uniform":
+        res["gsd_state"] = []
+        r0 = C.GSD_STATES["uniform"][0]
+    for d in snaps:
+        real, state = 0.0, 0.0
+        for j, (k, kn) in enumerate(lay.gsd_pairs):
+            fm, fn = d[lay.rnames[k]], d[lay.rnames[kn]]
+            ok = fm > 0
+            r = fm[ok] / np.maximum(fn[ok], 1e-300)
+            lo, hi = bounds[j]
+            real = max(real, float(np.max(np.maximum(np.maximum(lo / r - 1.0, r / hi - 1.0), 0.0))))
+            if "gsd_state" in res:
+                state = max(state, float(np.max(np.abs(r / r0 - 1.0))))
+        res["gsd_real"].append(real)
+        nm = np.array([(d["density"] * d[lay.rnames[kn]] * d["dx"] ** ndim).sum() for _, kn in lay.gsd_pairs])
+        n0 = nm if n0 is None else n0
+        res["gsd_nmass"].append(float(np.max(np.abs(nm / n0 - 1.0))))
+        if "gsd_state" in res:
+            res["gsd_state"].append(state)
+    return res
+
+
 def metrics(lay, snaps, case, conv):
     ndim = case.get("ndim", 1)
     names = lay.rnames
@@ -123,6 +174,7 @@ def metrics(lay, snaps, case, conv):
             for p, ks in lay.children.items():
                 sig[ks] = ion_mass[ks] > 1e-6 * el_mass[p]
             keep = np.abs(slot_mass) > 1e-14 * np.abs(slot_mass).sum()
+            keep &= np.array([lay.kind[k] != "gsdN" for k in range(lay.n)])   # the GSD numbers: gsd_nmass
         res["t"].append(d["time"])
         res["top"].append(top); res["child"].append(ch); res["child_abs"].append(cha)
         res["slot"].append(np.max(np.abs(slot_mass[keep] - M0[0][keep]) / np.abs(M0[0][keep])))
@@ -187,13 +239,20 @@ def check(rundir, bounds_file=None, do_plot=True):
     conv = "A" if sch == "legacy" else "B"
     res = metrics(lay, snaps, case, conv)
     g = guaranteed(sch, case)
+    if lay.gsd_pairs:
+        res.update(gsd_metrics(lay, snaps, case, gsd_bounds(rundir)))
+        res["gsd_clips"] = [float(gsd_clips(rundir))]
+        g |= {"gsd_real", "gsd_state"}
+        if res["gsd_clips"][0] == 0 and not case.get("chem"):
+            g |= {"gsd_nmass"}            # a clip, or a dust update, moves the numbers
     if os.environ.get("PS_STRICT"):     # hold any scheme to what the consistent scheme guarantees
         g = guaranteed("cma", case)
     bounds = {}
     if bounds_file and os.path.exists(bounds_file):
         bounds = json.load(open(bounds_file)).get(case["id"], {})
     verdicts = {}; vals = {}
-    for k in ("top", "child", "child_abs", "slot", "ionmass", "mass", "neg", "L1_top", "L1_ion"):
+    for k in ("top", "child", "child_abs", "slot", "ionmass", "mass", "neg", "L1_top", "L1_ion", "gsd_real",
+              "gsd_state", "gsd_nmass", "gsd_clips"):
         if k not in res:
             continue
         v = min(res[k]) if k == "neg" else max(res[k])

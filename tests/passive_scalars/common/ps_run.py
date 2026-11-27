@@ -47,7 +47,7 @@ def subs_for(case, lay):
         sub["rt_extra"] = "rtz_include_dust=.true.\nrtz_include_collisional_ionization=.true."
     if case.get("bc") == "outflow":
         sub["boundary"] = "nboundary=2\nibound_min=-1,+1\nibound_max=-1,+1\nbound_type=2,2"
-    if test == "amr":
+    if test == "amr" or case.get("amr"):
         # refine on the density jump and on the H mass fraction (composition)
         # (passive index k+1 of slot k: the H mass fraction and the HI stage)
         kh1 = lay.ion_idx["H"][0] + 1
@@ -72,7 +72,7 @@ def prepare(case, rundir, label=""):
     sub["hydro_extra"] = EXTRA.get(label, "")
     sub["riemann"] = RIEMANN.get(label, sub["riemann"])
     x = (np.arange(ncell) + 0.5) / ncell
-    kw = {k: case[k] for k in ("rho_contrast", "w", "m", "u0") if k in case}
+    kw = {k: case[k] for k in ("rho_contrast", "w", "m", "u0", "gsd") if k in case}
     rho, u, p, f = C.profile(lay, case["prof"], x, conc=case["conc"], **kw)
     C.write_ic_table(os.path.join(rundir, "ic_table.dat"), lay, x, rho, u, p, f)
     nml = os.path.join(rundir, case["test"] + ".nml")
