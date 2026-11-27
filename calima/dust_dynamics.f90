@@ -729,8 +729,14 @@ module dust_dynamics
         use rt_parameters, only: rt_isIR, rt_isIRtrap, iIRtrapVar
 #endif
         use mpi_mod
+#if NGSD > 0
+        use dust_gsd, only: gsd_rlo, gsd_rhi
+#endif
         implicit none
         integer, intent(in) :: ilevel
+#if NGSD > 0
+        real(dp) :: gsd_wfac, gsd_ts_bound
+#endif
 
         ! ----------------------------------------------------------------
         ! Stencil workspace (same dimensions / SAVE as dust_upwind_correct1)
@@ -821,10 +827,28 @@ module dust_dynamics
         ! PART A: Simple analytic CFL for the drift-test mode
         ! ----------------------------------------------------------------
         if (use_w_drift_test) then
+#if NGSD > 0
+            ! GSD: the bins' fastest grains (the test drift at their edges), at the Courant number 1/(2 ndim)
+            ! that keeps every bin inside its bounds (calculate_gsd_drag_fluxes)
+            gsd_wfac = 1.0_dp
+            if (gsd_w_test_a0 > 0.0_dp) then
+                gsd_wfac = 0.0_dp
+                do jbin = 1, ntva
+                    gsd_wfac = max(gsd_wfac, abs(tva_a_cm(jbin) * gsd_rlo(jbin)**(1.0_dp/3.0_dp) / gsd_w_test_a0 &
+                        & - gsd_w_test_offset), abs(tva_a_cm(jbin) * gsd_rhi(jbin)**(1.0_dp/3.0_dp) / gsd_w_test_a0 &
+                        & - gsd_w_test_offset))
+                end do
+            end if
+            do i = 1, ndim
+                if (abs(w_drift_test(i)) * gsd_wfac > 0.0_dp) &
+                    dt_loc = min(dt_loc, min(courant_factor, 0.5_dp) * dx / (dble(ndim) * abs(w_drift_test(i)) * gsd_wfac))
+            end do
+#else
             do i = 1, ndim
                 if (abs(w_drift_test(i)) > 0.0_dp) &
                     dt_loc = min(dt_loc, courant_factor * dx / abs(w_drift_test(i)))
             end do
+#endif
         end if
 
         ! ----------------------------------------------------------------
@@ -1183,6 +1207,21 @@ module dust_dynamics
                                 dt_loc = min(dt_loc, dtcell)
                             end if
 
+#if NGSD > 0
+                            ! GSD: <t_s> bounded by every bin's largest grains (a_max/a_ref = r_hi^(1/3))
+                            gsd_ts_bound = 0.0_dp
+                            do jbin = 1, ntva
+                                if (idim == 1) then
+                                    eps_face_bin = half * (eps_arr(l,i-1,j,k,jbin) + eps_arr(l,i,j,k,jbin))
+                                else if (idim == 2) then
+                                    eps_face_bin = half * (eps_arr(l,i,j-1,k,jbin) + eps_arr(l,i,j,k,jbin))
+                                else
+                                    eps_face_bin = half * (eps_arr(l,i,j,k-1,jbin) + eps_arr(l,i,j,k,jbin))
+                                end if
+                                gsd_ts_bound = gsd_ts_bound + max(eps_face_bin, 0.0_dp) * t_s_face_arr(jbin) * &
+                                    & gsd_rhi(jbin)**(1.0_dp/3.0_dp) * abs(D_bin(jbin))
+                            end do
+#endif
                             do jbin = 1, ntva
                                 w_d_val = t_s_face_arr(jbin) * D_bin(jbin) - sum_eps_ts_D
                                 if (tva_wmax_cs > 0.0_dp .and. abs(w_d_val) > w_cap) then
@@ -1191,10 +1230,21 @@ module dust_dynamics
                                     w_d_val = sign(w_cap, w_d_val)
                                 end if
                                 u_drift = abs(w_d_val)
+#if NGSD > 0
+                                ! GSD: the bin's fastest grains, at its upper edge, at the Courant number 1/(2 ndim)
+                                ! that keeps every bin inside its bounds (calculate_gsd_drag_fluxes). Uncapped, the
+                                ! node drifts are linear in a, which every law holds exactly, so the edges bound them;
+                                ! a capped cell's law is scaled to the cap there, so the cap bounds it
+                                u_drift = gsd_rhi(jbin)**(1.0_dp/3.0_dp) * t_s_face_arr(jbin) * abs(D_bin(jbin)) + gsd_ts_bound
+                                if (tva_wmax_cs > 0.0_dp) u_drift = min(u_drift, w_cap)
+                                if (u_drift > 0.0_dp) dt_loc = min(dt_loc, min(courant_factor, 0.5_dp) * dx / &
+                                    & (dble(ndim) * u_drift))
+#else
                                 if (u_drift > 0.0_dp) then
                                     dtcell = courant_factor * dx / (dble(ndim) * u_drift)
                                     dt_loc = min(dt_loc, dtcell)
                                 end if
+#endif
                             end do
                         end do
                     end do; end do; end do
@@ -1234,6 +1284,9 @@ module dust_dynamics
     subroutine dust_upwind_correct1(ind_grid,ncache,ilevel)
         use amr_commons
         use hydro_commons
+#if NGSD > 0
+        use dust_gsd, only: gsd_iN
+#endif
         implicit none
         integer::ilevel,ncache
         integer,dimension(1:nvector)::ind_grid
@@ -1243,6 +1296,10 @@ module dust_dynamics
         logical ,dimension(1:nvector,iu1:iu2,ju1:ju2,ku1:ku2),save::ok
         real(dp),dimension(1:nvector,if1:if2,jf1:jf2,kf1:kf2,1:ntva,1:ndim),save::dflux
         real(dp),dimension(1:nvector,if1:if2,jf1:jf2,kf1:kf2,1:ndim),save::eflux
+#if NGSD > 0
+        ! the GSD bins' number fluxes (calculate_gsd_drag_fluxes)
+        real(dp),dimension(1:nvector,if1:if2,jf1:jf2,kf1:kf2,1:ntva,1:ndim),save::nflux
+#endif
         
         integer,dimension(1:nvector),save::ind_cell, ind_father, igrid_nbor, ind_exist, ind_nexist, ind_buffer
         integer,dimension(1:nvector,1:threetondim)::nbors_father_cells
@@ -1343,9 +1400,15 @@ module dust_dynamics
         keep_drift = tva_collision_drift()
         if (keep_drift) then
             if (.not. allocated(wcell_save)) allocate(wcell_save(1:nvector,1:2,1:2,1:2,1:ntva,1:ndim))
+#if NGSD > 0
+            call calculate_gsd_drag_fluxes(uloc,dflux,nflux,eflux,dx,dt,ncache,agrain_code,sgrain_code,wcell=wcell_save)
+        else
+            call calculate_gsd_drag_fluxes(uloc,dflux,nflux,eflux,dx,dt,ncache,agrain_code,sgrain_code)
+#else
             call calculate_pure_drag_fluxes(uloc,dflux,eflux,dx,dt,ncache,agrain_code,sgrain_code,wcell=wcell_save)
         else
             call calculate_pure_drag_fluxes(uloc,dflux,eflux,dx,dt,ncache,agrain_code,sgrain_code)
+#endif
         end if
 
         ! Keep the cell-centred drift of every species for the grain-grain collisions of the
@@ -1372,6 +1435,9 @@ module dust_dynamics
                     if(ok(i,i3-i0,j3-j0,k3-k0) .or. ok(i,i3,j3,k3))then
                         dflux(i,i3,j3,k3,:,idim)=0.0d0
                         eflux(i,i3,j3,k3,idim)=0.0d0
+#if NGSD > 0
+                        nflux(i,i3,j3,k3,:,idim)=0.0d0
+#endif
                     end if
                 end do
             end do; end do; end do
@@ -1396,6 +1462,12 @@ module dust_dynamics
                         unew(ind_cell(i),ipah+ivar-1)=unew(ind_cell(i),ipah+ivar-1)+ &
                             (dflux(i,i3,j3,k3,ivar,idim) - dflux(i,i3+i0,j3+j0,k3+k0,ivar,idim))
                     end do
+#if NGSD > 0
+                    do i=1,ncache
+                        unew(ind_cell(i),gsd_iN(ivar))=unew(ind_cell(i),gsd_iN(ivar))+ &
+                            (nflux(i,i3,j3,k3,ivar,idim) - nflux(i,i3+i0,j3+j0,k3+k0,ivar,idim))
+                    end do
+#endif
                 end do
 
                 do i=1,ncache
@@ -1433,6 +1505,10 @@ module dust_dynamics
                     do i=1,nb_noneigh
                         unew(ind_buffer(i),ipah+ivar-1)=unew(ind_buffer(i),ipah+ivar-1) &
                             - dflux(ind_cell(i),i3,j3,k3,ivar,idim)*oneontwotondim
+#if NGSD > 0
+                        unew(ind_buffer(i),gsd_iN(ivar))=unew(ind_buffer(i),gsd_iN(ivar)) &
+                            - nflux(ind_cell(i),i3,j3,k3,ivar,idim)*oneontwotondim
+#endif
                     end do
                 end do; end do; end do
             end do
@@ -1462,6 +1538,10 @@ module dust_dynamics
                     do i=1,nb_noneigh
                         unew(ind_buffer(i),ipah+ivar-1)=unew(ind_buffer(i),ipah+ivar-1) &
                             + dflux(ind_cell(i),i3+i0,j3+j0,k3+k0,ivar,idim)*oneontwotondim
+#if NGSD > 0
+                        unew(ind_buffer(i),gsd_iN(ivar))=unew(ind_buffer(i),gsd_iN(ivar)) &
+                            + nflux(ind_cell(i),i3+i0,j3+j0,k3+k0,ivar,idim)*oneontwotondim
+#endif
                     end do
                 end do; end do; end do
             end do
@@ -1985,6 +2065,316 @@ module dust_dynamics
 
         end do
     end subroutine calculate_pure_drag_fluxes
+
+#if NGSD > 0
+    !------------------------------------------------------------
+    ! The pure-drag TVA step of the two-moment GSD (NGSD=1), for every bin's mass (dflux) and number
+    ! (nflux): the mirror of pyCALIMA gsd.drift.tva_fluxes. As calculate_pure_drag_fluxes, with:
+    ! - the drift w(a) = (t_s(a) - <t_s>) grad P / rho at each bin's law nodes (dust_gsd_closure), t_s(a)
+    !   the Epstein stopping time, <t_s> = sum_i eps_i t_s(a_M,i) with a_M,i bin i's mass-weighted mean
+    !   radius (the barycentric frame); with use_w_drift_test and gsd_w_test_a0 > 0, the test drift
+    !   w(a) = w_drift_test (a / gsd_w_test_a0 - gsd_w_test_offset);
+    ! - each cell's two face states: N with its limited slope, and M with its limited slope clipped so that
+    !   both faces' mean masses stay within the cell's and its neighbours' range (they then average to the
+    !   cell; clamped into the bin against round-off); no predictor;
+    ! - the face's law, the mean of the two cells' node values, and the flux grain by grain: the
+    !   right-moving grains of the left cell and the left-moving grains of the right cell, each at its own
+    !   w with the MUSCL-Hancock predictor of linear advection, f_R - (c w/2)(f_R - f_L) from the donor's
+    !   face states (gsd_flux_moments);
+    ! - the room and positivity limiters of calculate_pure_drag_fluxes, scaling a packet's N and M alike.
+    ! For every grain size the new cell is a positive combination of its face states and the incoming
+    ! packets while c max|w| <= 1/(2 ndim) (get_dust_courant_dt): no bin leaves its bounds.
+    ! wcell: each bin's mass-weighted drift w^M, for the grain-grain collisions.
+    !------------------------------------------------------------
+    subroutine calculate_gsd_drag_fluxes(uloc, dflux, nflux, eflux, dx, dt, ngrid, agrain_code, sgrain_code, wcell)
+        use amr_parameters
+        use hydro_parameters
+        use const
+        use dust_gsd, only: gsd_iN, gsd_rlo, gsd_rhi
+        use dust_gsd_closure, only: gsd_profile, gsd_flux_moments, gsd_mass_mean_u, gsd_unode, gsd_nnode, gsd_law_max_abs
+        implicit none
+        integer, intent(in) :: ngrid
+        real(dp), intent(in) :: dx, dt
+        real(dp), dimension(1:nvector, iu1:iu2, ju1:ju2, ku1:ku2, 1:nvar), intent(in)  :: uloc
+        real(dp), dimension(1:nvector, if1:if2, jf1:jf2, kf1:kf2, 1:ntva, 1:ndim), intent(out) :: dflux, nflux
+        real(dp), dimension(1:nvector, if1:if2, jf1:jf2, kf1:kf2, 1:ndim), intent(out) :: eflux
+        real(dp), dimension(1:ntva), intent(in) :: agrain_code, sgrain_code
+        real(dp), dimension(1:nvector, 1:2, 1:2, 1:2, 1:ntva, 1:ndim), intent(out), optional :: wcell
+
+        real(dp), parameter :: EPS_ROOM = 0.999_dp
+        ! cell fields and the per-direction face states (allocated once: they would not fit on the stack)
+        real(dp), allocatable, dimension(:,:,:,:), save :: Pg, rho_mix, c_s, eps_tot, w_g
+        real(dp), allocatable, dimension(:,:,:,:,:), save :: Mc, Nc, eps, ts_mean, NL, ML, NR, MR, lamL, lamR, usL, usR
+        logical, allocatable, dimension(:,:,:,:,:), save :: spL, spR
+        real(dp), allocatable, dimension(:,:,:,:,:,:), save :: wn
+        integer  :: l, i, j, k, jbin, idim, n, io_l, jo_l, ko_l
+        integer  :: ilo, ihi, jlo, jhi, klo, khi, ilo_f, ihi_f, jlo_f, jhi_f, klo_f, khi_f
+        real(dp) :: eken, erad_cell, eint, rho_gas_cell, grad_P, D, avg_ts, theta, c, h, room, f_in, w_cap
+        real(dp) :: dlft, drgt, dcen, dM, dN, lam, us, a_min, ts_node, Pg_upwind, wg_face
+        real(dp) :: w_law, m_lo, m_hi, nb, mb, hN, hM, nl_f, nr_f, hmin, hmax
+        real(dp), dimension(1:4) :: wf, P, Q, PL_, QL_, PR_, QR_
+        real(dp), dimension(1:ntva) :: FNp, FMp, FNn, FMn
+        real(dp) :: kp, kn
+        logical  :: spk
+        integer  :: irad
+
+        if (.not. allocated(Pg)) then
+            allocate(Pg(nvector,iu1:iu2,ju1:ju2,ku1:ku2), rho_mix(nvector,iu1:iu2,ju1:ju2,ku1:ku2), &
+                & c_s(nvector,iu1:iu2,ju1:ju2,ku1:ku2), eps_tot(nvector,iu1:iu2,ju1:ju2,ku1:ku2), &
+                & w_g(nvector,iu1:iu2,ju1:ju2,ku1:ku2))
+            allocate(Mc(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), Nc(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
+                & eps(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), ts_mean(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
+                & NL(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), ML(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
+                & NR(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), MR(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
+                & lamL(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), lamR(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
+                & usL(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), usR(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
+                & spL(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), spR(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
+                & wn(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva,4))
+        end if
+        dflux = 0.0_dp; nflux = 0.0_dp; eflux = 0.0_dp
+        if (present(wcell)) wcell = 0.0_dp
+        ilo = MIN(1, iu1+1); ihi = MAX(1, iu2-1)
+        jlo = MIN(1, ju1+1); jhi = MAX(1, ju2-1)
+        klo = MIN(1, ku1+1); khi = MAX(1, ku2-1)
+        ilo_f = MAX(ilo, if1); ihi_f = MIN(ihi, if2)
+        jlo_f = MAX(jlo, jf1); jhi_f = MIN(jhi, jf2)
+        klo_f = MAX(klo, kf1); khi_f = MIN(khi, kf2)
+        c = dt / dx; h = 0.5_dp * c
+        theta = merge(2.0_dp, 1.0_dp, slope_type == 2)
+
+        ! ---- the cells: primitives, the bins' states and mass-weighted mean stopping times ----
+        do k = ku1, ku2; do j = ju1, ju2; do i = iu1, iu2; do l = 1, ngrid
+            rho_mix(l,i,j,k) = max(uloc(l,i,j,k,1), smallr)
+            eps_tot(l,i,j,k) = 0.0_dp
+            do jbin = 1, ntva
+                Mc(l,i,j,k,jbin) = max(uloc(l,i,j,k,ipah+jbin-1), 0.0_dp)
+                Nc(l,i,j,k,jbin) = max(uloc(l,i,j,k,gsd_iN(jbin)), 0.0_dp)
+                eps(l,i,j,k,jbin) = Mc(l,i,j,k,jbin) / rho_mix(l,i,j,k)
+                eps_tot(l,i,j,k) = eps_tot(l,i,j,k) + eps(l,i,j,k,jbin)
+            end do
+            eps_tot(l,i,j,k) = MIN(MAX(eps_tot(l,i,j,k), zero), 1.0_dp - smallr)
+            rho_gas_cell = rho_mix(l,i,j,k) * (one - eps_tot(l,i,j,k))
+            eken = 0.0_dp
+            do idim = 1, ndim
+                eken = eken + uloc(l,i,j,k,idim+1)**2
+            end do
+            eken = half * eken / rho_mix(l,i,j,k)**2
+            erad_cell = 0.0_dp
+#if NENER>0
+            do irad = 1, nener
+                erad_cell = erad_cell + uloc(l,i,j,k,nhydro+irad) / rho_mix(l,i,j,k)
+            end do
+#endif
+            eint = max((uloc(l,i,j,k,neul) / rho_mix(l,i,j,k)) - eken - erad_cell, smallc**2/gamma/(gamma-one))
+            Pg(l,i,j,k) = max((gamma - 1.0_dp) * rho_mix(l,i,j,k) * eint, smallr*smallc**2)
+            c_s(l,i,j,k) = sqrt(gamma * Pg(l,i,j,k) / rho_gas_cell)
+            do jbin = 1, ntva
+                call gsd_profile(jbin, Nc(l,i,j,k,jbin), Mc(l,i,j,k,jbin), lam, spk, us)
+                a_min = agrain_code(jbin) * gsd_rlo(jbin)**(1.0_dp/3.0_dp)
+                ts_mean(l,i,j,k,jbin) = epstein_coef * sgrain_code(jbin) * a_min * gsd_mass_mean_u(jbin, lam, spk, us) / &
+                    & max(rho_gas_cell * c_s(l,i,j,k), smallr)
+            end do
+        end do; end do; end do; end do
+
+        do idim = 1, ndim
+            io_l = 0; jo_l = 0; ko_l = 0
+            if (idim == 1) io_l = 1
+            if (idim == 2) jo_l = 1
+            if (idim == 3) ko_l = 1
+            ! ---- the drift at the bins' law nodes ----
+            do k = ku1, ku2; do j = ju1, ju2; do i = iu1, iu2; do l = 1, ngrid
+                ! the pressure gradient as calculate_pure_drag_fluxes: centred, one-sided at the stencil's edges
+                if (idim == 1) then
+                    if (i == iu1) then; grad_P = (Pg(l,i+1,j,k) - Pg(l,i,j,k)) / dx
+                    else if (i == iu2) then; grad_P = (Pg(l,i,j,k) - Pg(l,i-1,j,k)) / dx
+                    else; grad_P = (Pg(l,i+1,j,k) - Pg(l,i-1,j,k)) / (2.0_dp * dx)
+                    end if
+                else if (idim == 2) then
+                    if (j == ju1) then; grad_P = (Pg(l,i,j+1,k) - Pg(l,i,j,k)) / dx
+                    else if (j == ju2) then; grad_P = (Pg(l,i,j,k) - Pg(l,i,j-1,k)) / dx
+                    else; grad_P = (Pg(l,i,j+1,k) - Pg(l,i,j-1,k)) / (2.0_dp * dx)
+                    end if
+                else
+                    if (k == ku1) then; grad_P = (Pg(l,i,j,k+1) - Pg(l,i,j,k)) / dx
+                    else if (k == ku2) then; grad_P = (Pg(l,i,j,k) - Pg(l,i,j,k-1)) / dx
+                    else; grad_P = (Pg(l,i,j,k+1) - Pg(l,i,j,k-1)) / (2.0_dp * dx)
+                    end if
+                end if
+                D = grad_P / rho_mix(l,i,j,k)
+                rho_gas_cell = rho_mix(l,i,j,k) * (one - eps_tot(l,i,j,k))
+                if (use_w_drift_test) then
+                    ! the test drift; the gas moves against the dust's mass flux, with each bin's w^M
+                    f_in = 0.0_dp
+                    do jbin = 1, ntva
+                        do n = 1, gsd_nnode
+                            if (gsd_w_test_a0 > 0.0_dp) then
+                                wn(l,i,j,k,jbin,n) = w_drift_test(idim) * (tva_a_cm(jbin) * gsd_rlo(jbin)**(1.0_dp/3.0_dp) * &
+                                    & gsd_unode(n,jbin) / gsd_w_test_a0 - gsd_w_test_offset)
+                            else
+                                wn(l,i,j,k,jbin,n) = w_drift_test(idim)
+                            end if
+                        end do
+                        call gsd_profile(jbin, Nc(l,i,j,k,jbin), Mc(l,i,j,k,jbin), lam, spk, us)
+                        call gsd_flux_moments(jbin, lam, spk, us, wn(l,i,j,k,jbin,1:4), P, Q)
+                        f_in = f_in + eps(l,i,j,k,jbin) * (P(2) + Q(2))
+                    end do
+                    w_g(l,i,j,k) = -f_in / max(one - eps_tot(l,i,j,k), smallr)
+                else
+                    ! barycentric frame: w(a) = (t_s(a) - <t_s>) D, w_g = -<t_s> D
+                    avg_ts = sum(eps(l,i,j,k,1:ntva) * ts_mean(l,i,j,k,1:ntva))
+                    w_g(l,i,j,k) = -avg_ts * D
+                    w_cap = tva_wmax_cs * c_s(l,i,j,k)
+                    if (tva_wmax_cs > 0.0_dp) w_g(l,i,j,k) = max(min(w_g(l,i,j,k), w_cap), -w_cap)
+                    do jbin = 1, ntva
+                        a_min = agrain_code(jbin) * gsd_rlo(jbin)**(1.0_dp/3.0_dp)
+                        do n = 1, gsd_nnode
+                            ts_node = epstein_coef * sgrain_code(jbin) * a_min * gsd_unode(n,jbin) / &
+                                & max(rho_gas_cell * c_s(l,i,j,k), smallr)
+                            wn(l,i,j,k,jbin,n) = (ts_node - avg_ts) * D
+                            if (tva_wmax_cs > 0.0_dp) wn(l,i,j,k,jbin,n) = max(min(wn(l,i,j,k,jbin,n), w_cap), -w_cap)
+                        end do
+                        ! a quadratic or cubic law through capped nodes can exceed the cap between them: it is
+                        ! scaled to the cap (the piecewise-linear law never exceeds its nodes)
+                        if (tva_wmax_cs > 0.0_dp) then
+                            if (maxval(abs(wn(l,i,j,k,jbin,1:gsd_nnode))) >= w_cap) then
+                                wf = 0.0_dp
+                                wf(1:gsd_nnode) = wn(l,i,j,k,jbin,1:gsd_nnode)
+                                w_law = gsd_law_max_abs(jbin, wf)
+                                if (w_law > w_cap) wn(l,i,j,k,jbin,1:gsd_nnode) = wn(l,i,j,k,jbin,1:gsd_nnode) * (w_cap / w_law)
+                            end if
+                        end if
+                    end do
+                end if
+            end do; end do; end do; end do
+
+            ! the bins' mass-weighted drift in the grid's own cells, for the grain-grain collisions
+            if (present(wcell)) then
+                do k = 1, min(2, ku2); do j = 1, min(2, ju2); do i = 1, 2; do l = 1, ngrid
+                    do jbin = 1, ntva
+                        call gsd_profile(jbin, Nc(l,i,j,k,jbin), Mc(l,i,j,k,jbin), lam, spk, us)
+                        call gsd_flux_moments(jbin, lam, spk, us, wn(l,i,j,k,jbin,1:4), P, Q)
+                        wcell(l,i,j,k,jbin,idim) = P(2) + Q(2)
+                    end do
+                end do; end do; end do; end do
+            end if
+
+            ! ---- each cell's face states: N with its limited slope, M's clipped to the neighbours' mean masses ----
+            do k = klo, khi; do j = jlo, jhi; do i = ilo, ihi; do l = 1, ngrid
+                do jbin = 1, ntva
+                    dM = 0.0_dp; dN = 0.0_dp
+                    if (slope_type > 0) then
+                        dlft = Mc(l,i,j,k,jbin) - Mc(l,i-io_l,j-jo_l,k-ko_l,jbin)
+                        drgt = Mc(l,i+io_l,j+jo_l,k+ko_l,jbin) - Mc(l,i,j,k,jbin)
+                        dcen = half * (dlft + drgt)
+                        if (dlft * drgt > 0.0_dp) dM = sign(1.0_dp, dcen) * min(theta * min(abs(dlft), abs(drgt)), abs(dcen))
+                        dlft = Nc(l,i,j,k,jbin) - Nc(l,i-io_l,j-jo_l,k-ko_l,jbin)
+                        drgt = Nc(l,i+io_l,j+jo_l,k+ko_l,jbin) - Nc(l,i,j,k,jbin)
+                        dcen = half * (dlft + drgt)
+                        if (dlft * drgt > 0.0_dp) dN = sign(1.0_dp, dcen) * min(theta * min(abs(dlft), abs(drgt)), abs(dcen))
+                    end if
+                    ! the range of the mean masses M/Ntilde of the cell and its two neighbours (the filled ones), inside
+                    ! the bin (the bin's bounds for an empty cell)
+                    m_lo = gsd_rlo(jbin); m_hi = gsd_rhi(jbin)
+                    if (Nc(l,i,j,k,jbin) > 0.0_dp) then
+                        m_lo = huge(1.0_dp); m_hi = -huge(1.0_dp)
+                        do n = -1, 1
+                            nb = Nc(l,i+n*io_l,j+n*jo_l,k+n*ko_l,jbin)
+                            if (nb > 0.0_dp) then
+                                mb = Mc(l,i+n*io_l,j+n*jo_l,k+n*ko_l,jbin) / nb
+                                m_lo = min(m_lo, mb); m_hi = max(m_hi, mb)
+                            end if
+                        end do
+                        m_lo = max(m_lo, gsd_rlo(jbin)); m_hi = min(m_hi, gsd_rhi(jbin))
+                    end if
+                    ! N takes its full limited slope; M's half-slope its own, clipped so that both faces' mean masses
+                    ! stay in [m_lo, m_hi]: max(m_lo N_R - M, M - m_hi N_L) <= h_M <= min(m_hi N_R - M, M - m_lo N_L),
+                    ! never empty (N_L + N_R = 2N, m_lo <= M/N <= m_hi); a round-off crossing takes the midpoint. The
+                    ! mirror's _reconstruct (the user's construction, 2026-11-27)
+                    hN = 0.5_dp * dN
+                    nl_f = Nc(l,i,j,k,jbin) - hN; nr_f = Nc(l,i,j,k,jbin) + hN
+                    hmin = max(m_lo * nr_f - Mc(l,i,j,k,jbin), Mc(l,i,j,k,jbin) - m_hi * nl_f)
+                    hmax = min(m_hi * nr_f - Mc(l,i,j,k,jbin), Mc(l,i,j,k,jbin) - m_lo * nl_f)
+                    if (hmin <= hmax) then
+                        hM = min(max(0.5_dp * dM, hmin), hmax)
+                    else
+                        hM = 0.5_dp * (hmin + hmax)
+                    end if
+                    if (.not. (Nc(l,i,j,k,jbin) > 0.0_dp)) hM = 0.0_dp
+                    ! the face states, clamped into the bin against round-off
+                    NL(l,i,j,k,jbin) = max(nl_f, 0.0_dp)
+                    ML(l,i,j,k,jbin) = min(max(Mc(l,i,j,k,jbin) - hM, gsd_rlo(jbin) * NL(l,i,j,k,jbin)), &
+                        & gsd_rhi(jbin) * NL(l,i,j,k,jbin))
+                    NR(l,i,j,k,jbin) = max(nr_f, 0.0_dp)
+                    MR(l,i,j,k,jbin) = min(max(Mc(l,i,j,k,jbin) + hM, gsd_rlo(jbin) * NR(l,i,j,k,jbin)), &
+                        & gsd_rhi(jbin) * NR(l,i,j,k,jbin))
+                    call gsd_profile(jbin, NL(l,i,j,k,jbin), ML(l,i,j,k,jbin), lamL(l,i,j,k,jbin), spL(l,i,j,k,jbin), &
+                        & usL(l,i,j,k,jbin))
+                    call gsd_profile(jbin, NR(l,i,j,k,jbin), MR(l,i,j,k,jbin), lamR(l,i,j,k,jbin), spR(l,i,j,k,jbin), &
+                        & usR(l,i,j,k,jbin))
+                end do
+            end do; end do; end do; end do
+
+            ! ---- the fluxes ----
+            do k = merge(kf1, klo_f, idim == 3), merge(kf2, khi_f, idim == 3)
+            do j = merge(jf1, jlo_f, idim == 2), merge(jf2, jhi_f, idim == 2)
+            do i = merge(if1, ilo_f, idim == 1), merge(if2, ihi_f, idim == 1)
+                do l = 1, ngrid
+                    ! the gas enthalpy flux, as calculate_pure_drag_fluxes
+                    wg_face = 0.5_dp * (w_g(l,i-io_l,j-jo_l,k-ko_l) + w_g(l,i,j,k))
+                    if (wg_face >= 0.0_dp) then
+                        Pg_upwind = Pg(l,i-io_l,j-jo_l,k-ko_l)
+                    else
+                        Pg_upwind = Pg(l,i,j,k)
+                    end if
+                    eflux(l,i,j,k,idim) = wg_face * (gamma / (gamma - 1.0_dp)) * Pg_upwind * c
+                    ! the bins: the left cell's right-moving grains and the right cell's left-moving ones
+                    do jbin = 1, ntva
+                        wf = 0.0_dp
+                        wf(1:gsd_nnode) = 0.5_dp * (wn(l,i-io_l,j-jo_l,k-ko_l,jbin,1:gsd_nnode) + wn(l,i,j,k,jbin,1:gsd_nnode))
+                        call gsd_flux_moments(jbin, lamR(l,i-io_l,j-jo_l,k-ko_l,jbin), spR(l,i-io_l,j-jo_l,k-ko_l,jbin), &
+                            & usR(l,i-io_l,j-jo_l,k-ko_l,jbin), wf, PR_, QR_)
+                        call gsd_flux_moments(jbin, lamL(l,i-io_l,j-jo_l,k-ko_l,jbin), spL(l,i-io_l,j-jo_l,k-ko_l,jbin), &
+                            & usL(l,i-io_l,j-jo_l,k-ko_l,jbin), wf, PL_, QL_)
+                        FNp(jbin) = c * (NR(l,i-io_l,j-jo_l,k-ko_l,jbin) * (PR_(1) - h * PR_(3)) &
+                            & + h * NL(l,i-io_l,j-jo_l,k-ko_l,jbin) * PL_(3))
+                        FMp(jbin) = c * (MR(l,i-io_l,j-jo_l,k-ko_l,jbin) * (PR_(2) - h * PR_(4)) &
+                            & + h * ML(l,i-io_l,j-jo_l,k-ko_l,jbin) * PL_(4))
+                        call gsd_flux_moments(jbin, lamL(l,i,j,k,jbin), spL(l,i,j,k,jbin), usL(l,i,j,k,jbin), wf, PL_, QL_)
+                        call gsd_flux_moments(jbin, lamR(l,i,j,k,jbin), spR(l,i,j,k,jbin), usR(l,i,j,k,jbin), wf, PR_, QR_)
+                        FNn(jbin) = c * (NL(l,i,j,k,jbin) * (QL_(1) + h * QL_(3)) - h * NR(l,i,j,k,jbin) * QR_(3))
+                        FMn(jbin) = c * (ML(l,i,j,k,jbin) * (QL_(2) + h * QL_(4)) - h * MR(l,i,j,k,jbin) * QR_(4))
+                    end do
+                    ! room for the dust (as calculate_pure_drag_fluxes): every packet of the face scaled alike
+                    f_in = sum(FMp + FMn)
+                    if (f_in > 0.0_dp) then
+                        room = rho_mix(l,i,j,k) * (EPS_ROOM - eps_tot(l,i,j,k))
+                    else
+                        room = rho_mix(l,i-io_l,j-jo_l,k-ko_l) * (EPS_ROOM - eps_tot(l,i-io_l,j-jo_l,k-ko_l))
+                    end if
+                    room = max(room, 0.0_dp) / dble(2*ndim)
+                    if (abs(f_in) > room) then
+                        FNp = FNp * (room / abs(f_in)); FMp = FMp * (room / abs(f_in))
+                        FNn = FNn * (room / abs(f_in)); FMn = FMn * (room / abs(f_in))
+                    end if
+                    ! positivity: no packet takes more than 1/(2 ndim) of its donor's N or M; N and M alike
+                    do jbin = 1, ntva
+                        kp = 1.0_dp; kn = 1.0_dp
+                        if (FMp(jbin) > Mc(l,i-io_l,j-jo_l,k-ko_l,jbin) / dble(2*ndim)) &
+                            & kp = min(kp, Mc(l,i-io_l,j-jo_l,k-ko_l,jbin) / dble(2*ndim) / FMp(jbin))
+                        if (FNp(jbin) > Nc(l,i-io_l,j-jo_l,k-ko_l,jbin) / dble(2*ndim)) &
+                            & kp = min(kp, Nc(l,i-io_l,j-jo_l,k-ko_l,jbin) / dble(2*ndim) / FNp(jbin))
+                        if (-FMn(jbin) > Mc(l,i,j,k,jbin) / dble(2*ndim)) &
+                            & kn = min(kn, Mc(l,i,j,k,jbin) / dble(2*ndim) / (-FMn(jbin)))
+                        if (-FNn(jbin) > Nc(l,i,j,k,jbin) / dble(2*ndim)) &
+                            & kn = min(kn, Nc(l,i,j,k,jbin) / dble(2*ndim) / (-FNn(jbin)))
+                        dflux(l,i,j,k,jbin,idim) = kp * FMp(jbin) + kn * FMn(jbin)
+                        nflux(l,i,j,k,jbin,idim) = kp * FNp(jbin) + kn * FNn(jbin)
+                    end do
+                end do
+            end do; end do; end do
+        end do
+    end subroutine calculate_gsd_drag_fluxes
+#endif
 
     subroutine dust_diffusion_fine(ilevel)
         use amr_commons

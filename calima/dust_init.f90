@@ -8,7 +8,8 @@ module dust_init
     use dust_charging, only: init_dust_charging_isrf
     use dust_cooling, only: init_dust_coll_heating_BH80_cache
 #if NGSD > 0
-    use dust_gsd, only: gsd_init
+    use dust_gsd, only: gsd_init, gsd_nbin, gsd_rlo
+    use dust_gsd_closure, only: gsd_closure_init, gsd_run_kernel_test, gsd_unode, gsd_nnode
 #endif
 #ifdef RTZ
     use rtz_module, only:elements
@@ -198,9 +199,14 @@ module dust_init
             check_params_dust=.false.
         end if
 #if NGSD > 0
-        if (dust_tva) then
-            ! the TVA drift moves the bins' masses only; the per-moment drift of N and M is not in yet
-            if(myid==1)write(*,*)'Error: dust_tva is not available with NGSD=1 yet'
+        ! The GSD drift (calculate_gsd_drag_fluxes) is the Epstein pure-drag TVA of N and M: the drift with
+        ! radiation pressure (which the Draine drag also needs) and the TVA test problems are not in it yet
+        if (dust_tva .and. dust_radpressure) then
+            if(myid==1)write(*,*)'Error: dust_radpressure is not available with NGSD=1 yet'
+            check_params_dust=.false.
+        end if
+        if (dust_tva .and. tva_test_mode /= TVA_TEST_NONE) then
+            if(myid==1)write(*,*)'Error: tva_test_mode is not available with NGSD=1'
             check_params_dust=.false.
         end if
 #endif
@@ -1401,8 +1407,18 @@ module dust_init
         end if
 
 #if NGSD > 0
-        ! The GSD's number slots and the bins' bounds (calima/dust_gsd.f90)
+        ! The GSD's number slots and the bins' bounds (calima/dust_gsd.f90), then their profiles' tables and
+        ! the in-bin drift law (calima/dust_gsd_closure.f90)
         call gsd_init(myid)
+        call gsd_closure_init(gsd_drift_law, myid)
+        if (myid == 1) then
+            ! the sizes the drift is evaluated at (the TVA bins are the GSD bins, in the same order)
+            do ii = 1, gsd_nbin
+                write(*,'(A,I3,A,4ES22.14)') ' CALIMA GSD bin', ii, ': drift law radii [cm]', &
+                    & tva_a_cm(ii) * gsd_rlo(ii)**(1d0/3d0) * gsd_unode(1:gsd_nnode,ii)
+            end do
+        end if
+        if (gsd_kernel_test) call gsd_run_kernel_test()
 #endif
 
         ! 13. Print the CALIMA dust properties for the user
@@ -1460,7 +1476,7 @@ module dust_init
                 pah_AGBwinds,pah_sputtering,pah_pe_heating,pah_pe_heating_isrf,pah_pe_nolyman,H2onpah,&
                 ! Dust dynamics flags
                 dust_tva, dust_radpressure, dust_drift_collisions, use_w_drift_test, w_drift_test,drag_coefficient,&
-                tva_wmax_cs,drag_model,&
+                tva_wmax_cs,drag_model,gsd_drift_law,gsd_kernel_test,gsd_w_test_a0,gsd_w_test_offset,&
                 ! Dust modelling options
                 sputtering_model,accretion_model,shattering_model,coagulation_model,dust_velocity_model,charging_model,charging_table_label,ice_model,&
                 dust_ion_recombination,&

@@ -80,6 +80,13 @@ module dust_commons
     real(dp),dimension(:,:,:),allocatable :: tva_wdrift_batch  ! (nvector, ntva, ndim)
     logical ::use_w_drift_test=.false.           ! Override the drift velocity with a constant value for testing
     real(dp),dimension(1:3)::w_drift_test=0.0_dp ! Constant drift velocity for each dimension (X, Y, Z)
+    ! The two-moment GSD (NGSD=1, calima/dust_gsd*.f90): the in-bin drift law ('linear', 'quadratic' or 'cubic');
+    ! the parity test of its kernels with the pyCALIMA mirror; and, with use_w_drift_test, a test drift linear in
+    ! the grain radius, w(a) = w_drift_test (a/gsd_w_test_a0 - gsd_w_test_offset) (a uniform one while a0 = 0)
+    character(len=16)::gsd_drift_law='linear'
+    logical ::gsd_kernel_test=.false.
+    real(dp)::gsd_w_test_a0=0.0_dp               ! [cm]
+    real(dp)::gsd_w_test_offset=0.0_dp
     real(dp),dimension(1:ndust)::drag_coefficient=1d0 ! Constant drag coefficient for testing
     real(dp) ::epstein_coef=1d0                  ! sqrt(pi*gamma/8), set once in init_CALIMA_dust.
                                                  ! Epstein drag uses the MEAN thermal speed
