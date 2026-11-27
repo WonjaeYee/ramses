@@ -516,6 +516,11 @@ subroutine read_hydro_params(nml_ok)
       ipah  = idelay
       idust = idelay + npah
       idelay = idelay + npah + ndust
+#if NGSD > 0
+      ! the bins' number slots (calima/dust_gsd.f90): the PAH bins', then the dust bins'
+      ingsd = idelay
+      idelay = idelay + npah + ndust
+#endif
 #endif
   ivirial1=idelay
   ivirial2=idelay

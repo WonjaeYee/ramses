@@ -7,6 +7,9 @@ module dust_init
     use dust_commons
     use dust_charging, only: init_dust_charging_isrf
     use dust_cooling, only: init_dust_coll_heating_BH80_cache
+#if NGSD > 0
+    use dust_gsd, only: gsd_init
+#endif
 #ifdef RTZ
     use rtz_module, only:elements
 #endif
@@ -194,6 +197,13 @@ module dust_init
             if(myid==1)write(*,*)'Error: dust_radpressure has no effect without dust_tva=.true.'
             check_params_dust=.false.
         end if
+#if NGSD > 0
+        if (dust_tva) then
+            ! the TVA drift moves the bins' masses only; the per-moment drift of N and M is not in yet
+            if(myid==1)write(*,*)'Error: dust_tva is not available with NGSD=1 yet'
+            check_params_dust=.false.
+        end if
+#endif
         ! The drag law, decoded once: the TVA kernels test draine_on and draine_pz
         select case (trim(drag_model))
         case ('epstein')
@@ -1389,6 +1399,11 @@ module dust_init
             end if
             call clean_stop()
         end if
+
+#if NGSD > 0
+        ! The GSD's number slots and the bins' bounds (calima/dust_gsd.f90)
+        call gsd_init(myid)
+#endif
 
         ! 13. Print the CALIMA dust properties for the user
         if (myid == 1) then

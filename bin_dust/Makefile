@@ -102,6 +102,8 @@ endif
 NDUST = 4
 NPAH = 2
 NDCHEMTYPE = 2
+# Two-moment grain-size distribution? 1 = every PAH and dust bin also carries its number (calima/dust_gsd.f90)
+NGSD = 0
 
 # Compute NVAR
 NHYDRO = 2+$(NDIM)
@@ -120,6 +122,9 @@ ifeq ($(CO),1)
 endif
 ifeq ($(CALIMA),1)
    NVAR := $(NVAR)+$(NDUST)+$(NPAH)
+   ifeq ($(NGSD),1)
+      NVAR := $(NVAR)+$(NDUST)+$(NPAH)
+   endif
 endif
 
 # Set to one to use 'include "mpif.h"' instead of more recent "use mpi"
@@ -170,7 +175,7 @@ ifeq ($(LIGHT_MPI_COMM), 1)
    DEFINES += -DLIGHT_MPI_COMM
 endif
 ifeq ($(CALIMA),1)
-   DEFINES += -DCALIMA -DNDUST=$(NDUST) -DNPAH=$(NPAH) -DNDCHEMTYPE=$(NDCHEMTYPE)
+   DEFINES += -DCALIMA -DNDUST=$(NDUST) -DNPAH=$(NPAH) -DNDCHEMTYPE=$(NDCHEMTYPE) -DNGSD=$(NGSD)
 endif
 
 # For individual stars
@@ -332,7 +337,7 @@ ifeq ($(CALIMA),1)
    else ifeq ($(RT),1)
       MODOBJ += rt_parameters.o rt_hydro_commons.o
    endif
-   MODOBJ += dust_utils.o dustbin_types.o dust_commons.o dust_charging.o dust_cooling.o \
+   MODOBJ += dust_utils.o dustbin_types.o dust_commons.o dust_gsd.o dust_charging.o dust_cooling.o \
                dust_photophysics.o dust_radpressure.o dust_dynamics.o dust_seeding.o  \
                dust_surface_chemistry.o dust_rates.o dust_solver.o dust_interface.o \
                dust_init.o dust_test.o

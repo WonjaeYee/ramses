@@ -764,6 +764,9 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
                           tva_test_mode,TVA_TEST_IRTRAP,tva_wdrift,tva_wdrift_batch,ntva,pah_fion_vec
   use dust_optics, only: get_IR_mean_cross_sections
   use dust_interface, only: reset_cell_warm_starts
+#if NGSD > 0
+  use dust_gsd, only: gsd_rescale
+#endif
 #endif
   use mpi_mod
   implicit none
@@ -1817,6 +1820,12 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
      endif
 
 #ifdef CALIMA
+#if NGSD > 0
+      ! The bins' numbers at a fixed in-bin state: the dust update moves the masses only (dust_gsd)
+      do i=1,nleaf
+         call gsd_rescale(uold(ind_leaf(i),1:nvar), rho_pah(i,:)/scale_d, rho_dust(i,:)/scale_d)
+      end do
+#endif
       ! Update dust and PAH densities for CALIMA
       do i=1,nleaf
          uold(ind_leaf(i),idust:idust-1+ndust) = rho_dust(i,:) / scale_d
@@ -2478,9 +2487,14 @@ end subroutine ps_prolong
 !###########################################################
 subroutine ps_check_cells(ind_leaf,nleaf)
   ! Consistency check of leaf cells (called from cooling_fine before the chemistry):
-  ! count cells beyond passive_tol and, with passive_renorm, renormalise them.
+  ! count cells beyond passive_tol and, with passive_renorm, renormalise them. With NGSD=1,
+  ! also bring every GSD bin whose mean grain mass lies outside the bin back to its bounds, and count
+  ! those beyond passive_tol (dust_gsd's gsd_clip).
   use amr_commons
   use hydro_commons
+#if NGSD > 0
+  use dust_gsd, only: gsd_clip
+#endif
   implicit none
   integer::nleaf
   integer,dimension(1:nvector)::ind_leaf
@@ -2524,6 +2538,9 @@ subroutine ps_check_cells(ind_leaf,nleaf)
            end if
         end if
      end do
+#if NGSD > 0
+     ps_nbad_gsd=ps_nbad_gsd+gsd_clip(uold(ic,1:nvar),passive_tol,ps_maxdev_gsd)
+#endif
   end do
 end subroutine ps_check_cells
 !###########################################################
@@ -2551,6 +2568,17 @@ subroutine ps_report
           & nglob(1),' top>tol',nglob(2),' maxdev',dglob(1),' ions>tol',nglob(3), &
           & ' maxdev',dglob(2),' renorm',nglob(4)
   end if
+#if NGSD > 0
+  nloc(1)=ps_nbad_gsd; dloc(1)=ps_maxdev_gsd
+#ifndef WITHOUTMPI
+  call MPI_ALLREDUCE(nloc(1),nglob(1),1,MPI_INTEGER8,MPI_SUM,MPI_COMM_WORLD,info)
+  call MPI_ALLREDUCE(dloc(1),dglob(1),1,MPI_DOUBLE_PRECISION,MPI_MAX,MPI_COMM_WORLD,info)
+#else
+  nglob(1)=nloc(1); dglob(1)=dloc(1)
+#endif
+  if(myid==1)write(*,'(A,I10,A,ES9.2)')' GSD check: bins clipped to their bounds',nglob(1),' maxdev',dglob(1)
+  ps_nbad_gsd=0; ps_maxdev_gsd=0
+#endif
   ps_ncheck=0; ps_nbad_top=0; ps_nbad_child=0; ps_nrenorm=0
   ps_maxdev_top=0; ps_maxdev_child=0
 end subroutine ps_report

@@ -69,6 +69,15 @@ module hydro_parameters
 #endif
   integer, parameter :: ndust = NDUST
   integer, parameter :: npah = NPAH
+  ! NGSD=1: the two-moment grain-size distribution, every PAH and dust bin also carrying its number
+  ! (calima/dust_gsd.f90); NGSD=0: one mass density per bin
+#ifndef NGSD
+#define NGSD 0
+#endif
+#if NGSD != 0 && NGSD != 1
+#error NGSD must be 0 or 1
+#endif
+  integer, parameter :: ngsd = NGSD
 #endif
 
   ! Where the tables for RTZ and CALIMA are stored
@@ -172,6 +181,7 @@ module hydro_parameters
 #ifdef CALIMA
   integer::idust=nhydro+1
   integer::ipah=nhydro+1
+  integer::ingsd=nhydro+1 ! the first GSD number slot (NGSD=1)
 #endif
 
   real(dp)::noadvect_init=-1.d0

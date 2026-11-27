@@ -37,6 +37,9 @@ subroutine init_flow_fine(ilevel)
 #if USE_TURB==1
   use turb_commons
 #endif
+#if NGSD > 0
+  use dust_gsd, only: gsd_fill_number
+#endif
   implicit none
 #ifndef WITHOUTMPI
   integer::info,info2,dummy_io
@@ -509,6 +512,10 @@ subroutine init_flow_fine(ilevel)
 #ifdef RTZ
            ! condinit gives x_ion*rho for the ions: store x_ion*rho_element
            call ps_frac_to_mass(uu,ngrid)
+#endif
+#if NGSD > 0
+           ! a GSD bin given a mass and no number: all its grains at the reference mass (dust_gsd)
+           call gsd_fill_number(uu,nvector,ngrid)
 #endif
            ! Scatter variables
            do ivar=1,nvar+3

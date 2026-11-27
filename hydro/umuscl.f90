@@ -26,6 +26,9 @@ subroutine unsplit(uin,gravin,pin,flux,tmp,dx,dy,dz,dt,ngrid)
 #ifdef RTZ
   use hydro_commons, only: ps_active
 #endif
+#if NGSD > 0
+  use dust_gsd, only: gsd_cell_ratios
+#endif
   implicit none
 
   integer ::ngrid
@@ -99,6 +102,10 @@ subroutine unsplit(uin,gravin,pin,flux,tmp,dx,dy,dz,dt,ngrid)
 #ifdef RTZ
   ! Consistent multi-fluid advection: the targets of the cells (CMA in cmpflxm)
   if(ps_active)call ps_cma_cell_targets(qin,ngrid)
+#endif
+#if NGSD > 0
+  ! the cells' in-bin states, for their face numbers in cmpflxm (dust_gsd)
+  call gsd_cell_ratios(qin,ngrid)
 #endif
 
   ! Solve for 1D flux in X direction
@@ -729,6 +736,9 @@ subroutine cmpflxm(qm,im1,im2,jm1,jm2,km1,km2, &
 #ifdef RTZ
   use hydro_commons, only: ps_active,ps_ttop,ps_rch
 #endif
+#if NGSD > 0
+  use dust_gsd, only: gsd_face_from_mass, gsd_rcell
+#endif
   implicit none
 
   integer ::ngrid
@@ -811,6 +821,12 @@ subroutine cmpflxm(qm,im1,im2,jm1,jm2,km1,km2, &
               call ps_cma_target(qleft ,nvector,ngrid,ps_ttop(1,i-i0,j-j0,k-k0),ps_rch(1,1,i-i0,j-j0,k-k0))
               call ps_cma_target(qright,nvector,ngrid,ps_ttop(1,i,j,k),ps_rch(1,1,i,j,k))
            end if
+#endif
+#if NGSD > 0
+           ! each GSD bin's face number from its face mass and the in-bin state of the face's cell (dust_gsd):
+           ! qleft is the face of cell (i,j,k) - e_xdim, qright of cell (i,j,k)
+           call gsd_face_from_mass(qleft ,nvector,ngrid,gsd_rcell(:,:,i-i0,j-j0,k-k0))
+           call gsd_face_from_mass(qright,nvector,ngrid,gsd_rcell(:,:,i,j,k))
 #endif
            ! Solve Riemann problem
            if(riemann.eq.'acoustic')then

@@ -194,6 +194,15 @@ subroutine backup_hydro(filename, filename_desc)
                           end if
                        end do
                     end if
+#if NGSD > 0
+                    ! the GSD bins' numbers, as N m_ref / rho (calima/dust_gsd.f90)
+                    do i_pah = 1, npah
+                       if (ingsd+i_pah-1 == ivar) write(field_name, '("PAHBinN_", i0.2)') i_pah
+                    end do
+                    do i_dust = 1, ndust
+                       if (ingsd+npah+i_dust-1 == ivar) write(field_name, '("DustBinN_", i0.2)') i_dust
+                    end do
+#endif
 #endif
 
                     if (len_trim(field_name).eq.0) then

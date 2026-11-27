@@ -292,6 +292,9 @@ subroutine interpol_hydro(u1,u2,nn)
   use amr_commons
   use hydro_commons
   use poisson_commons
+#if NGSD > 0
+  use dust_gsd, only: gsd_prolong
+#endif
   implicit none
   integer::nn
   real(dp),dimension(1:nvector,0:twondim  ,1:nvar)::u1
@@ -416,6 +419,10 @@ subroutine interpol_hydro(u1,u2,nn)
   ! Species sums of the children equal to their parent's (rho, element), each
   ! species still conserved: see ps_prolong (hydro/cooling_fine.f90)
   if(ps_active)call ps_prolong(u1,u2,nn)
+#endif
+#if NGSD > 0
+  ! each child at its parent's in-bin state ("parent s", dust_gsd)
+  call gsd_prolong(u1,u2,nvector,twotondim,twondim,nn)
 #endif
 
   ! If necessary, convert children internal energy into total energy
