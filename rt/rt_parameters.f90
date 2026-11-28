@@ -246,6 +246,13 @@ module rt_parameters
   ! kept so for bit-identical results). They bias an H II front by ~10% (0.01/0.01/0.02 is within
   ! 1% of converged): see notebooks/matched/README.md, "The substep tolerance".
   real(dp)::rtz_T_frac=0.1, rtz_x_frac=0.1, rtz_Np_frac=0.2, rtz_Fp_frac=0.5
+  ! rtz_Fp_check_cN: measure each group's flux change in the substep check against c (Np + Np_MIN), the largest
+  ! flux its photons can carry (reduce_flux keeps |Fp| <= c Np), instead of |Fp| + c Np_MIN. The check is then never
+  ! stricter than the original one, and a flux far below c Np (a diffuse field, or one the gas absorbs within the
+  ! substep, as with rt_otsa=.false. in dense dusty gas) no longer forces many substeps. The IR group (rt_isIR)
+  ! keeps the original check: with IR trapping its Np holds the trapped photons during the solve, its Fp does not.
+  ! .false. (default): the original check.
+  logical::rtz_Fp_check_cN=.false.
   ! H and He by a coupled implicit solve in each substep, in place of the per-stage update.
   ! rtz_hhe_nsub: its sub-steps per substep (rates frozen); a stage alone relaxes exactly, so they only cut the
   ! error of the coupling between stages
