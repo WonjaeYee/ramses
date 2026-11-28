@@ -27,6 +27,9 @@ module dust_rates
     logical, allocatable, save :: cached_shat_on(:,:)
     ! log10 of the gas temperature and of the FUV field of the dust update (compute_rate_caches), for the rates
     real(dp), save :: rc_lT = 0d0, rc_lG0 = 0d0
+    ! log10(0) = -Inf (init_rate_constants), for rc_lG0 where G0 = 0: the value log10 gives, without its
+    ! divide-by-zero exception (which aborts builds with -ffpe-trap=zero)
+    real(dp), save :: rc_log10_zero = 0d0
     ! Constants of the bins and pairs, set once at init (init_rate_constants), each the expression the rates
     ! evaluated in every call: the accretion limiter denominators el_mfractions(k) sqrt(el_atomic_masses_g(k)),
     ! the coagulation mass fractions m_i/(m_i+m_k), m_k/(m_i+m_k), the geometric cross sections pi (a_1+a_2)^2 of
@@ -39,8 +42,10 @@ module dust_rates
 
     subroutine init_rate_constants()
         ! The constants above, from the bin properties (dust_init, after they are set)
+        use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_negative_inf
         integer :: ii, kk, pp, jj, ii1, ii2, kk_loc, nmax
         real(dp) :: mi, mk, msum
+        rc_log10_zero = ieee_value(1d0, ieee_negative_inf)
         nmax = 1
         do ii = 1, ndust
             nmax = max(nmax, dustbins_props(ii)%nelements)
@@ -158,7 +163,11 @@ module dust_rates
         real(dp), dimension(1:max(1, ndust)) :: enhan_factor   ! fixed size: no allocation per call
         
         rc_lT = log10(dust_info%local_Tk)    ! the rates' log10 T and log10 G0 (once per dust update)
-        rc_lG0 = log10(dust_info%local_G0)
+        if (dust_info%local_G0 == 0d0) then
+            rc_lG0 = rc_log10_zero
+        else
+            rc_lG0 = log10(dust_info%local_G0)
+        end if
         call ensure_rate_caches(dust_info)
         
         if (dust_eq_test) then
