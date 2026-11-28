@@ -10,9 +10,9 @@ mirror is `pycalima.gsd.drift` (branch `feature/gsd`).
   β(q) table built at start-up, as the mirror's, in the log mean mass q = ln(m̄/m_min)/ln η. A state too close to an
   edge for any power law is a spike at its mean mass.
 - **The drift law.** Inside a bin, w(a) is a polynomial through its values at the law's radii:
-  - `linear` (the default): piecewise linear through the edges and the geometric centre;
+  - `linear`: piecewise linear through the edges and the geometric centre;
   - `quadratic`: through the same three radii;
-  - `cubic`: through the edges and the geometric thirds (`gsd_drift_law`).
+  - `cubic` (the default since 2026-11-28): through the edges and the geometric thirds (`gsd_drift_law`).
 
   The radii are printed at start-up (`CALIMA GSD bin k: drift law radii [cm]`). The drift is the Epstein one, in
   the barycentric frame. With `use_w_drift_test` and `gsd_w_test_a0 > 0` it is the test drift

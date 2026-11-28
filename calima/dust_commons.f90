@@ -83,7 +83,7 @@ module dust_commons
     ! The two-moment GSD (NGSD=1, calima/dust_gsd*.f90): the in-bin drift law ('linear', 'quadratic' or 'cubic');
     ! the parity test of its kernels with the pyCALIMA mirror; and, with use_w_drift_test, a test drift linear in
     ! the grain radius, w(a) = w_drift_test (a/gsd_w_test_a0 - gsd_w_test_offset) (a uniform one while a0 = 0)
-    character(len=16)::gsd_drift_law='linear'
+    character(len=16)::gsd_drift_law='cubic'
     logical ::gsd_kernel_test=.false.
     real(dp)::gsd_w_test_a0=0.0_dp               ! [cm]
     real(dp)::gsd_w_test_offset=0.0_dp
