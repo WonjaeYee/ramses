@@ -2091,7 +2091,8 @@ module dust_dynamics
         use hydro_parameters
         use const
         use dust_gsd, only: gsd_iN, gsd_rlo, gsd_rhi
-        use dust_gsd_closure, only: gsd_profile, gsd_flux_moments, gsd_mass_mean_u, gsd_unode, gsd_nnode, gsd_law_max_abs
+        use dust_gsd_closure, only: gsd_profile, gsd_flux_moments, gsd_mass_mean_u, gsd_unode, gsd_nnode, gsd_law_max_abs, &
+            & gsd_rlo13, gsd_law_t, gsd_state_t, gsd_law_analyse, gsd_state_init, gsd_state_moments
         implicit none
         integer, intent(in) :: ngrid
         real(dp), intent(in) :: dx, dt
@@ -2104,18 +2105,21 @@ module dust_dynamics
         real(dp), parameter :: EPS_ROOM = 0.999_dp
         ! cell fields and the per-direction face states (allocated once: they would not fit on the stack)
         real(dp), allocatable, dimension(:,:,:,:), save :: Pg, rho_mix, c_s, eps_tot, w_g
-        real(dp), allocatable, dimension(:,:,:,:,:), save :: Mc, Nc, eps, ts_mean, NL, ML, NR, MR, lamL, lamR, usL, usR
-        logical, allocatable, dimension(:,:,:,:,:), save :: spL, spR
+        real(dp), allocatable, dimension(:,:,:,:,:), save :: Mc, Nc, eps, ts_mean, NL, ML, NR, MR
+        type(gsd_state_t), allocatable, dimension(:,:,:,:,:), save :: stL, stR     ! the face states' profiles
+        real(dp), allocatable, dimension(:,:,:,:,:), save :: lamC, usC                ! the cells' profiles
+        logical, allocatable, dimension(:,:,:,:,:), save :: spC
         real(dp), allocatable, dimension(:,:,:,:,:,:), save :: wn
-        integer  :: l, i, j, k, jbin, idim, n, io_l, jo_l, ko_l
+        type(gsd_law_t) :: law
+        integer  :: l, i, j, k, jbin, idim, n, io_l, jo_l, ko_l, n_out, i_out
         integer  :: ilo, ihi, jlo, jhi, klo, khi, ilo_f, ihi_f, jlo_f, jhi_f, klo_f, khi_f
         real(dp) :: eken, erad_cell, eint, rho_gas_cell, grad_P, D, avg_ts, theta, c, h, room, f_in, w_cap
-        real(dp) :: dlft, drgt, dcen, dM, dN, lam, us, a_min, ts_node, Pg_upwind, wg_face
+        real(dp) :: dlft, drgt, dcen, dM, dN, lam, us, ts_node, Pg_upwind, wg_face
         real(dp) :: w_law, m_lo, m_hi, nb, mb, hN, hM, nl_f, nr_f, hmin, hmax
         real(dp), dimension(1:4) :: wf, P, Q, PL_, QL_, PR_, QR_
-        real(dp), dimension(1:ntva) :: FNp, FMp, FNn, FMn
+        real(dp), dimension(1:ntva) :: FNp, FMp, FNn, FMn, ts_pre, a_test
         real(dp) :: kp, kn
-        logical  :: spk
+        logical  :: spk, need
         integer  :: irad
 
         if (.not. allocated(Pg)) then
@@ -2126,9 +2130,9 @@ module dust_dynamics
                 & eps(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), ts_mean(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
                 & NL(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), ML(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
                 & NR(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), MR(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
-                & lamL(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), lamR(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
-                & usL(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), usR(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
-                & spL(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), spR(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
+                & stL(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), stR(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
+                & lamC(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), usC(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
+                & spC(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva), &
                 & wn(nvector,iu1:iu2,ju1:ju2,ku1:ku2,ntva,4))
         end if
         dflux = 0.0_dp; nflux = 0.0_dp; eflux = 0.0_dp
@@ -2141,9 +2145,21 @@ module dust_dynamics
         klo_f = MAX(klo, kf1); khi_f = MIN(khi, kf2)
         c = dt / dx; h = 0.5_dp * c
         theta = merge(2.0_dp, 1.0_dp, slope_type == 2)
+        ! the bins' constant factors of t_s and of the test drift (the same doubles as per cell)
+        do jbin = 1, ntva
+            ts_pre(jbin) = epstein_coef * sgrain_code(jbin) * (agrain_code(jbin) * gsd_rlo13(jbin))
+            a_test(jbin) = tva_a_cm(jbin) * gsd_rlo13(jbin)
+        end do
 
         ! ---- the cells: primitives, the bins' states and mass-weighted mean stopping times ----
+        ! Only the cells some face of the grid uses: at most one index outside the grid's own 1..2 (the
+        ! primitives), and that one in 0..3 (the mean stopping times, for the drift at the law nodes)
         do k = ku1, ku2; do j = ju1, ju2; do i = iu1, iu2; do l = 1, ngrid
+            n_out = 0; i_out = 1
+            if (i < 1 .or. i > 2) then; n_out = n_out + 1; i_out = i; end if
+            if (j < 1 .or. j > 2) then; n_out = n_out + 1; i_out = j; end if
+            if (k < 1 .or. k > 2) then; n_out = n_out + 1; i_out = k; end if
+            if (n_out > 1) cycle
             rho_mix(l,i,j,k) = max(uloc(l,i,j,k,1), smallr)
             eps_tot(l,i,j,k) = 0.0_dp
             do jbin = 1, ntva
@@ -2168,10 +2184,11 @@ module dust_dynamics
             eint = max((uloc(l,i,j,k,neul) / rho_mix(l,i,j,k)) - eken - erad_cell, smallc**2/gamma/(gamma-one))
             Pg(l,i,j,k) = max((gamma - 1.0_dp) * rho_mix(l,i,j,k) * eint, smallr*smallc**2)
             c_s(l,i,j,k) = sqrt(gamma * Pg(l,i,j,k) / rho_gas_cell)
+            if (i_out < 0 .or. i_out > 3) cycle
             do jbin = 1, ntva
                 call gsd_profile(jbin, Nc(l,i,j,k,jbin), Mc(l,i,j,k,jbin), lam, spk, us)
-                a_min = agrain_code(jbin) * gsd_rlo(jbin)**(1.0_dp/3.0_dp)
-                ts_mean(l,i,j,k,jbin) = epstein_coef * sgrain_code(jbin) * a_min * gsd_mass_mean_u(jbin, lam, spk, us) / &
+                lamC(l,i,j,k,jbin) = lam; spC(l,i,j,k,jbin) = spk; usC(l,i,j,k,jbin) = us
+                ts_mean(l,i,j,k,jbin) = ts_pre(jbin) * gsd_mass_mean_u(jbin, lam, spk, us) / &
                     & max(rho_gas_cell * c_s(l,i,j,k), smallr)
             end do
         end do; end do; end do; end do
@@ -2181,8 +2198,20 @@ module dust_dynamics
             if (idim == 1) io_l = 1
             if (idim == 2) jo_l = 1
             if (idim == 3) ko_l = 1
-            ! ---- the drift at the bins' law nodes ----
+            ! ---- the drift at the bins' law nodes, in the faces' cells: 0..3 along idim, 1..2 across ----
             do k = ku1, ku2; do j = ju1, ju2; do i = iu1, iu2; do l = 1, ngrid
+                need = .true.
+                if (idim == 1) then; need = (i >= 0 .and. i <= 3)
+                else if (i < 1 .or. i > 2) then; need = .false.; end if
+                if (ndim > 1) then
+                    if (idim == 2) then; need = need .and. (j >= 0 .and. j <= 3)
+                    else if (j < 1 .or. j > 2) then; need = .false.; end if
+                end if
+                if (ndim > 2) then
+                    if (idim == 3) then; need = need .and. (k >= 0 .and. k <= 3)
+                    else if (k < 1 .or. k > 2) then; need = .false.; end if
+                end if
+                if (.not. need) cycle
                 ! the pressure gradient as calculate_pure_drag_fluxes: centred, one-sided at the stencil's edges
                 if (idim == 1) then
                     if (i == iu1) then; grad_P = (Pg(l,i+1,j,k) - Pg(l,i,j,k)) / dx
@@ -2208,14 +2237,14 @@ module dust_dynamics
                     do jbin = 1, ntva
                         do n = 1, gsd_nnode
                             if (gsd_w_test_a0 > 0.0_dp) then
-                                wn(l,i,j,k,jbin,n) = w_drift_test(idim) * (tva_a_cm(jbin) * gsd_rlo(jbin)**(1.0_dp/3.0_dp) * &
+                                wn(l,i,j,k,jbin,n) = w_drift_test(idim) * (a_test(jbin) * &
                                     & gsd_unode(n,jbin) / gsd_w_test_a0 - gsd_w_test_offset)
                             else
                                 wn(l,i,j,k,jbin,n) = w_drift_test(idim)
                             end if
                         end do
-                        call gsd_profile(jbin, Nc(l,i,j,k,jbin), Mc(l,i,j,k,jbin), lam, spk, us)
-                        call gsd_flux_moments(jbin, lam, spk, us, wn(l,i,j,k,jbin,1:4), P, Q)
+                        call gsd_flux_moments(jbin, lamC(l,i,j,k,jbin), spC(l,i,j,k,jbin), usC(l,i,j,k,jbin), &
+                            & wn(l,i,j,k,jbin,1:4), P, Q)
                         f_in = f_in + eps(l,i,j,k,jbin) * (P(2) + Q(2))
                     end do
                     w_g(l,i,j,k) = -f_in / max(one - eps_tot(l,i,j,k), smallr)
@@ -2226,10 +2255,8 @@ module dust_dynamics
                     w_cap = tva_wmax_cs * c_s(l,i,j,k)
                     if (tva_wmax_cs > 0.0_dp) w_g(l,i,j,k) = max(min(w_g(l,i,j,k), w_cap), -w_cap)
                     do jbin = 1, ntva
-                        a_min = agrain_code(jbin) * gsd_rlo(jbin)**(1.0_dp/3.0_dp)
                         do n = 1, gsd_nnode
-                            ts_node = epstein_coef * sgrain_code(jbin) * a_min * gsd_unode(n,jbin) / &
-                                & max(rho_gas_cell * c_s(l,i,j,k), smallr)
+                            ts_node = ts_pre(jbin) * gsd_unode(n,jbin) / max(rho_gas_cell * c_s(l,i,j,k), smallr)
                             wn(l,i,j,k,jbin,n) = (ts_node - avg_ts) * D
                             if (tva_wmax_cs > 0.0_dp) wn(l,i,j,k,jbin,n) = max(min(wn(l,i,j,k,jbin,n), w_cap), -w_cap)
                         end do
@@ -2251,15 +2278,19 @@ module dust_dynamics
             if (present(wcell)) then
                 do k = 1, min(2, ku2); do j = 1, min(2, ju2); do i = 1, 2; do l = 1, ngrid
                     do jbin = 1, ntva
-                        call gsd_profile(jbin, Nc(l,i,j,k,jbin), Mc(l,i,j,k,jbin), lam, spk, us)
-                        call gsd_flux_moments(jbin, lam, spk, us, wn(l,i,j,k,jbin,1:4), P, Q)
+                        call gsd_flux_moments(jbin, lamC(l,i,j,k,jbin), spC(l,i,j,k,jbin), usC(l,i,j,k,jbin), &
+                            & wn(l,i,j,k,jbin,1:4), P, Q)
                         wcell(l,i,j,k,jbin,idim) = P(2) + Q(2)
                     end do
                 end do; end do; end do; end do
             end if
 
             ! ---- each cell's face states: N with its limited slope, M's clipped to the neighbours' mean masses ----
+            ! (the faces' cells: 1..2 across idim)
             do k = klo, khi; do j = jlo, jhi; do i = ilo, ihi; do l = 1, ngrid
+                if (idim /= 1 .and. (i < 1 .or. i > 2)) cycle
+                if (idim /= 2 .and. ndim > 1 .and. (j < 1 .or. j > 2)) cycle
+                if (idim /= 3 .and. ndim > 2 .and. (k < 1 .or. k > 2)) cycle
                 do jbin = 1, ntva
                     dM = 0.0_dp; dN = 0.0_dp
                     if (slope_type > 0) then
@@ -2307,17 +2338,21 @@ module dust_dynamics
                     NR(l,i,j,k,jbin) = max(nr_f, 0.0_dp)
                     MR(l,i,j,k,jbin) = min(max(Mc(l,i,j,k,jbin) + hM, gsd_rlo(jbin) * NR(l,i,j,k,jbin)), &
                         & gsd_rhi(jbin) * NR(l,i,j,k,jbin))
-                    call gsd_profile(jbin, NL(l,i,j,k,jbin), ML(l,i,j,k,jbin), lamL(l,i,j,k,jbin), spL(l,i,j,k,jbin), &
-                        & usL(l,i,j,k,jbin))
-                    call gsd_profile(jbin, NR(l,i,j,k,jbin), MR(l,i,j,k,jbin), lamR(l,i,j,k,jbin), spR(l,i,j,k,jbin), &
-                        & usR(l,i,j,k,jbin))
+                    ! their profiles, with the powers both faces use
+                    call gsd_profile(jbin, NL(l,i,j,k,jbin), ML(l,i,j,k,jbin), lam, spk, us)
+                    call gsd_state_init(jbin, lam, spk, us, stL(l,i,j,k,jbin))
+                    call gsd_profile(jbin, NR(l,i,j,k,jbin), MR(l,i,j,k,jbin), lam, spk, us)
+                    call gsd_state_init(jbin, lam, spk, us, stR(l,i,j,k,jbin))
                 end do
             end do; end do; end do; end do
 
-            ! ---- the fluxes ----
+            ! ---- the fluxes, through the grid's own faces (1..2 across idim) ----
             do k = merge(kf1, klo_f, idim == 3), merge(kf2, khi_f, idim == 3)
             do j = merge(jf1, jlo_f, idim == 2), merge(jf2, jhi_f, idim == 2)
             do i = merge(if1, ilo_f, idim == 1), merge(if2, ihi_f, idim == 1)
+                if (idim /= 1 .and. i > 2) cycle
+                if (idim /= 2 .and. ndim > 1 .and. j > 2) cycle
+                if (idim /= 3 .and. ndim > 2 .and. k > 2) cycle
                 do l = 1, ngrid
                     ! the gas enthalpy flux, as calculate_pure_drag_fluxes
                     wg_face = 0.5_dp * (w_g(l,i-io_l,j-jo_l,k-ko_l) + w_g(l,i,j,k))
@@ -2327,20 +2362,20 @@ module dust_dynamics
                         Pg_upwind = Pg(l,i,j,k)
                     end if
                     eflux(l,i,j,k,idim) = wg_face * (gamma / (gamma - 1.0_dp)) * Pg_upwind * c
-                    ! the bins: the left cell's right-moving grains and the right cell's left-moving ones
+                    ! the bins: the left cell's right-moving grains and the right cell's left-moving ones, the face's
+                    ! law analysed once for the four states; the left face states only for the predictor's w^2 terms
                     do jbin = 1, ntva
                         wf = 0.0_dp
                         wf(1:gsd_nnode) = 0.5_dp * (wn(l,i-io_l,j-jo_l,k-ko_l,jbin,1:gsd_nnode) + wn(l,i,j,k,jbin,1:gsd_nnode))
-                        call gsd_flux_moments(jbin, lamR(l,i-io_l,j-jo_l,k-ko_l,jbin), spR(l,i-io_l,j-jo_l,k-ko_l,jbin), &
-                            & usR(l,i-io_l,j-jo_l,k-ko_l,jbin), wf, PR_, QR_)
-                        call gsd_flux_moments(jbin, lamL(l,i-io_l,j-jo_l,k-ko_l,jbin), spL(l,i-io_l,j-jo_l,k-ko_l,jbin), &
-                            & usL(l,i-io_l,j-jo_l,k-ko_l,jbin), wf, PL_, QL_)
+                        call gsd_law_analyse(jbin, wf, law)
+                        call gsd_state_moments(jbin, stR(l,i-io_l,j-jo_l,k-ko_l,jbin), law, .true., .true., PR_)
+                        call gsd_state_moments(jbin, stL(l,i-io_l,j-jo_l,k-ko_l,jbin), law, .true., .false., PL_)
                         FNp(jbin) = c * (NR(l,i-io_l,j-jo_l,k-ko_l,jbin) * (PR_(1) - h * PR_(3)) &
                             & + h * NL(l,i-io_l,j-jo_l,k-ko_l,jbin) * PL_(3))
                         FMp(jbin) = c * (MR(l,i-io_l,j-jo_l,k-ko_l,jbin) * (PR_(2) - h * PR_(4)) &
                             & + h * ML(l,i-io_l,j-jo_l,k-ko_l,jbin) * PL_(4))
-                        call gsd_flux_moments(jbin, lamL(l,i,j,k,jbin), spL(l,i,j,k,jbin), usL(l,i,j,k,jbin), wf, PL_, QL_)
-                        call gsd_flux_moments(jbin, lamR(l,i,j,k,jbin), spR(l,i,j,k,jbin), usR(l,i,j,k,jbin), wf, PR_, QR_)
+                        call gsd_state_moments(jbin, stL(l,i,j,k,jbin), law, .false., .true., QL_)
+                        call gsd_state_moments(jbin, stR(l,i,j,k,jbin), law, .false., .false., QR_)
                         FNn(jbin) = c * (NL(l,i,j,k,jbin) * (QL_(1) + h * QL_(3)) - h * NR(l,i,j,k,jbin) * QR_(3))
                         FMn(jbin) = c * (ML(l,i,j,k,jbin) * (QL_(2) + h * QL_(4)) - h * MR(l,i,j,k,jbin) * QR_(4))
                     end do

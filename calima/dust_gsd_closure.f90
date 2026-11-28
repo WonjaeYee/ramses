@@ -19,8 +19,22 @@
 ! gsd_flux_moments gives int w dN and int w^2 dN of the right- and left-moving grains of a state
 ! (per unit N; with m dN per unit M), in closed form: each piece is split at its derivative's zeros into
 ! monotone parts, each part at its own zero, and u^(lambda+j) is integrated exactly on each part. The
-! powers come from two pow calls per interval and a recurrence. gsd_law_max_abs gives the law's
-! maximum |w| over the bin, for the drift CFL.
+! powers come from one pow per interval end and a recurrence. gsd_law_max_abs gives the law's maximum
+! |w| over the bin, for the drift CFL.
+!
+! The drift's face loop uses the same arithmetic in three parts, so that nothing is computed twice
+! (results identical to gsd_flux_moments to the bit): gsd_law_analyse splits a face's law into its
+! one-signed intervals once for the four face states that cross it; gsd_state_init gives a state's
+! normalisations and its powers at the bin's fixed knots (its top edge, and the centre node of the
+! piecewise-linear law) once for the two faces it crosses; gsd_state_moments integrates one state over
+! the intervals of one sign. The profile's table lookup goes through a guide (O(1), the bisection's
+! interval) and a table of the intervals' slopes.
+!
+! Two shortcuts change the arithmetic at round-off (the cost study drift_cost_20261127):
+! - a law whose nodes lie on one line in u to 1e-12 of max|w| (the Epstein drift and the test drifts,
+!   which are linear in a, whatever gsd_drift_law) is integrated as that line, one piece of degree 1
+!   with its zero in closed form;
+! - u^(lambda+4) = u^(lambda+1) u^3: one pow per knot.
 !
 ! Everything is per bin, through the bins' bounds of dust_gsd: any set of bins uses it unchanged.
 ! gsd_kernel_test (namelist) checks this module against the mirror (tests/dust_gsd/kernel).
@@ -34,10 +48,16 @@ module dust_gsd_closure
     integer, parameter :: GSD_NTAB = 257                  ! the beta(s) table's points (the mirror's)
     real(dp), parameter :: GSD_BETA_MAX = 150d0, GSD_LN_POWER_MAX = 300d0
     real(dp), dimension(1:GSD_NTAB,1:max(gsd_nbin,1)) :: tab_q = 0d0, tab_beta = 0d0
+    real(dp), dimension(1:GSD_NTAB,1:max(gsd_nbin,1)) :: tab_slope = 0d0  ! (beta(i+1) - beta(i)) / (q(i+1) - q(i))
+    ! the guide to the table (q is the same in every bin): tab_q(guide(j)) <= j/GSD_NGUIDE < tab_q(guide(j)+1)
+    integer, parameter :: GSD_NGUIDE = 4096
+    integer, dimension(0:GSD_NGUIDE) :: guide = 1
     real(dp), dimension(1:max(gsd_nbin,1)) :: ln_eta = 1d0             ! ln(m_max/m_min)
     real(dp), dimension(1:max(gsd_nbin,1)), public :: gsd_eta = 1d0      ! m_max/m_min
     real(dp), dimension(1:max(gsd_nbin,1)), public :: gsd_uR = 1d0       ! a_max/a_min
+    real(dp), dimension(1:max(gsd_nbin,1)), public :: gsd_rlo13 = 1d0    ! r_lo^(1/3) = a_min/a_ref
     real(dp), dimension(1:max(gsd_nbin,1)) :: rsp_lo = 1d0, rsp_hi = 1d0  ! spike bounds on m_bar/m_min
+    real(dp), dimension(1:max(gsd_nbin,1)) :: uR3 = 1d0                    ! (a_max/a_min)^3
 
     ! The drift law: its nodes (u = a/a_min, per bin) and pieces (first and last node), and per piece
     ! the inverse Vandermonde that gives the polynomial's coefficients from the node values
@@ -45,10 +65,34 @@ module dust_gsd_closure
     integer :: npiece = 2
     integer, dimension(1:2,1:2) :: piece_nodes = 0       ! (first node, last node) of each piece
     real(dp), dimension(1:4,1:max(gsd_nbin,1)), public :: gsd_unode = 1d0
+    real(dp), dimension(1:4,1:max(gsd_nbin,1)) :: tnode = 0d0          ! (u_node - 1)/(u_R - 1), the line's test
     real(dp), dimension(1:4,1:4,1:2,1:max(gsd_nbin,1)) :: vinv = 0d0   ! (coefficient j, node, piece, bin)
 
+    ! A face's law, analysed once for the four face states that cross it (gsd_law_analyse): its npc
+    ! pieces' coefficients and its nint one-signed intervals [u1, u2] (piece ip, w > 0 if pos), in the
+    ! order gsd_flux_moments sums them.
+    ! No default initialisation (it would be redone at every intent(out)).
+    type, public :: gsd_law_t
+        integer :: nint, npc
+        integer, dimension(1:2) :: deg
+        real(dp), dimension(1:2) :: ua, ub
+        real(dp), dimension(0:3,1:2) :: c
+        real(dp), dimension(0:6,1:2) :: cc
+        real(dp), dimension(1:12) :: u1, u2
+        integer, dimension(1:12) :: ip
+        logical, dimension(1:12) :: pos
+    end type gsd_law_t
+
+    ! A state's profile (lam, spike, us clamped into the bin) and, for m = 1, 2 (int dN, int m dN, p = lam,
+    ! lam + 3): pe = p + 1, the normalisation int_1^uR u^p du, and u^pe at the top edge (aR) (gsd_state_init)
+    type, public :: gsd_state_t
+        real(dp) :: lam, us
+        logical :: spike
+        real(dp), dimension(1:2) :: pe, norm, aR
+    end type gsd_state_t
+
     public :: gsd_closure_init, gsd_profile, gsd_flux_moments, gsd_law_max_abs, gsd_mass_mean_u, &
-        & gsd_run_kernel_test
+        & gsd_run_kernel_test, gsd_law_analyse, gsd_state_init, gsd_state_moments
 
 contains
 
@@ -82,6 +126,7 @@ contains
         do k = 1, gsd_nbin
             gsd_eta(k) = gsd_rhi(k) / gsd_rlo(k)
             gsd_uR(k) = gsd_eta(k)**(1d0/3d0)
+            gsd_rlo13(k) = gsd_rlo(k)**(1d0/3d0)
             le = log(gsd_eta(k))
             ln_eta(k) = le
             bm = min(GSD_BETA_MAX, GSD_LN_POWER_MAX / le)
@@ -93,12 +138,27 @@ contains
                 tab_q(i,k) = q
                 tab_beta(i,k) = solve_beta(r, le, bm)
             end do
+            do i = 1, GSD_NTAB - 1
+                tab_slope(i,k) = (tab_beta(i+1,k) - tab_beta(i,k)) / (tab_q(i+1,k) - tab_q(i,k))
+            end do
             gsd_unode(1:gsd_nnode,k) = gsd_uR(k)**t(1:gsd_nnode)
+            tnode(1:gsd_nnode,k) = (gsd_unode(1:gsd_nnode,k) - 1d0) / (gsd_uR(k) - 1d0)
+            uR3(k) = gsd_uR(k) * gsd_uR(k) * gsd_uR(k)
             do ip = 1, npiece
                 n = piece_nodes(2,ip) - piece_nodes(1,ip) + 1
                 call invert_vandermonde(gsd_unode(piece_nodes(1,ip):piece_nodes(2,ip),k), n, vinv(:,:,ip,k))
             end do
         end do
+        if (gsd_nbin > 0) then
+            ip = 1
+            do i = 0, GSD_NGUIDE
+                do while (ip < GSD_NTAB - 1)
+                    if (tab_q(ip+1,1) > dble(i) / dble(GSD_NGUIDE)) exit
+                    ip = ip + 1
+                end do
+                guide(i) = ip
+            end do
+        end if
         if (myid == 1 .and. gsd_nbin > 0) write(*,'(A,A,A,I2,A)') ' CALIMA GSD: drift law ', trim(law), ' (', &
             & gsd_nnode, ' drift values per bin)'
     end subroutine gsd_closure_init
@@ -187,7 +247,8 @@ contains
 
     !------------------------------------------------------------
     ! The profile of bin k's state (nt = Ntilde, m = M): lambda, whether it is a spike, and the spike's
-    ! u (pyCALIMA gsd.drift._profile with tables). An empty state gets the mid-bin profile.
+    ! u (pyCALIMA gsd.drift._profile with tables; us = 1 when not a spike, where nothing uses it). An
+    ! empty state gets the mid-bin profile.
     !------------------------------------------------------------
     pure subroutine gsd_profile(k, nt, m, lam, spike, us)
         integer, intent(in) :: k
@@ -195,7 +256,7 @@ contains
         real(dp), intent(out) :: lam, us
         logical, intent(out) :: spike
         real(dp) :: r, q, beta
-        integer :: lo, hi, mid
+        integer :: lo
         if (nt > 0d0) then
             r = (m / nt) / gsd_rlo(k)
             spike = (r <= rsp_lo(k)) .or. (r >= rsp_hi(k))
@@ -203,7 +264,8 @@ contains
             r = 0.5d0 * (1d0 + gsd_eta(k))
             spike = .false.
         end if
-        us = min(max(r, 1d0), gsd_eta(k))**(1d0/3d0)
+        us = 1d0
+        if (spike) us = min(max(r, 1d0), gsd_eta(k))**(1d0/3d0)
         r = min(max(r, rsp_lo(k)), rsp_hi(k))
         q = log(r) / ln_eta(k)
         ! linear interpolation in the table (np.interp)
@@ -212,26 +274,32 @@ contains
         else if (q >= tab_q(GSD_NTAB,k)) then
             beta = tab_beta(GSD_NTAB,k)
         else
-            lo = 1; hi = GSD_NTAB
-            do while (hi - lo > 1)
-                mid = (lo + hi) / 2
-                if (tab_q(mid,k) <= q) then; lo = mid; else; hi = mid; end if
+            ! the interval tab_q(lo) <= q < tab_q(lo+1) (the bisection's), from the guide
+            lo = guide(min(max(int(q * dble(GSD_NGUIDE)), 0), GSD_NGUIDE))
+            do while (lo > 1)
+                if (tab_q(lo,k) <= q) exit
+                lo = lo - 1
             end do
-            beta = (tab_beta(hi,k) - tab_beta(lo,k)) / (tab_q(hi,k) - tab_q(lo,k)) * (q - tab_q(lo,k)) + tab_beta(lo,k)
+            do while (lo < GSD_NTAB - 1)
+                if (tab_q(lo+1,k) > q) exit
+                lo = lo + 1
+            end do
+            beta = tab_slope(lo,k) * (q - tab_q(lo,k)) + tab_beta(lo,k)
         end if
         lam = 3d0 * beta + 2d0
     end subroutine gsd_profile
 
-    ! int_u1^u2 u^(p+j) du for j = 0..nj-1, from two pow calls (pyCALIMA pl2m.int_pow)
-    pure subroutine int_pows(p, u1, u2, nj, ints)
-        real(dp), intent(in) :: p, u1, u2
+    ! int_u1^u2 u^(pe-1+j) du for j = 0..nj-1 from the end powers a1 = u1^pe, a2 = u2^pe, by recurrence
+    ! (pyCALIMA pl2m.int_pow)
+    pure subroutine int_pows(pe, u1, u2, a1_in, a2_in, nj, ints)
+        real(dp), intent(in) :: pe, u1, u2, a1_in, a2_in
         integer, intent(in) :: nj
         real(dp), dimension(0:nj-1), intent(out) :: ints
         real(dp) :: a1, a2, e
         integer :: j
-        a1 = u1**(p + 1d0); a2 = u2**(p + 1d0)
+        a1 = a1_in; a2 = a2_in
         do j = 0, nj - 1
-            e = p + 1d0 + dble(j)
+            e = pe + dble(j)
             if (abs(e) < 1d-12) then
                 ints(j) = log(u2 / u1)
             else
@@ -337,23 +405,57 @@ contains
     ! and left-moving (w < 0) grains, per unit N, and the same with m dN per unit M, for the law through
     ! wn(1:gsd_nnode): P = (1N, 1M, 2N, 2M) for w > 0, Q likewise for w < 0 (Q1 <= 0 <= Q2).
     !------------------------------------------------------------
-    pure subroutine gsd_flux_moments(k, lam, spike, us_in, wn, P, Q)
+    pure subroutine gsd_flux_moments(k, lam, spike, us, wn, P, Q)
         integer, intent(in) :: k
-        real(dp), intent(in) :: lam, us_in
+        real(dp), intent(in) :: lam, us
         logical, intent(in) :: spike
         real(dp), dimension(1:4), intent(in) :: wn
         real(dp), dimension(1:4), intent(out) :: P, Q
+        type(gsd_law_t) :: L
+        type(gsd_state_t) :: st
+        call gsd_law_analyse(k, wn, L)
+        call gsd_state_init(k, lam, spike, us, st)
+        call gsd_state_moments(k, st, L, .true., .true., P)
+        call gsd_state_moments(k, st, L, .false., .true., Q)
+    end subroutine gsd_flux_moments
+
+    ! The law through wn(1:gsd_nnode) in bin k: its pieces' coefficients and the one-signed intervals
+    ! (each piece split at its derivative's zeros into monotone parts, each part at its own zero). A law
+    ! on one line in u (to 1e-12 of max|w|) is that line, one piece of degree 1 over the bin.
+    pure subroutine gsd_law_analyse(k, wn, L)
+        integer, intent(in) :: k
+        real(dp), dimension(1:4), intent(in) :: wn
+        type(gsd_law_t), intent(out) :: L
         real(dp), dimension(0:3) :: c
-        real(dp), dimension(0:6) :: cc, ints
-        real(dp), dimension(1:2) :: norm, rc
+        real(dp), dimension(0:6) :: cc
+        real(dp), dimension(1:2) :: rc
         real(dp), dimension(1:4) :: knots
-        real(dp) :: ua, ub, us, ws, u1, u2, sgn, f1, f2, p0, x0, x1, q0, q1, root, wp, wm
-        integer :: ip, deg, i, j, nc, m, iv
-        real(dp), dimension(0:0) :: idummy
-        P = 0d0; Q = 0d0; ws = 0d0
-        us = min(max(us_in, 1d0), gsd_uR(k))
-        call int_pows(lam, 1d0, gsd_uR(k), 1, idummy); norm(1) = idummy(0)
-        call int_pows(lam + 3d0, 1d0, gsd_uR(k), 1, idummy); norm(2) = idummy(0)
+        real(dp) :: ua, ub, u1, u2, sgn, x0, x1, q0, q1, root
+        integer :: ip, deg, i, j, nc, iv
+        real(dp) :: dev
+        L%nint = 0
+        dev = 0d0
+        do i = 2, gsd_nnode - 1
+            dev = max(dev, abs(wn(i) - (wn(1) + (wn(gsd_nnode) - wn(1)) * tnode(i,k))))
+        end do
+        if (dev <= 1d-12 * maxval(abs(wn(1:gsd_nnode)))) then
+            L%npc = 1; L%deg(1) = 1; L%ua(1) = 1d0; L%ub(1) = gsd_uR(k)
+            L%c(:,1) = 0d0; L%cc(:,1) = 0d0
+            L%c(1,1) = (wn(gsd_nnode) - wn(1)) / (gsd_uR(k) - 1d0)
+            L%c(0,1) = wn(1) - L%c(1,1)
+            L%cc(0,1) = L%c(0,1) * L%c(0,1); L%cc(1,1) = 2d0 * L%c(0,1) * L%c(1,1); L%cc(2,1) = L%c(1,1) * L%c(1,1)
+            root = gsd_uR(k)
+            if (wn(1) * wn(gsd_nnode) < 0d0) root = min(max(-L%c(0,1) / L%c(1,1), 1d0), gsd_uR(k))
+            do i = 1, 2
+                u1 = merge(1d0, root, i == 1); u2 = merge(root, gsd_uR(k), i == 1)
+                if (u2 <= u1) cycle
+                sgn = L%c(0,1) + L%c(1,1) * (0.5d0 * (u1 + u2))
+                if (sgn == 0d0) cycle
+                call add_interval(L, u1, u2, 1, sgn > 0d0)
+            end do
+            return
+        end if
+        L%npc = npiece
         do ip = 1, npiece
             call piece_coefs(k, ip, wn, ua, ub, deg, c)
             cc = 0d0
@@ -362,48 +464,120 @@ contains
                     cc(i+j) = cc(i+j) + c(i) * c(j)
                 end do
             end do
-            if (.not. spike) then
-                call critical_points(c, deg, ua, ub, nc, rc)
-                knots(1) = ua
-                knots(2) = merge(rc(1), ua, nc >= 1)
-                knots(3) = merge(rc(2), knots(2), nc >= 2)
-                knots(4) = ub
-                do iv = 1, 3                                  ! the monotone parts
-                    x0 = knots(iv); x1 = knots(iv+1)
-                    if (x1 <= x0) cycle
-                    q0 = poly(c, deg, x0); q1 = poly(c, deg, x1)
-                    if (q0 * q1 < 0d0) then
-                        root = root_in(c, deg, x0, x1, q0, q1)
-                    else
-                        root = x1
-                    end if
-                    do i = 1, 2                               ! the part's one-signed intervals
-                        u1 = merge(x0, root, i == 1); u2 = merge(root, x1, i == 1)
-                        if (u2 <= u1) cycle
-                        sgn = poly(c, deg, 0.5d0 * (u1 + u2))
-                        if (sgn == 0d0) cycle
-                        do m = 1, 2
-                            p0 = lam + 3d0 * dble(m - 1)
-                            call int_pows(p0, u1, u2, 2 * deg + 1, ints(0:2*deg))
-                            f1 = sum(c(0:deg) * ints(0:deg)) / norm(m)
-                            f2 = sum(cc(0:2*deg) * ints(0:2*deg)) / norm(m)
-                            if (sgn > 0d0) then
-                                P(m) = P(m) + max(f1, 0d0); P(m+2) = P(m+2) + max(f2, 0d0)
-                            else
-                                Q(m) = Q(m) + min(f1, 0d0); Q(m+2) = Q(m+2) + max(f2, 0d0)
-                            end if
-                        end do
-                    end do
+            L%ua(ip) = ua; L%ub(ip) = ub; L%deg(ip) = deg; L%c(:,ip) = c; L%cc(:,ip) = cc
+            call critical_points(c, deg, ua, ub, nc, rc)
+            knots(1) = ua
+            knots(2) = merge(rc(1), ua, nc >= 1)
+            knots(3) = merge(rc(2), knots(2), nc >= 2)
+            knots(4) = ub
+            do iv = 1, 3                                      ! the monotone parts
+                x0 = knots(iv); x1 = knots(iv+1)
+                if (x1 <= x0) cycle
+                q0 = poly(c, deg, x0); q1 = poly(c, deg, x1)
+                if (q0 * q1 < 0d0) then
+                    root = root_in(c, deg, x0, x1, q0, q1)
+                else
+                    root = x1
+                end if
+                do i = 1, 2                                   ! the part's one-signed intervals
+                    u1 = merge(x0, root, i == 1); u2 = merge(root, x1, i == 1)
+                    if (u2 <= u1) cycle
+                    sgn = poly(c, deg, 0.5d0 * (u1 + u2))
+                    if (sgn == 0d0) cycle
+                    call add_interval(L, u1, u2, ip, sgn > 0d0)
                 end do
-            end if
-            if (us >= ua .and. us <= ub) ws = poly(c, deg, us)
+            end do
         end do
-        if (spike) then                                       ! every grain at us: powers of w there
-            wp = max(ws, 0d0); wm = min(ws, 0d0)
-            P = (/wp, wp, wp * wp, wp * wp/)
-            Q = (/wm, wm, wm * wm, wm * wm/)
+    end subroutine gsd_law_analyse
+
+    ! One more one-signed interval of L
+    pure subroutine add_interval(L, u1, u2, ip, pos)
+        integer, intent(in) :: ip
+        type(gsd_law_t), intent(inout) :: L
+        real(dp), intent(in) :: u1, u2
+        logical, intent(in) :: pos
+        L%nint = L%nint + 1
+        L%u1(L%nint) = u1; L%u2(L%nint) = u2; L%ip(L%nint) = ip; L%pos(L%nint) = pos
+    end subroutine add_interval
+
+    ! A state of bin k (profile lam, spike, us) with its normalisations and powers at the fixed knots;
+    ! a spike needs none
+    pure subroutine gsd_state_init(k, lam, spike, us, st)
+        integer, intent(in) :: k
+        real(dp), intent(in) :: lam, us
+        logical, intent(in) :: spike
+        type(gsd_state_t), intent(out) :: st
+        integer :: m
+        st%lam = lam; st%spike = spike; st%us = min(max(us, 1d0), gsd_uR(k))
+        st%pe = 1d0; st%norm = 1d0; st%aR = 1d0
+        if (spike) return
+        st%pe(1) = lam + 1d0; st%pe(2) = (lam + 3d0) + 1d0
+        st%aR(1) = gsd_uR(k)**st%pe(1)
+        st%aR(2) = st%aR(1) * uR3(k)
+        do m = 1, 2
+            if (abs(st%pe(m)) < 1d-12) then
+                st%norm(m) = log(gsd_uR(k) / 1d0)
+            else
+                st%norm(m) = (st%aR(m) - 1d0) / st%pe(m)
+            end if
+        end do
+    end subroutine gsd_state_init
+
+    ! u^pe(m) of state st at a knot u of bin k: the bin's edges' from st (1**x = 1 exactly), else pow
+    pure subroutine knot_pows(k, st, u, a)
+        integer, intent(in) :: k
+        type(gsd_state_t), intent(in) :: st
+        real(dp), intent(in) :: u
+        real(dp), dimension(1:2), intent(out) :: a
+        if (u == 1d0) then
+            a = 1d0
+        else if (u == gsd_uR(k)) then
+            a = st%aR
+        else
+            a(1) = u**st%pe(1); a(2) = a(1) * (u * u * u)
         end if
-    end subroutine gsd_flux_moments
+    end subroutine knot_pows
+
+    ! int w dN and int w^2 dN of state st over the analysed law L's right-moving (pos) or left-moving
+    ! grains: R = (1N, 1M, 2N, 2M) as P or Q of gsd_flux_moments; with first = .false. only R(3:4)
+    pure subroutine gsd_state_moments(k, st, L, pos, first, R)
+        integer, intent(in) :: k
+        type(gsd_state_t), intent(in) :: st
+        type(gsd_law_t), intent(in) :: L
+        logical, intent(in) :: pos, first
+        real(dp), dimension(1:4), intent(out) :: R
+        real(dp), dimension(0:6) :: ints
+        real(dp), dimension(1:2) :: a1, a2
+        real(dp) :: ws, f1, f2
+        integer :: n, ip, deg, m
+        R = 0d0
+        if (st%spike) then                                    ! every grain at us: powers of w there
+            ws = 0d0
+            do ip = 1, L%npc
+                if (st%us >= L%ua(ip) .and. st%us <= L%ub(ip)) ws = poly(L%c(:,ip), L%deg(ip), st%us)
+            end do
+            ws = merge(max(ws, 0d0), min(ws, 0d0), pos)
+            R = (/ws, ws, ws * ws, ws * ws/)
+            return
+        end if
+        f1 = 0d0
+        do n = 1, L%nint
+            if (L%pos(n) .neqv. pos) cycle
+            ip = L%ip(n); deg = L%deg(ip)
+            call knot_pows(k, st, L%u1(n), a1)
+            call knot_pows(k, st, L%u2(n), a2)
+            do m = 1, 2
+                call int_pows(st%pe(m), L%u1(n), L%u2(n), a1(m), a2(m), 2 * deg + 1, ints(0:2*deg))
+                if (first) f1 = sum(L%c(0:deg,ip) * ints(0:deg)) / st%norm(m)
+                f2 = sum(L%cc(0:2*deg,ip) * ints(0:2*deg)) / st%norm(m)
+                if (pos) then
+                    R(m) = R(m) + max(f1, 0d0); R(m+2) = R(m+2) + max(f2, 0d0)
+                else
+                    R(m) = R(m) + min(f1, 0d0); R(m+2) = R(m+2) + max(f2, 0d0)
+                end if
+            end do
+        end do
+    end subroutine gsd_state_moments
 
     ! The law's max |w| over bin k, for the drift CFL: at the pieces' ends and critical points
     pure real(dp) function gsd_law_max_abs(k, wn)
@@ -433,7 +607,7 @@ contains
         if (spike) then
             gsd_mass_mean_u = min(max(us, 1d0), gsd_uR(k))
         else
-            call int_pows(lam + 3d0, 1d0, gsd_uR(k), 2, ints)
+            call int_pows((lam + 3d0) + 1d0, 1d0, gsd_uR(k), 1d0, gsd_uR(k)**((lam + 3d0) + 1d0), 2, ints)
             gsd_mass_mean_u = ints(1) / ints(0)
         end if
     end function gsd_mass_mean_u
@@ -446,7 +620,7 @@ contains
     !------------------------------------------------------------
     subroutine gsd_run_kernel_test()
         integer :: n, i, k, u_in, u_out
-        real(dp) :: nt, m, lam, us
+        real(dp) :: nt, m, lam, us, um
         real(dp), dimension(1:4) :: wn, P, Q
         logical :: spike
         open(newunit=u_in, file='gsd_kernel_test.in', status='old', action='read')
@@ -457,8 +631,14 @@ contains
             read(u_in,*) k, nt, m, wn(1:gsd_nnode)
             call gsd_profile(k, nt, m, lam, spike, us)
             call gsd_flux_moments(k, lam, spike, us, wn, P, Q)
-            write(u_out,'(I4,ES26.17E3,L3,11ES26.17E3)') k, lam, spike, us, P, Q, gsd_law_max_abs(k, wn), &
-                & gsd_mass_mean_u(k, lam, spike, us)
+            um = gsd_mass_mean_u(k, lam, spike, us)
+            ! u_spike of every state, as the mirror's (gsd_profile gives it to spikes only)
+            if (nt > 0d0) then
+                us = min(max((m / nt) / gsd_rlo(k), 1d0), gsd_eta(k))**(1d0/3d0)
+            else
+                us = min(max(0.5d0 * (1d0 + gsd_eta(k)), 1d0), gsd_eta(k))**(1d0/3d0)
+            end if
+            write(u_out,'(I4,ES26.17E3,L3,11ES26.17E3)') k, lam, spike, us, P, Q, gsd_law_max_abs(k, wn), um
         end do
         close(u_in); close(u_out)
         write(*,'(A,I6,A)') ' CALIMA GSD: kernel test written for', n, ' states (gsd_kernel_test.out)'
