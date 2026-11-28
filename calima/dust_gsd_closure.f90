@@ -30,17 +30,25 @@
 ! the intervals of one sign. The profile's table lookup goes through a guide (O(1), the bisection's
 ! interval) and a table of the intervals' slopes.
 !
-! Two shortcuts change the arithmetic at round-off (the cost study drift_cost_20261127):
+! Four shortcuts change the arithmetic at round-off (the cost study drift_cost_20261127):
 ! - a law whose nodes lie on one line in u to 1e-12 of max|w| (the Epstein drift and the test drifts,
 !   which are linear in a, whatever gsd_drift_law) is integrated as that line, one piece of degree 1
 !   with its zero in closed form;
-! - u^(lambda+4) = u^(lambda+1) u^3: one pow per knot.
+! - u^(lambda+4) = u^(lambda+1) u^3: one pow per knot;
+! - u_R^pe without pow: exp(pe ln u_R) with ln u_R in double-double and an inline exp (gsd_pow_uR), within
+!   1 ulp of pow (0.4 % of the values differ, by 1 ulp);
+! - one division per state (Montgomery's simultaneous inversion): the normalised integrals of a degree-1
+!   piece, (u2^(pe+j) - u1^(pe+j)) / (pe + j) / norm for j = 0..2 and both moments, are the end powers'
+!   differences times the state's g(j) = pe / ((pe + j) (u_R^pe - 1)), the six g from one reciprocal
+!   (gsd_state_init); likewise the mass-weighted mean u. A state with pe + j within 1e-12 of 0 (the
+!   logarithmic integrals) keeps the divisions, as does a piece of higher degree beyond j = 2.
 !
 ! Everything is per bin, through the bins' bounds of dust_gsd: any set of bins uses it unchanged.
 ! gsd_kernel_test (namelist) checks this module against the mirror (tests/dust_gsd/kernel).
 !################################################################
 module dust_gsd_closure
     use amr_parameters, only: dp
+    use, intrinsic :: ieee_arithmetic, only: ieee_fma
     use dust_gsd, only: gsd_nbin, gsd_rlo, gsd_rhi
     implicit none
     private
@@ -58,6 +66,11 @@ module dust_gsd_closure
     real(dp), dimension(1:max(gsd_nbin,1)), public :: gsd_rlo13 = 1d0    ! r_lo^(1/3) = a_min/a_ref
     real(dp), dimension(1:max(gsd_nbin,1)) :: rsp_lo = 1d0, rsp_hi = 1d0  ! spike bounds on m_bar/m_min
     real(dp), dimension(1:max(gsd_nbin,1)) :: uR3 = 1d0                    ! (a_max/a_min)^3
+    real(dp), dimension(1:max(gsd_nbin,1)) :: inv_uR_m1 = 1d0                ! 1/(u_R - 1)
+    ! gsd_pow_uR: ln 2 and ln u_R in double-double, 2^(j/32) (j = 0..31) in double-double
+    real(dp), parameter :: LN2_HI = 6.931471805599453094d-01, LN2_LO = 2.3190468138462996d-17
+    real(dp), dimension(1:max(gsd_nbin,1)) :: ln_uR_hi = 0d0, ln_uR_lo = 0d0
+    real(dp), dimension(0:31) :: exp2_hi = 1d0, exp2_lo = 0d0
 
     ! The drift law: its nodes (u = a/a_min, per bin) and pieces (first and last node), and per piece
     ! the inverse Vandermonde that gives the polynomial's coefficients from the node values
@@ -84,11 +97,14 @@ module dust_gsd_closure
     end type gsd_law_t
 
     ! A state's profile (lam, spike, us clamped into the bin) and, for m = 1, 2 (int dN, int m dN, p = lam,
-    ! lam + 3): pe = p + 1, the normalisation int_1^uR u^p du, and u^pe at the top edge (aR) (gsd_state_init)
+    ! lam + 3): pe = p + 1, u^pe at the top edge (aR), and either (fast) g(j,m) = pe / ((pe + j) (aR - 1)),
+    ! j = 0..2, from one division, or (not fast: some pe + j within 1e-12 of 0) the normalisation
+    ! norm = int_1^uR u^p du (gsd_state_init)
     type, public :: gsd_state_t
         real(dp) :: lam, us
-        logical :: spike
+        logical :: spike, fast
         real(dp), dimension(1:2) :: pe, norm, aR
+        real(dp), dimension(0:2,1:2) :: g
     end type gsd_state_t
 
     public :: gsd_closure_init, gsd_profile, gsd_flux_moments, gsd_law_max_abs, gsd_mass_mean_u, &
@@ -129,6 +145,8 @@ contains
             gsd_rlo13(k) = gsd_rlo(k)**(1d0/3d0)
             le = log(gsd_eta(k))
             ln_eta(k) = le
+            inv_uR_m1(k) = 1d0 / (gsd_uR(k) - 1d0)
+            call pow_uR_tables(k, gsd_uR(k))
             bm = min(GSD_BETA_MAX, GSD_LN_POWER_MAX / le)
             rsp_lo(k) = mean_ratio(-bm, le)
             rsp_hi(k) = mean_ratio(bm, le)
@@ -162,6 +180,131 @@ contains
         if (myid == 1 .and. gsd_nbin > 0) write(*,'(A,A,A,I2,A)') ' CALIMA GSD: drift law ', trim(law), ' (', &
             & gsd_nnode, ' drift values per bin)'
     end subroutine gsd_closure_init
+
+    ! ---- double-double helpers, for the tables of gsd_pow_uR only (initialisation) ----
+    ! s + e = a + b exactly
+    pure subroutine dd_two_sum(a, b, s, e)
+        real(dp), intent(in) :: a, b
+        real(dp), intent(out) :: s, e
+        real(dp) :: bb
+        s = a + b; bb = s - a; e = (a - (s - bb)) + (b - bb)
+    end subroutine dd_two_sum
+
+    ! (ch, cl) = (ah, al) (bh, bl); outputs never aliased to inputs
+    pure subroutine dd_mul(ah, al, bh, bl, ch, cl)
+        real(dp), intent(in) :: ah, al, bh, bl
+        real(dp), intent(out) :: ch, cl
+        real(dp) :: p, e
+        p = ah * bh; e = ieee_fma(ah, bh, -p) + (ah * bl + al * bh)
+        ch = p + e; cl = e - (ch - p)
+    end subroutine dd_mul
+
+    ! (ch, cl) = (ah, al) + (bh, bl)
+    pure subroutine dd_add(ah, al, bh, bl, ch, cl)
+        real(dp), intent(in) :: ah, al, bh, bl
+        real(dp), intent(out) :: ch, cl
+        real(dp) :: s, e
+        call dd_two_sum(ah, bh, s, e)
+        e = e + (al + bl)
+        ch = s + e; cl = e - (ch - s)
+    end subroutine dd_add
+
+    ! exp(xh + xl) in double-double (|x| < 700): x = n ln 2 + 1024 r, exp(r) by its Taylor series to r^12
+    ! (|r| < 3.4e-4), squared ten times
+    pure subroutine dd_exp(xh, xl, yh, yl)
+        real(dp), intent(in) :: xh, xl
+        real(dp), intent(out) :: yh, yl
+        real(dp) :: th, tl, rh, rl, sh, sl, f, ph, pl
+        integer :: n, i
+        n = nint(xh / LN2_HI)
+        call dd_mul(dble(n), 0d0, LN2_HI, LN2_LO, th, tl)
+        call dd_add(xh, xl, -th, -tl, rh, rl)
+        rh = rh / 1024d0; rl = rl / 1024d0
+        f = 1d0
+        do i = 2, 12
+            f = f * dble(i)
+        end do
+        sh = 1d0 / f; sl = 0d0
+        do i = 11, 0, -1
+            f = f / dble(i + 1)                              ! i!
+            call dd_mul(sh, sl, rh, rl, ph, pl)
+            call dd_add(ph, pl, 1d0 / f, 0d0, sh, sl)
+        end do
+        do i = 1, 10
+            call dd_mul(sh, sl, sh, sl, ph, pl)
+            sh = ph; sl = pl
+        end do
+        yh = scale_pow2(n) * sh; yl = scale_pow2(n) * sl
+    end subroutine dd_exp
+
+    ! ln y in double-double: libm's log, refined by two Newton steps on dd_exp
+    pure subroutine dd_log(y, lh, ll)
+        real(dp), intent(in) :: y
+        real(dp), intent(out) :: lh, ll
+        real(dp) :: eh, el, dh, dl, th, tl
+        integer :: it
+        lh = log(y); ll = 0d0
+        do it = 1, 2
+            call dd_exp(lh, ll, eh, el)
+            call dd_add(y, 0d0, -eh, -el, dh, dl)
+            call dd_add(lh, ll, (dh + dl) / eh, 0d0, th, tl)
+            lh = th; ll = tl
+        end do
+    end subroutine dd_log
+
+    ! the tables of gsd_pow_uR: 2^(j/32), j = 0..31, and ln u_R of bin k, in double-double (gsd_closure_init)
+    subroutine pow_uR_tables(k, uR)
+        integer, intent(in) :: k
+        real(dp), intent(in) :: uR
+        real(dp) :: th, tl
+        integer :: j
+        do j = 0, 31
+            call dd_mul(dble(j) / 32d0, 0d0, LN2_HI, LN2_LO, th, tl)
+            call dd_exp(th, tl, exp2_hi(j), exp2_lo(j))
+        end do
+        call dd_log(uR, ln_uR_hi(k), ln_uR_lo(k))
+    end subroutine pow_uR_tables
+
+    ! ---- u_R^pe without pow (item 5): exp(pe ln u_R) with ln u_R in double-double (ln_uR_hi + ln_uR_lo), the
+    ! product's rounding error kept (an fma), and an inline exp with 2^(j/32) in double-double (exp2_hi, exp2_lo):
+    ! within ~1 ulp of pow. A plain exp(pe * log(u_R)) is |pe ln u_R| ulps off (up to ~300).
+    pure real(dp) function gsd_pow_uR(k, pe)
+        integer, intent(in) :: k
+        real(dp), intent(in) :: pe
+        real(dp) :: xh, xl
+        xh = pe * ln_uR_hi(k)
+        xl = ieee_fma(pe, ln_uR_hi(k), -xh) + pe * ln_uR_lo(k)
+        gsd_pow_uR = fexp2(xh, xl)
+    end function gsd_pow_uR
+
+    ! exp(xh + xl), |xl| <= ulp(xh), |xh| <= 700: n = nearest(32 xh / ln 2), r = xh + xl - n ln2/32 (|r| <= ln2/64;
+    ! n ln2/32 in two parts, the first through an fma), exp(r) - 1 by its degree-6 Taylor polynomial (truncation
+    ! 3e-18), then times 2^(j/32) (double-double) and 2^m, n = 32 m + j
+    pure real(dp) function fexp2(xh, xl)
+        real(dp), intent(in) :: xh, xl
+        real(dp), parameter :: INV_LN2_32 = 46.16624130844683d0
+        real(dp), parameter :: LN2_32_HI = LN2_HI / 32d0, LN2_32_LO = LN2_LO / 32d0
+        real(dp) :: x, fn, r, q, r2, qa, qb
+        integer :: n, j
+        x = min(max(xh, -700d0), 700d0)
+        fn = anint(x * INV_LN2_32)
+        n = int(fn)
+        r = ieee_fma(-fn, LN2_32_HI, x)
+        r = (r - fn * LN2_32_LO) + merge(xl, 0d0, x == xh)
+        ! exp(r) - 1 to degree 6 (truncation 3e-18 relative), in Estrin's form (a short dependency chain)
+        r2 = r * r
+        qa = 0.5d0 + r * (1d0/6d0)
+        qb = (1d0/24d0 + r * (1d0/120d0)) + r2 * (1d0/720d0)
+        q = (r + r2 * qa) + (r2 * r2) * qb
+        j = iand(n, 31)
+        fexp2 = (exp2_hi(j) + ieee_fma(exp2_hi(j), q, exp2_lo(j) * (1d0 + q))) * scale_pow2((n - j) / 32)
+    end function fexp2
+
+    ! 2^m, |m| <= 1022, exactly
+    pure real(dp) function scale_pow2(m)
+        integer, intent(in) :: m
+        scale_pow2 = transfer(ishft(int(m + 1023, 8), 52), 1d0)
+    end function scale_pow2
 
     ! m_bar/m_min of the power law of exponent b in a bin of ln(eta) = le (pyCALIMA _kernels._mean_ratio)
     pure real(dp) function mean_ratio(b, le)
@@ -441,7 +584,7 @@ contains
         if (dev <= 1d-12 * maxval(abs(wn(1:gsd_nnode)))) then
             L%npc = 1; L%deg(1) = 1; L%ua(1) = 1d0; L%ub(1) = gsd_uR(k)
             L%c(:,1) = 0d0; L%cc(:,1) = 0d0
-            L%c(1,1) = (wn(gsd_nnode) - wn(1)) / (gsd_uR(k) - 1d0)
+            L%c(1,1) = (wn(gsd_nnode) - wn(1)) * inv_uR_m1(k)
             L%c(0,1) = wn(1) - L%c(1,1)
             L%cc(0,1) = L%c(0,1) * L%c(0,1); L%cc(1,1) = 2d0 * L%c(0,1) * L%c(1,1); L%cc(2,1) = L%c(1,1) * L%c(1,1)
             root = gsd_uR(k)
@@ -508,12 +651,27 @@ contains
         logical, intent(in) :: spike
         type(gsd_state_t), intent(out) :: st
         integer :: m
+        real(dp) :: e11, e12, e21, e22, d1, d2, prod, r1, r2
         st%lam = lam; st%spike = spike; st%us = min(max(us, 1d0), gsd_uR(k))
-        st%pe = 1d0; st%norm = 1d0; st%aR = 1d0
+        st%pe = 1d0; st%norm = 1d0; st%aR = 1d0; st%fast = .false.
         if (spike) return
         st%pe(1) = lam + 1d0; st%pe(2) = (lam + 3d0) + 1d0
-        st%aR(1) = gsd_uR(k)**st%pe(1)
+        st%aR(1) = gsd_pow_uR(k, st%pe(1))
         st%aR(2) = st%aR(1) * uR3(k)
+        ! g(j,m) = pe(m) / ((pe(m) + j) (aR(m) - 1)), j = 0..2, from the one reciprocal of d1 d2, d_m = (aR(m) - 1)
+        ! (pe(m) + 1) (pe(m) + 2); a pe + j within 1e-12 of 0 (a logarithmic integral) or an unsafe product keeps
+        ! the divisions
+        e11 = st%pe(1) + 1d0; e12 = st%pe(1) + 2d0; e21 = st%pe(2) + 1d0; e22 = st%pe(2) + 2d0
+        d1 = (st%aR(1) - 1d0) * (e11 * e12); d2 = (st%aR(2) - 1d0) * (e21 * e22); prod = d1 * d2
+        if (min(abs(st%pe(1)), abs(e11), abs(e12), abs(st%pe(2)), abs(e21), abs(e22)) >= 1d-12 .and. &
+            & abs(prod) >= tiny(1d0) .and. abs(prod) <= huge(1d0)) then
+            st%fast = .true.
+            prod = 1d0 / prod
+            r1 = d2 * prod; r2 = d1 * prod                      ! 1/d1, 1/d2
+            st%g(0,1) = (e11 * e12) * r1; st%g(1,1) = (st%pe(1) * e12) * r1; st%g(2,1) = (st%pe(1) * e11) * r1
+            st%g(0,2) = (e21 * e22) * r2; st%g(1,2) = (st%pe(2) * e22) * r2; st%g(2,2) = (st%pe(2) * e21) * r2
+            return
+        end if
         do m = 1, 2
             if (abs(st%pe(m)) < 1d-12) then
                 st%norm(m) = log(gsd_uR(k) / 1d0)
@@ -548,7 +706,7 @@ contains
         real(dp), dimension(1:4), intent(out) :: R
         real(dp), dimension(0:6) :: ints
         real(dp), dimension(1:2) :: a1, a2
-        real(dp) :: ws, f1, f2
+        real(dp) :: ws, f1, f2, u1, u2, b1, b2, F0, F1_, F2_, gn
         integer :: n, ip, deg, m
         R = 0d0
         if (st%spike) then                                    ! every grain at us: powers of w there
@@ -566,10 +724,28 @@ contains
             ip = L%ip(n); deg = L%deg(ip)
             call knot_pows(k, st, L%u1(n), a1)
             call knot_pows(k, st, L%u2(n), a2)
+            u1 = L%u1(n); u2 = L%u2(n)
             do m = 1, 2
-                call int_pows(st%pe(m), L%u1(n), L%u2(n), a1(m), a2(m), 2 * deg + 1, ints(0:2*deg))
-                if (first) f1 = sum(L%c(0:deg,ip) * ints(0:deg)) / st%norm(m)
-                f2 = sum(L%cc(0:2*deg,ip) * ints(0:2*deg)) / st%norm(m)
+                if (st%fast .and. deg == 1) then
+                    ! the normalised integrals F_j = (u2^(pe+j) - u1^(pe+j)) g(j), no division
+                    b1 = a1(m); b2 = a2(m)
+                    F0 = (b2 - b1) * st%g(0,m)
+                    b1 = b1 * u1; b2 = b2 * u2
+                    F1_ = (b2 - b1) * st%g(1,m)
+                    b1 = b1 * u1; b2 = b2 * u2
+                    F2_ = (b2 - b1) * st%g(2,m)
+                    if (first) f1 = L%c(0,ip) * F0 + L%c(1,ip) * F1_
+                    f2 = L%cc(0,ip) * F0 + L%cc(1,ip) * F1_ + L%cc(2,ip) * F2_
+                else if (st%fast) then
+                    call int_pows(st%pe(m), u1, u2, a1(m), a2(m), 2 * deg + 1, ints(0:2*deg))
+                    gn = st%g(0,m) * st%pe(m)                     ! 1/norm
+                    if (first) f1 = sum(L%c(0:deg,ip) * ints(0:deg)) * gn
+                    f2 = sum(L%cc(0:2*deg,ip) * ints(0:2*deg)) * gn
+                else
+                    call int_pows(st%pe(m), u1, u2, a1(m), a2(m), 2 * deg + 1, ints(0:2*deg))
+                    if (first) f1 = sum(L%c(0:deg,ip) * ints(0:deg)) / st%norm(m)
+                    f2 = sum(L%cc(0:2*deg,ip) * ints(0:2*deg)) / st%norm(m)
+                end if
                 if (pos) then
                     R(m) = R(m) + max(f1, 0d0); R(m+2) = R(m+2) + max(f2, 0d0)
                 else
@@ -604,11 +780,20 @@ contains
         real(dp), intent(in) :: lam, us
         logical, intent(in) :: spike
         real(dp), dimension(0:1) :: ints
+        real(dp) :: pe, a, den
         if (spike) then
             gsd_mass_mean_u = min(max(us, 1d0), gsd_uR(k))
         else
-            call int_pows((lam + 3d0) + 1d0, 1d0, gsd_uR(k), 1d0, gsd_uR(k)**((lam + 3d0) + 1d0), 2, ints)
-            gsd_mass_mean_u = ints(1) / ints(0)
+            ! (u_R^(pe+1) - 1) / (pe + 1) over (u_R^pe - 1) / pe, one division (the logarithmic cases keep two)
+            pe = (lam + 3d0) + 1d0
+            a = gsd_pow_uR(k, pe)
+            den = (pe + 1d0) * (a - 1d0)
+            if (abs(pe) >= 1d-12 .and. abs(pe + 1d0) >= 1d-12 .and. den /= 0d0) then
+                gsd_mass_mean_u = (pe * (a * gsd_uR(k) - 1d0)) / den
+            else
+                call int_pows(pe, 1d0, gsd_uR(k), 1d0, a, 2, ints)
+                gsd_mass_mean_u = ints(1) / ints(0)
+            end if
         end if
     end function gsd_mass_mean_u
 
