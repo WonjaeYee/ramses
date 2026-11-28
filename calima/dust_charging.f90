@@ -46,7 +46,8 @@ module dust_charging
     !  - <Z> and sigma of a Gaussian from a model of g over its width (wide_moments: g at m -+ 1.5 sigma, PCHIP,
     !    Gauss-Hermite), Gamma and Lambda at that <Z>; Z* and the derivatives the Gaussian's;
     !  - Coulomb factors of a Gaussian (dust_interface Dmode 1): the Gaussian ones (ratio 1), or
-    !    where the tail carries them the tail_sums factors themselves (Dmode 2, dabs).
+    !    where the tail carries them the tail_sums factors (dabs; dust_interface keeps them as a ratio
+    !    over the Gaussian ones at the solve's <Z>, sigma and T, so that predictions follow the drift).
     ! tail_sums (charge_lg5_20261118) is not in pyCALIMA yet: there a wide P(Z)'s alpha estimate and
     ! Coulomb factors stay Gaussian, and differ from these where the tail is used.
     ! rtg_lattice: the lattice closure LG5 (rtgroups_solve_lg) in place of the root, width and window: the
@@ -233,7 +234,7 @@ module dust_charging
               init_dust_charging_isrf, isrf_lookup, ISRF_ND, ISRF_DCHARGE, isrf_have
     public :: init_dust_charging_rtgroups, rtgroups_set_group_energies, rtgroups_solve_bin, &
               rtgroups_refine_alpha, rtgroups_uniform_lookup, rtgroups_predict, rtgroups_solve_lg, &
-              rtgroups_coulomb_ratio
+              rtgroups_coulomb_ratio, rtgroups_lg_fits
     public :: dust_charge_moments, coul_term, rtgroups_table_bytes
     public :: RTGState, RTGResult, RTG_NRI, RTG_ALPHA_NONE, RTG_ALPHA_GAUSS, RI_ATOMIC, &
               RTG_RECOMB_IMPORTANT
@@ -954,8 +955,9 @@ module dust_charging
         ! charge or on either side of it, or moves by more than max(1, PREDICT_WIDE_DZ sigma).
         ! A discrete P(Z) is the linearisation, alpha too (in ln); so is a wide one for a small
         ! change, else it is corrected at the new inputs (a Newton step of g, Gamma and Lambda at
-        ! Z* + 1/2); its alpha is scaled by the change of its Gaussian estimate. r: Lambda includes
-        ! the autoionisation; d/d ln T is the anchor's.
+        ! Z* + 1/2, plus the anchor's shift <Z> - Z* - 1/2 of wide_moments); its alpha is scaled by
+        ! the change of its Gaussian estimate. An alpha from the tail of P(Z) (tail_sums) is not
+        ! predicted. r: Lambda includes the autoionisation; d/d ln T is the anchor's.
         implicit none
         type(CellState) :: cell
         integer, intent(in) :: ii
@@ -2272,20 +2274,23 @@ module dust_charging
         dn = rate_down(cell, je, sticking(cell, Z), ptr)
     end subroutine ud_int
 
-    subroutine wide_moments(cell, m, gm1, g0, sl, zmean, zsig, lnpm, used)
-        ! <Z>, sigma and ln P(m) of a wide P(Z) from a model of g (charge_lg5_20261118). The Gaussian of the central
+    subroutine wide_moments(cell, m, gm1, g0, sl, zmean, zsig, used, kn, gn)
+        ! <Z> and sigma of a wide P(Z) from a model of g (charge_lg5_20261118). The Gaussian of the central
         ! pair g(m-1), g(m) (both closures) puts <Z> ~0.4 charges low and is off in sigma by up to 4%: g bends over the
         ! width. g is also taken at m -+ h, h = round(1.5 sl) (ud_int), PCHIP through the four, linear beyond; ln P is
         ! its lattice sum, ln P(m + z) - ln P(m) ~ int_{-1/2}^{z-1/2} g (Euler-Maclaurin: exact to e^-2 pi^2 sl^2 for a
         ! smooth g); the moments by 8-point Gauss-Hermite quadrature around its peak (the root of g(z - 1/2)), with
         ! importance weights exp(L - the Gaussian of L's curvature there). used = .false. (h does not fit in the
-        ! bin's charges, or no peak): the outputs untouched.
+        ! bin's charges, no peak, or the central pair not decreasing): the outputs untouched. kn, gn (used): the
+        ! outer nodes m -+ h and g there, for tail_sums' model of the same P(Z).
         implicit none
         type(CellState), intent(in) :: cell
         integer, intent(in) :: m
         real(dp), intent(in) :: gm1, g0, sl
-        real(dp), intent(inout) :: zmean, zsig, lnpm
+        real(dp), intent(inout) :: zmean, zsig
         logical, intent(out) :: used
+        integer, intent(out), optional :: kn(2)
+        real(dp), intent(out), optional :: gn(2)
         integer, parameter :: NGH = 8
         real(dp), parameter :: XGH(NGH) = (/-2.930637420257244d0, -1.981656756695843d0, -1.157193712446780d0, &
                                             -0.381186990207322d0, 0.381186990207322d0, 1.157193712446780d0, &
@@ -2297,6 +2302,7 @@ module dust_charging
         real(dp) :: rw(NGH), rs, mu, var, lmax, Lz
         integer :: h, klo, khi, i, it
         used = .false.
+        if (.not. (sl > 0d0 .and. g0 < gm1)) return     ! the Gaussian's peak below (no division by zero)
         klo = rtg(cell%bin)%iZmin
         khi = nint(rtg(cell%bin)%Zmax)
         h = max(2, nint(1.5d0*sl))
@@ -2367,8 +2373,8 @@ module dust_charging
         var = var/rs
         zmean = dble(m) + mu
         zsig = sqrt(max(var, 0d0))
-        ! ln P(m) = L(0) - ln int exp(L) = -(L(z*) - L(0) + lmax + ln(sqrt(2) swd sum w e^...)); L(0) = Gint(-1/2)
-        lnpm = Gint(-0.5d0) - (Lz + lmax + log(sqrt(2d0)*swd*rs))
+        if (present(kn)) kn = (/m - h, m + h/)
+        if (present(gn)) gn = (/yn(1), yn(4)/)
         used = .true.
     contains
         real(dp) function pint(i, t)
@@ -2422,14 +2428,15 @@ module dust_charging
         end subroutine gval
     end subroutine wide_moments
 
-    subroutine tail_sums(cell, m, sl, n, kw, gw, lnPm, zmean, want_a, want_d, used, alpha, Dm)
+    subroutine tail_sums(cell, m, sl, n, kw, gw, zmean, want_a, want_d, used, alpha, Dm, kx, gx)
         ! The grain-assisted recombination alpha_i and the Coulomb factors D_j of a positive grain's P(Z) whose tail
         ! toward Z = 0 carries them (charge_lg5_20261118). alpha and D(+j) come from P(Z) near and below Z = 0, where
         ! g = ln Up(Z) - ln Down(Z + 1) bends at the kink of the Coulomb factors, and a closure that continues g from
         ! the window (linearly, or as a Gaussian) puts far too much P there: D(+1) too large by up to e^6. (On a
         ! negative grain the Gaussian D(-1) is accurate, 5e-3: not modelled.)
         !   m: the mode of P(Z); sl: its central width; kw(1:n), gw: g on the window charges (consecutive);
-        !   lnPm, zmean: ln P(m) (normalised) and <Z> of the closure.
+        !   zmean: <Z> of the closure; kx, gx: two more nodes of g (wide_moments' m -+ h: its shape over the bulk).
+        !   P(Z) is this model's, normalised over m -+ (8 sl + 5) (a closure's own P(m) would not match its shape).
         ! The tail is used if, with g continued linearly from the window's lower edge, the alpha or D(+1) integrand
         ! at Z = 1, 0, -2 comes within e^-TAIL_CUT of its value on the window (at its lowest charges and the mode).
         ! Then g is also taken at the kink charges -2 .. 1 and at two charges between them and the window (ud_int),
@@ -2443,17 +2450,19 @@ module dust_charging
         type(CellState), intent(in) :: cell
         integer, intent(in) :: m, n
         integer, intent(in) :: kw(n)
-        real(dp), intent(in) :: sl, gw(n), lnPm, zmean
+        real(dp), intent(in) :: sl, gw(n), zmean
         logical, intent(in) :: want_a, want_d
         logical, intent(out) :: used
         real(dp), intent(inout) :: alpha(RTG_NRI), Dm(ISRF_ND)
+        integer, intent(in), optional :: kx(2)
+        real(dp), intent(in), optional :: gx(2)
         real(dp), parameter :: TAIL_CUT = 25d0, TAIL_STOP = 20d0
         integer, parameter :: NNODE = 2*MAX_DISCRETE_STATES + 8
         real(dp) :: C1, sq, lpw(0:n), peak, sl_e, lpt, xn(NNODE), yn(NNODE), dk(NNODE), x, p, gq, s0, s1
         real(dp) :: w1, w2, uc(-2:3), dc(-2:3), al(RTG_NRI), dd(ISRF_ND), q1, qk, A, ta, td, ef, lp, sa, cr, f
-        real(dp) :: tap, tdp, est
+        real(dp) :: tap, tdp, lnPn, lps, mxl, sn
         logical :: hc(-2:3), adone
-        integer :: klo, khi, i, j, q, k, nn, zt, dz, lo, hi, kq, iseg, a0, b0, ord(RTG_NRI), jp
+        integer :: klo, khi, i, j, q, k, nn, zt, dz, lo, hi, kq, iseg, a0, b0, ord(RTG_NRI), jp, nlo
         logical :: dup
         used = .false.
         if (.not. (want_a .or. want_d) .or. n < 2) return
@@ -2497,6 +2506,19 @@ module dust_charging
             xn(nn) = dble(kq)
             yn(nn) = gk(kq)
         end do
+        if (present(kx) .and. present(gx)) then
+            do q = 1, 2
+                if (kx(q) < klo .or. kx(q) + 1 > khi) cycle
+                dup = .false.
+                do i = 1, nn
+                    if (nint(xn(i)) == kx(q)) dup = .true.
+                end do
+                if (dup) cycle
+                nn = nn + 1
+                xn(nn) = dble(kx(q))
+                yn(nn) = gx(q)
+            end do
+        end if
         a0 = 1
         b0 = kw(1)
         do q = 1, 2
@@ -2542,6 +2564,22 @@ module dust_charging
         lo = min(max(klo, -6), kw(1))
         hi = max(min(khi, m + ceiling(8d0*sl + 5d0)), kw(n) + 1)
         lp = -gsum(lo, m - 1)
+        ! the normalisation of this model of P(Z) over its bulk, m -+ (8 sl + 5) (log-sum-exp; below, < e^-32)
+        iseg = 1
+        nlo = max(lo, m - ceiling(8d0*sl + 5d0))
+        lps = -gsum(nlo, m - 1)
+        mxl = lps
+        sn = 1d0
+        do k = nlo + 1, hi
+            lps = lps + gmod(k - 1)
+            if (lps > mxl) then
+                sn = 1d0 + sn*exp(max(mxl - lps, -745d0))
+                mxl = lps
+            else if (lps - mxl > -745d0) then
+                sn = sn + exp(lps - mxl)
+            end if
+        end do
+        lnPn = -(mxl + log(sn))
         ! the ions by their thresholds: alpha_i is the running sum when Z passes Zth_i
         do j = 1, RTG_NRI
             ord(j) = j
@@ -2569,7 +2607,7 @@ module dust_charging
         iseg = 1
         do k = lo, hi
             if (k > lo) lp = lp + gmod(k - 1)
-            ef = lp + lnPm
+            ef = lp + lnPn
             if (.not. adone) then
                 do while (jp <= RTG_NRI)
                     if (dble(k) <= rtg(cell%bin)%Zth(ord(jp))) exit
@@ -2927,13 +2965,15 @@ module dust_charging
         ! the exact-P(Z) Coulomb correction of rtgroups_coulomb_ratio, from this solve's window (1 for a wide P(Z))
         real(dp), dimension(ISRF_ND), intent(out), optional :: cratio
         ! cratio holds the Coulomb factors themselves, not the ratio: a wide P(Z) whose tail carries them
-        ! (tail_sums; dust_interface Dmode 2). cratio is only set so with dabs present
+        ! (tail_sums; dust_interface turns them into a ratio). cratio is only set so with dabs present
         logical, intent(out), optional :: dabs
         real(dp) :: Dw(ISRF_ND)
         logical :: wtail, want_cr
-        ! a wide P(Z): its window around the lattice mode mq (wide_window), ln P(mq) (wide_moments)
+        ! a wide P(Z): its window around the lattice mode mq (wide_window), wide_moments' outer nodes (tail_sums)
         integer :: mq, kw4(4)
-        real(dp) :: gq(4), lnpm_w
+        real(dp) :: gq(4), gn_w(2)
+        integer :: kn_w(2)
+        logical :: wm_used
         logical :: want_s
         ! c, cS, cN: indexed by charge - lo + 1, from the lowest charge below the window in the recombination
         real(dp) :: cS(1 - MAX_DISCRETE_STATES:NBUF), cN(1 - MAX_DISCRETE_STATES:NBUF)
@@ -3427,11 +3467,11 @@ module dust_charging
             r%Zsigma = sigma
             if (rtg_wide_moments .or. alpha_mode == RTG_ALPHA_GAUSS .or. want_cr) call wide_window()
             shift = 0d0
-            lnpm_w = -0.5d0*((dble(mq) - Zs - 0.5d0)/sigma)**2 - log(sqrt(2d0*RTG_PI)*sigma)
             zm_w = r%Zmean
             zs_w = r%Zsigma
             used_w = .false.
-            if (rtg_wide_moments) call wide_moments(cell, mq, gq(2), gq(3), sigma, zm_w, zs_w, lnpm_w, used_w)
+            if (rtg_wide_moments) call wide_moments(cell, mq, gq(2), gq(3), sigma, zm_w, zs_w, used_w, kn_w, gn_w)
+            wm_used = used_w
             if (used_w) then
                 shift = zm_w - r%Zmean
                 r%Zmean = zm_w
@@ -3485,13 +3525,18 @@ module dust_charging
             end do
         end subroutine wide_window
         subroutine wide_tail()
-            ! tail_sums on the window of wide_window, P(m) of the closure (wide_moments'); a positive grain only
+            ! tail_sums on the window of wide_window; a positive grain only
             real(dp) :: aq(RTG_NRI)
             if (mq < 1) return
             aq = r%alpha
             Dw = 1d0
-            call tail_sums(cell, mq, sigma, 4, kw4, gq, lnpm_w, r%Zmean, alpha_mode == RTG_ALPHA_GAUSS, want_cr, &
-                           wtail, aq, Dw)
+            if (wm_used) then
+                call tail_sums(cell, mq, sigma, 4, kw4, gq, r%Zmean, alpha_mode == RTG_ALPHA_GAUSS, want_cr, &
+                               wtail, aq, Dw, kn_w, gn_w)
+            else
+                call tail_sums(cell, mq, sigma, 4, kw4, gq, r%Zmean, alpha_mode == RTG_ALPHA_GAUSS, want_cr, &
+                               wtail, aq, Dw)
+            end if
             if (wtail .and. alpha_mode == RTG_ALPHA_GAUSS) r%alpha = aq
         end subroutine wide_tail
         subroutine discrete_sens()
@@ -3581,10 +3626,11 @@ module dust_charging
             r%dLambda_S = (lh - ll)*dZS
             r%dLambda_N = (lh - ll)*dZN + r%Lambda
             ! the change of the Gaussian estimate scales the predicted alpha (fitted or not)
-            if (alpha_mode == RTG_ALPHA_GAUSS) then
+            ! (at the result's sigma, wide_moments' where used, as rtgroups_predict evaluates it)
+            if (alpha_mode == RTG_ALPHA_GAUSS .and. r%Zsigma == sigma) then
                 st%alg = lg
             else if (alpha_mode /= RTG_ALPHA_NONE) then
-                call recomb_gauss(cell, Zs, sigma, st%alg)
+                call recomb_gauss(cell, Zs, r%Zsigma, st%alg)
             end if
         end subroutine wide_sens
         subroutine centre(cc)
@@ -3638,13 +3684,21 @@ module dust_charging
         end function gwin
     end subroutine rtgroups_solve_bin
 
+    logical function rtgroups_lg_fits(ii)
+        ! LG5 needs its 5-charge window inside bin ii's charges (small grains under a low top group edge have fewer:
+        ! WDB06rt solves those)
+        integer, intent(in) :: ii
+        rtgroups_lg_fits = nint(rtg(ii)%Zmax) - nint(rtg(ii)%Zmin) + 1 >= 5
+    end function rtgroups_lg_fits
+
     subroutine rtgroups_solve_lg(ii, Np, egy, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, Z_guess, dlnT, alpha_mode, r, &
                                  Dcl, dgauss, with_D, st, sens)
         ! rtg_lattice (charge_lg5_20261118): the lattice closure LG5 of bin ii's charge distribution, in place of
         ! rtgroups_solve_bin's root, width and window. The full rates of eval_int_k (with d/d ln T if dlnT > 0) at
         ! the 5 integer charges around the mode m of P(Z), the smallest charge with g(m) <= 0 (g(m - 1) > 0), 7 when
         ! the central width sigma_l = (-1/(g(m) - g(m - 1)))^1/2 is in [0.6, SIGMA_DISCRETE); m bracketed from Z_guess
-        ! by steps 1, 2, 4, ... and bisection on the integers (no logarithm: g > 0 iff Up(k) > Down(k + 1)).
+        ! by steps 1, 2, 4, ... and bisection on the integers (the sign of g from Up(k) > Down(k + 1); the secant
+        ! jump of a far guess takes the logarithms of two increments).
         !  - sigma_l < SIGMA_DISCRETE: P(Z) exact on the window, its tails from g continued linearly from the two
         !    increments at each edge (down to LG_EPS of the peak); Gamma, Lambda: the window's rates, continued
         !    linearly in Z on the tails; Dcl: the Coulomb factors of ISRF_DCHARGE over that P(Z); alpha (alpha_mode
@@ -3656,10 +3710,12 @@ module dust_charging
         !    estimate (recomb_gauss); dgauss = .true.: the Coulomb factors are the Gaussian ones (ratio 1);
         !  - either width: where the tail of P(Z) toward Z = 0 carries alpha or the Coulomb factors (tail_sums),
         !    those from it (and dgauss = .false.).
-        ! No Coulomb-ratio walk, no recombination fit (dust_interface may still fit an important wide bin).
+        ! No Coulomb-ratio walk, no recombination fit (dust_interface may still fit an important wide bin). Only for
+        ! the bins with >= 5 charges (rtgroups_lg_fits); the uniform-background table, dust_charge_moments and
+        ! rtg_debug_check still use rtgroups_solve_bin.
         ! sens (with st): the d/d ln S, d/d ln N of rtgroups_predict, and st anchored, as rtgroups_solve_bin (narrow:
         ! d ln P from the cumulative photo/Up, continued on the tails as the d/d ln T; wide: the central pair's
-        ! Gaussian); an alpha from the tail is not predicted (st%atail). Z_guess outside (Zmin, Zmax): from the
+        ! Gaussian); an alpha from the tail is not predicted (st%atail). Z_guess outside [Zmin, Zmax - 1]: from the
         ! continuous root (find_root).
         implicit none
         type(CellState) :: cell
@@ -3684,7 +3740,8 @@ module dust_charging
         type(RTGState), save :: st0
         logical :: wD, want_a, used_t
         integer :: hw, j
-        real(dp) :: lga(RTG_NRI), qa, lnpm_t, jst, lmx
+        real(dp) :: lga(RTG_NRI), qa, gn_t(2)
+        integer :: kn_t(2)
         logical :: want_s, used_w
         real(dp) :: cS(-LGT:2*MAX_DISCRETE_STATES+LGT), dgs, dgs1, dsls, dvS, sw, cb, dlj
         real(dp) :: zm_w, zs_w
@@ -3696,6 +3753,7 @@ module dust_charging
         call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
         want_d = dlnT > 0d0
         want_s = .false.
+        used_w = .false.
         if (present(sens) .and. present(st)) want_s = sens
         r%alpha = 0d0
         r%Lambda_auto = 0d0
@@ -3711,7 +3769,7 @@ module dust_charging
         nw = 7                                       ! the bracket's margins: room for the widest window
         zg = Z_guess
         do att = 1, 2
-            if (.not. (zg > rtg(ii)%Zmin .and. zg < rtg(ii)%Zmax - 1d0)) then
+            if (.not. (zg >= rtg(ii)%Zmin .and. zg <= rtg(ii)%Zmax - 1d0)) then
                 st0%valid = .false.
                 call find_root(cell, zg, st0, Zs, sigma, pair)
                 zg = Zs
@@ -3723,7 +3781,10 @@ module dust_charging
             m = kg
             ! the bracket at once (the usual case of a good guess), else a secant jump towards the root
             if (pos(kg)) then
-                if (.not. pos(kg + 1)) then
+                if (kg + 1 >= khi) then
+                    m = khi                      ! g > 0 up to the last charge: the mode at Zmax
+                    exit
+                else if (.not. pos(kg + 1)) then
                     m = kg + 1
                     exit
                 end if
@@ -3835,7 +3896,7 @@ module dust_charging
             sc = gg(tm) - gg(tm - 1)
             if (.not. (sc < 0d0)) sc = -1d-6
             sl = sqrt(-1d0/sc)
-            if (hw == 2 .and. sl >= 0.6d0 .and. sl < SIGMA_DISCRETE) then
+            if (hw == 2 .and. sl >= 0.6d0 .and. sl < SIGMA_DISCRETE .and. khi - klo + 1 >= 7) then
                 hw = 3
                 cycle
             end if
@@ -3851,19 +3912,18 @@ module dust_charging
             r%Zmean = mz + mu
             r%Zsigma = sqrt(var)
             r%Zstar = r%Zmean - 0.5d0
-            ! the closure's P at the mode: the lattice distribution j g(m) + s j (j - 1)/2, its sum by its Gaussian
-            jst = 0.5d0 - gb/sc
-            lmx = jst*gb + 0.5d0*sc*jst*(jst - 1d0)
-            lnpm_t = -lmx - 0.5d0*log(2d0*RTG_PI/(-sc))
-            ! <Z>, sigma and P(m) of a model of g over the width (wide_moments); Z* stays the Gaussian's
+            ! <Z> and sigma of a model of g over the width (wide_moments); Z* stays the Gaussian's
             zm_w = r%Zmean
             zs_w = r%Zsigma
             used_w = .false.
-            if (rtg_wide_moments) call wide_moments(cell, k0 + tm, gg(tm - 1), gb, sl, zm_w, zs_w, lnpm_t, used_w)
+            if (rtg_wide_moments) call wide_moments(cell, k0 + tm, gg(tm - 1), gb, sl, zm_w, zs_w, used_w, kn_t, gn_t)
             if (used_w) then
                 r%Zmean = zm_w
                 r%Zsigma = zs_w
             end if
+            ! within the bin's charges (the mode at Zmin or Zmax: the Gaussian's mean is not bounded)
+            r%Zmean = min(max(r%Zmean, rtg(ii)%Zmin), rtg(ii)%Zmax)
+            r%Zstar = min(max(r%Zstar, rtg(ii)%Zmin), rtg(ii)%Zmax - 1d0)
             jt = min(max(floor(r%Zmean) - k0, 0), nw - 2)
             fr = r%Zmean - dble(k0 + jt)
             k = k0 + jt - b_base
@@ -3875,7 +3935,7 @@ module dust_charging
                 dmu = -dgb/sc + gb*dsc/(sc*sc)
                 dvar = dsc/(sc*sc)
                 r%dZmean = dmu
-                r%dZsigma = 0.5d0*dvar/r%Zsigma
+                r%dZsigma = 0.5d0*dvar/sqrt(var)
                 r%dGamma = (b_gam(k + 1) - b_gam(k))*dmu
                 r%dLambda = (b_lam(k + 1) - b_lam(k))*dmu + (1d0 - fr)*b_dlam(k) + fr*b_dlam(k + 1)
             end if
@@ -3886,7 +3946,7 @@ module dust_charging
                 dgs1 = b_ph(kb - 1)/max(b_up(kb - 1), RTG_TINY)
                 r%dZmean_S = -dgs/sc + gb*(dgs - dgs1)/(sc*sc)
                 r%dZmean_N = -r%dZmean_S
-                r%dZsigma_S = 0.5d0*((dgs - dgs1)/(sc*sc))/r%Zsigma
+                r%dZsigma_S = 0.5d0*((dgs - dgs1)/(sc*sc))/sqrt(var)
                 r%dZsigma_N = -r%dZsigma_S
                 r%dGamma_S = (b_gam(k + 1) - b_gam(k))*r%dZmean_S + r%Gamma
                 r%dGamma_N = (b_gam(k + 1) - b_gam(k))*r%dZmean_N
@@ -3984,6 +4044,7 @@ module dust_charging
         r%Zsigma = sqrt(max(m2 - mu*mu, 0d0))
         ! Z*: the root of g interpolated between the integers of the window (as root_on_window)
         r%Zstar = dble(k0 + tm) + gg(tm - 1)/(gg(tm - 1) - gg(tm)) - 1d0
+        r%Zstar = min(max(r%Zstar, rtg(ii)%Zmin), rtg(ii)%Zmax - 1d0)     ! as WDB06rt's root
         if (k0 + jlo == klo) then
             EA = electron_affinity(ii, rtg(ii)%Zmin)
             arrive2 = RTG_PI*rtg(ii)%a**2*cell%ne*cell%ve
@@ -4046,7 +4107,6 @@ module dust_charging
             end do
             r%alpha = r%alpha/sqrt(RI_MASS)
         end if
-        lnpm_t = log(max(pr(m - k0), RTG_TINY))
         call lg_tail()
         if (want_d) then
             s = 0d0
@@ -4165,8 +4225,13 @@ module dust_charging
             end do
             at = r%alpha
             Dt = Dcl
-            call tail_sums(cell, m, sl, nw - 1, kwt(1:nw - 1), gg(0:nw - 2), lnpm_t, r%Zmean, want_a, wD, used_t, &
-                           at, Dt)
+            if (.not. r%discrete .and. used_w) then
+                call tail_sums(cell, m, sl, nw - 1, kwt(1:nw - 1), gg(0:nw - 2), r%Zmean, want_a, wD, used_t, &
+                               at, Dt, kn_t, gn_t)
+            else
+                call tail_sums(cell, m, sl, nw - 1, kwt(1:nw - 1), gg(0:nw - 2), r%Zmean, want_a, wD, used_t, &
+                               at, Dt)
+            end if
             if (used_t) then
                 if (want_a) r%alpha = at
                 if (wD) Dcl = Dt
