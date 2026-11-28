@@ -1793,9 +1793,25 @@ module dust_charging
         integer, intent(in) :: lo, hi
         real(dp), intent(out) :: pmax
         integer :: k
+        real(dp) :: q
+        logical :: big
         b_P(lo - b_base) = 1d0
         do k = lo - b_base, hi - b_base - 1
-            b_P(k+1) = b_P(k)*(max(b_up(k), RTG_TINY)/max(b_dn(k+1), RTG_TINY))
+            q = max(b_up(k), RTG_TINY)/max(b_dn(k+1), RTG_TINY)
+            ! b_P(k) <= 1d250 (the rescale below), so only q > huge/1d250 ~ 1.8d58 can overflow; huge/q only then
+            ! (for q < 1 it would overflow itself, and Fortran's .and. need not short-circuit)
+            big = .false.
+            if (q > 1d58) big = b_P(k) >= huge(1d0)/q
+            if (big) then
+                ! the step would overflow: at small tau = akT/e^2, Down(Z < 0) ~ exp(-theta/tau) is ~0 (RTG_TINY),
+                ! so one Up(Z)/Down(Z+1) can reach ~1/RTG_TINY, beyond the 1e58 the rescale below leaves room for.
+                ! The charges so far relative to the new one (P(k)/P(k+1) = 1/q; those far below underflow to 0,
+                ! as exp of the cumulative g, pyCALIMA _window)
+                b_P(lo - b_base:k) = (b_P(lo - b_base:k)/b_P(k))/q
+                b_P(k+1) = 1d0
+            else
+                b_P(k+1) = b_P(k)*q
+            end if
             if (b_P(k+1) > 1d250) b_P(lo - b_base:k+1) = b_P(lo - b_base:k+1)*1d-250
         end do
         pmax = maxval(b_P(lo - b_base:hi - b_base))
