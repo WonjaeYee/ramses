@@ -1487,9 +1487,16 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
             call reduce_flux(dFp(:,igroup),dNp(igroup)*rt_c_cgs(ilevel))
 
             do idim=1,ndim
-               dUU = ABS(dFp(idim,igroup)-Fp(idim,igroup,icell))           &
+               if (rtz_Fp_check_cN .and. .not. (rt_isIR .and. igroup == iIR)) then
+                  ! the change against c (Np + Np_MIN), the largest flux the photons can carry (rt_parameters)
+                  dUU = ABS(dFp(idim,igroup)-Fp(idim,igroup,icell))           &
+                        / (Np(igroup,icell)*rt_c_cgs(ilevel)+Np_MIN*rt_c_cgs(ilevel)) &
+                        * one_over_Fp_FRAC
+               else
+                  dUU = ABS(dFp(idim,igroup)-Fp(idim,igroup,icell))           &
                      / (ABS(Fp(idim,igroup,icell))+Np_MIN*rt_c_cgs(ilevel))         &
                      * one_over_Fp_FRAC
+               end if
                fracMax=MAX(fracMax,dUU)   ! To check if ddt can be increased
                if(dUU .gt. 1d0) then
                   dt_rec = 0.9d0 * ddt(icell) / sqrt(2.d0+fracMax)
