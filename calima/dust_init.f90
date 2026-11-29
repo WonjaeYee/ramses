@@ -1480,7 +1480,7 @@ module dust_init
                 ! Dust modelling options
                 sputtering_model,accretion_model,shattering_model,coagulation_model,dust_velocity_model,charging_model,charging_table_label,ice_model,&
                 dust_ion_recombination,&
-                rtg_predict_tol,rtg_predict_tol_shape,&
+                rtg_predict_tol,rtg_predict_tol_shape,rtg_lattice,&
                 dust_sput_T_min,pah_photo_G0_min,&
                 dust_shat_phi_min,&
                 ! PAH modelling options

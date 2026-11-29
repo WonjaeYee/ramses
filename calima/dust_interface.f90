@@ -586,7 +586,8 @@ contains
     subroutine charge_rtgroups(dinfo, G0_total, Tk, ne, nElement, xelem_ions, Np, co)
         ! charging_model = 'WDB06rt' with the cell's RT photons
         use dust_charging, only: rtgroups_solve_bin, rtgroups_refine_alpha, rtgroups_uniform_lookup, &
-                                 rtgroups_predict, rtgroups_coulomb_ratio, isrf_lookup, isrf_have
+                                 rtgroups_predict, rtgroups_coulomb_ratio, isrf_lookup, isrf_have, rtgroups_solve_lg, &
+                                 rtgroups_lg_fits, compute_Coulomb_focusing_ions, ISRF_DCHARGE
         implicit none
         class(DustChemistryInfo), intent(inout) :: dinfo
         real(dp), intent(in) :: G0_total, Tk, ne
@@ -601,7 +602,10 @@ contains
         integer, dimension(1:ndust) :: paths
         real(dp) :: rate(RTG_NRI, 1:ndust), tot(RTG_NRI)
         integer :: ii
-        logical :: no_local, predict, ok
+        logical :: no_local, predict, ok, lg_dg
+        real(dp) :: lg_D(ISRF_ND), lg_zg
+        real(dp) :: dgau(-1:3)                  ! the Gaussian Coulomb factors of impactor charges -1 .. 3 (ISRF_DCHARGE)
+        integer :: jd
 
         co%has_pe = .true.
         co%has_alpha = .true.
@@ -656,7 +660,7 @@ contains
                     path = 4
                     if (Coulomb_precompute) then
                         co%D(:, ii) = st%Dratio
-                        co%Dmode(ii) = 1
+                        co%Dmode(ii) = 1      ! a ratio (a solve's absolute factors are turned into one)
                     end if
                 else
                     ! full solve; the recombination of a wide P(Z) is the Gaussian estimate here
@@ -667,24 +671,57 @@ contains
                         call isrf_lookup(ii, G0_total, Tk, ne, zz, ss, gg, ll, Dj_guess)
                         rtg_Zguess(ii) = zz
                     end if
-                    if (Coulomb_precompute .and. dustbins_props(ii)%need_coulomb) then
+                    if (rtg_lattice .and. rtgroups_lg_fits(ii)) then
+                        ! the lattice closure LG5 (no warm window; predictions from its anchor): its Coulomb factors
+                        ! (absolute: kept as a ratio below), or the Gaussian ones for a wide P(Z) whose tail does not
+                        ! carry them
+                        lg_zg = rtg_Zguess(ii)
+                        if (st%valid) lg_zg = st%Zstar
+                        call rtgroups_solve_lg(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, n_Hp, n_Hep, n_Hepp, &
+                                               dinfo%G0_background, lg_zg, RTG_DLNT, &
+                                               merge(RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, dust_ion_recombination), rr, &
+                                               lg_D, lg_dg, with_D=Coulomb_precompute .and. dustbins_props(ii)%need_coulomb, &
+                                               st=st, sens=predict)
+                        st%valid = .true.
+                        st%discrete = rr%discrete
+                        st%Zstar = rr%Zstar
+                        st%Zsigma = rr%Zsigma
+                        if (.not. predict) st%anchored = .false.
+                        st%Dratio = 1d0
+                        st%Dabs = .false.
+                        if (.not. lg_dg .and. Coulomb_precompute .and. dustbins_props(ii)%need_coulomb) then
+                            st%Dratio = lg_D
+                            st%Dabs = .true.
+                        end if
+                    else if (Coulomb_precompute .and. dustbins_props(ii)%need_coulomb) then
                         ! narrow P(Z): its exact Coulomb factors over the Gaussian ones (kept for the
                         ! predictions from this solve), from the solve's window; a wide one is close to its
                         ! Gaussian (1). Only for the bins whose Coulomb factors a process reads (need_coulomb)
                         call rtgroups_solve_bin(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, &
                                                 n_Hp, n_Hep, n_Hepp, dinfo%G0_background, rtg_Zguess(ii), &
                                                 st, RTG_DLNT, merge(RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, dust_ion_recombination), &
-                                                rr, sens=predict, cratio=st%Dratio)
+                                                rr, sens=predict, cratio=st%Dratio, dabs=st%Dabs)
                     else
                         call rtgroups_solve_bin(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, &
                                                 n_Hp, n_Hep, n_Hepp, dinfo%G0_background, rtg_Zguess(ii), &
                                                 st, RTG_DLNT, merge(RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, dust_ion_recombination), &
                                                 rr, sens=predict)
                         st%Dratio = 1d0
+                        st%Dabs = .false.
+                    end if
+                    if (Coulomb_precompute .and. st%Dabs) then
+                        ! the solve's own factors (LG5, or the tail of a wide P(Z)) as a ratio over the Gaussian
+                        ! ones at its <Z>, sigma and T (Dmode 1): predictions from this solve then follow the drift
+                        ! of <Z>, sigma and T, as those of a narrow WDB06rt P(Z) do
+                        call compute_Coulomb_focusing_ions(ii, Tk, rr%Zmean, rr%Zsigma, maxval(ISRF_DCHARGE), dgau)
+                        do jd = 1, size(ISRF_DCHARGE)
+                            st%Dratio(jd) = st%Dratio(jd)/max(dgau(ISRF_DCHARGE(jd)), tiny(1d0))
+                        end do
+                        st%Dabs = .false.
                     end if
                     if (Coulomb_precompute) then
                         co%D(:, ii) = st%Dratio
-                        co%Dmode(ii) = 1
+                        co%Dmode(ii) = 1      ! a ratio (a solve's absolute factors are turned into one)
                     end if
                 end if
                 rtg_last(ii)%valid = .true.
