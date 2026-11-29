@@ -2288,7 +2288,7 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     ! optically thin, thermal width)
     real(dp), intent(in), optional :: co_col, co_b2
     real(dp) :: co_N, co_bt2, co_r, co_dr
-    logical :: reuse
+    logical :: reuse, co_reuse
     real(dp):: nH_I, nH_II, nH2, nHe_I, nHe_II, nHe_III, nH, xHI, xHII, xH2
     real(dp):: metal_cool_smooth_f1, metal_cool_smooth_f2
     real(dp):: cooling_HI, cooling_HII, cooling_HeI, cooling_HeII
@@ -2577,7 +2577,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     if (co_nlte) then
        ! the net per molecule from the non-LTE table (< 0, CMB heating, below T_cmb); the T(1 +- 1e-5) calls of
        ! the dC/dT take it to first order about the call at T
-       if (reuse .and. t_indep_in%co_T > 0d0) then
+       co_reuse = .false.
+       if (reuse) co_reuse = t_indep_in%co_T > 0d0     ! (no short-circuit .and. on an absent argument)
+       if (co_reuse) then
           CO_cooling = nCO*(t_indep_in%co_rate + (T - t_indep_in%co_T)*t_indep_in%co_drate)
        else
           co_N = 0d0 ; co_bt2 = 0d0
