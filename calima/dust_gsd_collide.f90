@@ -24,6 +24,8 @@
 ! skipped (as the mirror); with gsd_coll_gate (default), a channel that over the whole call (dt) would move
 ! less than 1e-14 / n of the chain's number and of its mass (n: the channels with a positive rate) is
 ! skipped, so what the skipped channels would move over the call is at most 1e-14 of the chain's content.
+! The number a collision moves is bounded by its two grains plus its products, at most (m_p + m_q)/m_e(0)
+! grains in the chain (fragments are not lighter than the chain's lowest edge, or go to the sink).
 ! (Not relative to the gross collision rates, which include the grains that stay in their bin, 1e3-1e9 times
 ! the net rate; nor per MPRK22 step, which over 1e3 steps adds up beyond round-off: L2, 2026-11-29.)
 !################################################################
@@ -268,7 +270,7 @@ contains
             do c = 1, pnc(kk)
                 r = rr(c,kk)
                 if (.not. r > 0d0) cycle
-                if (r < thrN .and. r * (mp + mq) < thrM) then
+                if (r * (2d0 + (mp + mq) / ch%m_e(0)) < thrN .and. r * (mp + mq) < thrM) then
                     gsd_coll_nskip = gsd_coll_nskip + 1
                     cycle
                 end if
@@ -564,8 +566,11 @@ contains
             do l = k + 1, nz - 1
                 cs = cs - A(k,l) * zn(l)
             end do
-            zn(k) = max(cs / A(k,k), 0d0)
+            zn(k) = cs / A(k,k)
         end do
+        ! clipped after the solve, as the mirror (np.maximum(solve, 0)): a round-off negative must not enter the
+        ! other components
+        zn(0:nz-1) = max(zn(0:nz-1), 0d0)
     end subroutine patankar
 
     !------------------------------------------------------------
