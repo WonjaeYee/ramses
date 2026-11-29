@@ -18,7 +18,9 @@
 ! The sputtering law: da/dt(a) = -sum_el n_el y_el(a, T), with y_el from gsd_sputtering_Chain_NN.dat
 ! (gsd_tables_dir; pyCALIMA gsd.sputtering.erosion_rate per element at unit density, on the mirror's 33
 ! radii and a log T grid), interpolated linearly in log10 y against log10 T at each radius, and linearly
-! in ln a between the radii (constant beyond), as the mirror's erosion_rate callable.
+! in ln a between the radii (constant beyond), as the mirror's erosion_rate callable. In a T cell where
+! either end of an element's entry is the floor (y = 0: the projectile's onset), linearly in y instead:
+! log10 y from the floor would put the cell's whole interior at ~0.
 !
 ! Every routine works on a chain descriptor and its (N [cm^-3], M [g cm^-3]); gsd_update_test (namelist)
 ! builds chains of any length from gsd_update_test.in and checks the operators against the mirror
@@ -232,7 +234,7 @@ contains
         real(dp), intent(in) :: T
         real(dp), dimension(:), intent(in) :: nel
         integer :: it, lo, hi, mid, ie, j, nT
-        real(dp) :: lT, w, t0, n
+        real(dp) :: lT, w, t0, t1, n, y
         associate(st => stabs(ic))
             nT = st%nT
             lT = min(max(log10(T), st%lT(1)), st%lT(nT))
@@ -259,9 +261,17 @@ contains
                 n = nel(st%iel(ie))
                 if (.not. n > 0d0) cycle
                 do j = 1, law_n
-                    t0 = (1d0 - w) * st%v(j, it, ie) + w * st%v(j, it+1, ie)
-                    if (t0 < -290d0) cycle
-                    law_v(j) = law_v(j) - n * 10d0**t0
+                    t0 = st%v(j, it, ie); t1 = st%v(j, it+1, ie)
+                    if (t0 < -290d0 .and. t1 < -290d0) cycle
+                    if (t0 < -290d0 .or. t1 < -290d0) then
+                        ! next to the floor: linear in y (the floored end is y = 0)
+                        y = 0d0
+                        if (t0 >= -290d0) y = y + (1d0 - w) * 10d0**t0
+                        if (t1 >= -290d0) y = y + w * 10d0**t1
+                    else
+                        y = 10d0**((1d0 - w) * t0 + w * t1)
+                    end if
+                    law_v(j) = law_v(j) - n * y
                 end do
             end do
         end associate
