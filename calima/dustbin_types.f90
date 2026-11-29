@@ -86,6 +86,9 @@ module dustbin_types
         real(dp),dimension(:),allocatable :: rho_dust ! Dust mass density
         real(dp),dimension(:),allocatable :: n_dust ! Dust number density
         real(dp),dimension(:),allocatable :: rho_pah ! PAH mass density
+#if NGSD > 0
+        real(dp),dimension(:),allocatable :: gsd_nt ! NGSD=1: every bin's number as Ntilde = N m_ref, PAH bins first [g cm-3]
+#endif
         real(dp),dimension(:),allocatable :: n_pah ! PAH number density
         real(dp),dimension(:),allocatable :: Z_dust ! Dust median charge
         real(dp),dimension(:),allocatable :: Z_sigma ! Dust charge distribution width
@@ -610,6 +613,11 @@ contains
         if (allocated(this%rho_pah)) deallocate(this%rho_pah)
         allocate(this%rho_pah(1:this%npah))
         this%rho_pah = 0d0
+#if NGSD > 0
+        if (allocated(this%gsd_nt)) deallocate(this%gsd_nt)
+        allocate(this%gsd_nt(1:this%ndust+this%npah))
+        this%gsd_nt = 0d0
+#endif
 
         if (allocated(this%n_dust)) deallocate(this%n_dust)
         allocate(this%n_dust(1:this%ndust))
@@ -761,6 +769,9 @@ contains
         if (allocated(this%n_dust)) this%n_dust = 0d0
         if (allocated(this%rho_pah)) this%rho_pah = 0d0
         if (allocated(this%n_pah)) this%n_pah = 0d0
+#if NGSD > 0
+        if (allocated(this%gsd_nt)) this%gsd_nt = 0d0
+#endif
         if (allocated(this%Z_dust)) this%Z_dust = 0d0
         if (allocated(this%Z_sigma)) this%Z_sigma = 0d0
         if (allocated(this%fcharge_pah)) this%fcharge_pah = 0d0

@@ -134,6 +134,11 @@ subroutine run_dust_solver_test()
     ! Set starting dust densities
     if (ndust > 0) dust_helper%rho_dust = rho_dust
     if (npah > 0) dust_helper%rho_pah = rho_pah
+#if NGSD > 0
+    ! NGSD=1: every bin starts at its reference mass (Ntilde = M)
+    if (npah > 0) dust_helper%gsd_nt(1:npah) = rho_pah
+    if (ndust > 0) dust_helper%gsd_nt(npah+1:npah+ndust) = rho_dust
+#endif
 
     ! Determine log filename: test_name if set, otherwise the active dust process
     log_filename = 'dust_test.log'

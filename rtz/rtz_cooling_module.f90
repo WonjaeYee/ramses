@@ -134,6 +134,9 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       , sigma &
       , rho_dust &
       , rho_pah &
+#if NGSD > 0
+      , gsd_nt &
+#endif
 #endif
       , ddt_initial &
       , tleft_initial &
@@ -182,6 +185,10 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
    real(dp),dimension(1:nvector),intent(in) :: sigma
    real(dp),dimension(1:nvector,1:ndust),intent(inout) :: rho_dust
    real(dp),dimension(1:nvector,1:npah),intent(inout) :: rho_pah
+#if NGSD > 0
+   ! NGSD=1: every bin's number as Ntilde = N m_ref [g cm-3], PAH bins first (calima/dust_gsd.f90)
+   real(dp),dimension(1:nvector,1:npah+ndust),intent(inout) :: gsd_nt
+#endif
 #endif
    ! Optional: seed the sub-timestep for crash replay (crash-time ddt and tleft)
    real(dp), intent(in), optional :: ddt_initial, tleft_initial
@@ -225,6 +232,9 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 #ifdef CALIMA
    real(dp),dimension(1:ndust)::drho_dust
    real(dp),dimension(1:npah)::drho_pah
+#if NGSD > 0
+   real(dp),dimension(1:npah+ndust)::dgsd_nt
+#endif
 #endif
    ! Mode 3 shielding output
    integer :: shld_unit
@@ -369,6 +379,10 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
             nCO(1:ncell) = 0.0 ! CO
 #ifdef CALIMA
             call init_dust_depletion_tests(nElement,rho_dust,rho_pah)
+#if NGSD > 0
+            gsd_nt(:,1:npah) = rho_pah
+            gsd_nt(:,npah+1:npah+ndust) = rho_dust
+#endif
 #endif
          end if
 
@@ -430,6 +444,9 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 #ifdef CALIMA
                rho_dust(i,1:ndust) = rho_dust(i,1:ndust) + drho_dust(1:ndust)
                rho_pah(i,1:npah) = rho_pah(i,1:npah) + drho_pah(1:npah)
+#if NGSD > 0
+               gsd_nt(i,:) = gsd_nt(i,:) + dgsd_nt(:)
+#endif
 #endif
                if (convergence_counter .gt. rtz_eqm_min_its) then
                   tleft(i) = 0.0 ! Finish the cell if we have reached convergence
@@ -730,6 +747,9 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 #if NPAH>0
                write(dump_unit,*) rho_pah(i, 1:npah)
 #endif
+#if NGSD > 0
+               write(dump_unit,*) gsd_nt(i, 1:npah+ndust)
+#endif
 #endif
                close(dump_unit)
                write(*,*) 'Crash-time cell state written to rtz_crash_cell_dump.dat'
@@ -797,6 +817,10 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 #ifdef CALIMA
             rho_dust(i,1:ndust) = rho_dust(i,1:ndust) + drho_dust(1:ndust)
             rho_pah(i,1:npah) = rho_pah(i,1:npah) + drho_pah(1:npah)
+#if NGSD > 0
+            gsd_nt(i,:) = gsd_nt(i,:) + dgsd_nt(:)
+            if (rtz_single_cell_test) write(*,'(A,ES24.16E3)') 'GSD3 accepted ', ddt(i)
+#endif
 #endif
             tleft(i)=tleft(i)-ddt(i)
             if(tleft(i) .gt. 0.) then           ! Not finished with this cell
@@ -890,7 +914,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       use rtz_coolrates_module, only: all_cooling, TIndepHeat
 #ifdef CALIMA
       use dust_commons, only: GD_solar,H2ondust,dust_ratd,dust_pe_heating,dust_solver_type,&
-                             &ndust_processes,npah_processes
+                             &ndust_processes,npah_processes,gsd_sputtering
       use dust_interface
 #endif
       implicit none
@@ -1100,6 +1124,10 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          dust_helper%css_pah = sigcs_pah
          dust_helper%csr_pah = sigcr_pah
       end if
+#if NGSD > 0
+      dgsd_nt(:) = gsd_nt(icell,:)
+      dust_helper%gsd_nt = gsd_nt(icell,:)
+#endif
 #endif
 
 #ifdef RT
@@ -1913,7 +1941,8 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          dust_helper%w_drift = tva_wdrift_batch(icell,1:ntva,1:ndim)
          dust_helper%has_drift = .true.
       end if
-      if (ndust_processes .gt. 0 .or. npah_processes .gt. 0) then
+      ! (gsd_sputtering: NGSD=1's thermal sputtering, the GSD cell operator, outside the ODE's process list)
+      if (ndust_processes .gt. 0 .or. npah_processes .gt. 0 .or. gsd_sputtering) then
 #ifdef DEBUG
          if (rtz_equilibrium_test.gt.0) then
             call cpu_time(t_sub_start)
@@ -2015,6 +2044,9 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       dnElement = nElement_dep
       if (ndust > 0) drho_dust(:) = dust_helper%rho_dust
       if (npah  > 0) drho_pah(:)  = dust_helper%rho_pah
+#if NGSD > 0
+      dgsd_nt(:) = dust_helper%gsd_nt
+#endif
       ! Get the new free electron fraction
       ne = getNe(dXion, nElement_dep(:))
       ! Get the new mean molecular weight
@@ -2981,6 +3013,9 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       if (npah > 0) then
          drho_pah(:) = drho_pah(:) - rho_pah(icell,:)
       end if
+#if NGSD > 0
+      dgsd_nt(:) = dgsd_nt(:) - gsd_nt(icell,:)
+#endif
 #endif
       ! Now the dUs are really changes, not new values
       ! Update the timestep for the next iteration:
@@ -3145,6 +3180,9 @@ SUBROUTINE rtz_run_single_cell_test(filename)
    real(dp), dimension(1:nvector) :: sigma_1
    real(dp), dimension(1:nvector, 1:ndust) :: rho_dust_1
    real(dp), dimension(1:nvector, 1:npah) :: rho_pah_1
+#if NGSD > 0
+   real(dp), dimension(1:nvector, 1:npah+ndust) :: gsd_nt_1
+#endif
 #endif
 
    real(dp) :: aexp_r, dt_r, rt_c_cgs_r, ddt_r, tleft_r
@@ -3198,6 +3236,10 @@ SUBROUTINE rtz_run_single_cell_test(filename)
 #if NPAH>0
    read(ru,*) rho_pah_1(1, 1:npah)
 #endif
+#if NGSD > 0
+   gsd_nt_1 = 0d0
+   read(ru,*) gsd_nt_1(1, 1:npah+ndust)
+#endif
 #endif
    close(ru)
 
@@ -3239,11 +3281,18 @@ SUBROUTINE rtz_run_single_cell_test(filename)
         , sigma=sigma_1 &
         , rho_dust=rho_dust_1 &
         , rho_pah=rho_pah_1 &
+#if NGSD > 0
+        , gsd_nt=gsd_nt_1 &
+#endif
 #endif
         , ddt_initial=ddt_r &
         , tleft_initial=tleft_r &
         )
 
+#if NGSD > 0
+   ! the final dust state (tests/gsd_p3_onecell): masses (PAH bins, dust bins) and Ntilde
+   write(*,'(A,*(ES25.16E3))') 'GSD3 final ', rho_pah_1(1,1:npah), rho_dust_1(1,1:ndust), gsd_nt_1(1,1:npah+ndust)
+#endif
    if (err_idx_out > 0) then
       write(*,*) '*** Single-cell test: crash reproduced (err_idx=', err_idx_out, ')'
    else

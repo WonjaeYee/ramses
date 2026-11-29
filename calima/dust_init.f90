@@ -10,6 +10,7 @@ module dust_init
 #if NGSD > 0
     use dust_gsd, only: gsd_init, gsd_nbin, gsd_rlo
     use dust_gsd_closure, only: gsd_closure_init, gsd_run_kernel_test, gsd_unode, gsd_nnode
+    use dust_gsd_update, only: gsd_update_init, gsd_run_update_test
 #endif
 #ifdef RTZ
     use rtz_module, only:elements
@@ -207,6 +208,20 @@ module dust_init
         end if
         if (dust_tva .and. tva_test_mode /= TVA_TEST_NONE) then
             if(myid==1)write(*,*)'Error: tva_test_mode is not available with NGSD=1'
+            check_params_dust=.false.
+        end if
+        ! Thermal sputtering is the GSD remap (calima/dust_gsd_update.f90): neutral grains (the charged law
+        ! comes with the area-node charging, RAMSES process 5), the RM2026 yields in gsd_tables_dir
+        if (dust_sputtering .and. dust_sputtering_charge) then
+            if(myid==1)write(*,*)'Error: dust_sputtering_charge is not available with NGSD=1 yet (process 5)'
+            check_params_dust=.false.
+        end if
+        if (dust_sputtering .and. trim(sputtering_model) /= 'RM2026') then
+            if(myid==1)write(*,*)'Error: NGSD=1 thermal sputtering needs sputtering_model=''RM2026'' (its tables)'
+            check_params_dust=.false.
+        end if
+        if (dust_sputtering .and. len_trim(gsd_tables_dir) == 0) then
+            if(myid==1)write(*,*)'Error: NGSD=1 thermal sputtering needs gsd_tables_dir (gsd_sputtering_Chain_NN.dat)'
             check_params_dust=.false.
         end if
 #endif
@@ -643,11 +658,15 @@ module dust_init
         ! 1. We begin by counting how many dust processes will be included based on
         ! on the namelist parameters, and allocate the array of dust_processes_list
         ndust_processes = 0
+#if NGSD > 0
+        ! NGSD=1: thermal sputtering is the GSD remap (calima/dust_gsd_update.f90), not an ODE process
+        gsd_sputtering = dust_sputtering .and. ndust > 0
+#endif
         if (ndust > 0) then
             if (dust_accretion) then
                 ndust_processes = ndust_processes + 1
             end if
-            if (dust_sputtering) then
+            if (dust_sputtering .and. .not. gsd_sputtering) then
                 ndust_processes = ndust_processes + 1
             end if
             if (dust_sublimation) then
@@ -679,7 +698,7 @@ module dust_init
                         dust_processes_list(ndust_processes)%comp_rate => LeBourlot2012_accretion_rate
                     end if
                 end if
-                if (dust_sputtering) then
+                if (dust_sputtering .and. .not. gsd_sputtering) then
                     ndust_processes = ndust_processes + 1
                     dust_processes_list(ndust_processes)%name = 'sputtering'
                     dust_processes_list(ndust_processes)%source = .false.
@@ -1364,8 +1383,9 @@ module dust_init
             dustbins_props(ii)%need_coulomb = dust_acc_coulomb .or. (pah_freezing .and. dustbins_props(ii)%interact_pah)
         end do
 
-        ! 8. Read the dust thermal sputtering tables
-        if (dust_sputtering .and. sputtering_model.eq.'RM2026')  call init_thermal_sputtering_tables
+        ! 8. Read the dust thermal sputtering tables (NGSD=1: the GSD's own, in gsd_update_init)
+        if (dust_sputtering .and. sputtering_model.eq.'RM2026' .and. .not. gsd_sputtering) &
+            call init_thermal_sputtering_tables
 
         ! 8b. Read the dust thermal sublimation tables
         if (dust_sublimation) call init_dust_sublimation_tables
@@ -1419,6 +1439,9 @@ module dust_init
             end do
         end if
         if (gsd_kernel_test) call gsd_run_kernel_test()
+        ! the cell operator's chains, closure and tables (calima/dust_gsd_update.f90)
+        call gsd_update_init(myid)
+        if (gsd_update_test) call gsd_run_update_test()
 #endif
 
         ! 13. Print the CALIMA dust properties for the user
@@ -1477,6 +1500,7 @@ module dust_init
                 ! Dust dynamics flags
                 dust_tva, dust_radpressure, dust_drift_collisions, use_w_drift_test, w_drift_test,drag_coefficient,&
                 tva_wmax_cs,drag_model,gsd_drift_law,gsd_kernel_test,gsd_w_test_a0,gsd_w_test_offset,&
+                gsd_closure,gsd_tables_dir,gsd_update_test,&
                 ! Dust modelling options
                 sputtering_model,accretion_model,shattering_model,coagulation_model,dust_velocity_model,charging_model,charging_table_label,ice_model,&
                 dust_ion_recombination,&

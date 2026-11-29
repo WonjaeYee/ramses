@@ -8,7 +8,7 @@ module cool_queue_m
 #if defined(RT) && defined(RTZ)
   use amr_parameters, only: dp, ndim, nvector
 #ifdef CALIMA
-  use hydro_parameters, only: ndust, npah
+  use hydro_parameters, only: ndust, npah, ngsd
 #endif
   use rt_parameters, only: nGroups, isH2_rtz, rt_smooth
   use rtz_module, only: n_elements, elements
@@ -30,7 +30,7 @@ module cool_queue_m
   integer::cq_nrec                                ! reals per record
   integer::cq_nion,cq_nel                         ! tracked ion slots (with H2) and elements
   integer,allocatable,dimension(:)::cq_ion_ii,cq_ion_jj,cq_el_ii
-  integer::o_T2,o_ion,o_el,o_CO,o_Np,o_Fp,o_pg,o_dNp,o_dFp,o_dx,o_sig,o_dust,o_pah,o_hwd,o_wd,o_fion
+  integer::o_T2,o_ion,o_el,o_CO,o_Np,o_Fp,o_pg,o_dNp,o_dFp,o_dx,o_sig,o_dust,o_pah,o_gsd,o_hwd,o_wd,o_fion
   integer::o_stat,o_cost,o_rank
   integer::cq_nhome                               ! T2, nH, ekk, err, emag, T2min, Zsolar, the rt_vc boosts
   real(kind=8),pointer,contiguous,dimension(:,:)::cq_rec=>null()   ! (cq_nrec, cell): this rank's records
@@ -55,8 +55,9 @@ module cool_queue_m
   integer,parameter::cq_nhead=16
 #ifdef CALIMA
   integer,parameter,private::cq_ndust=ndust,cq_npah=npah
+  integer,parameter,private::cq_ngsd=(ndust+npah)*ngsd   ! NGSD=1: every bin's number (Ntilde), PAH bins first
 #else
-  integer,parameter,private::cq_ndust=0,cq_npah=0
+  integer,parameter,private::cq_ndust=0,cq_npah=0,cq_ngsd=0
 #endif
   type cq_seg_t
      real(kind=8),pointer,contiguous,dimension(:)::w=>null()
@@ -97,6 +98,7 @@ contains
     o_sig=n+1;  n=n+1
     o_dust=n+1; n=n+cq_ndust
     o_pah=n+1;  n=n+cq_npah
+    o_gsd=n+1;  n=n+cq_ngsd
     o_hwd=n+1;  n=n+1
     o_wd=n+1;   n=n+(cq_ndust+cq_npah)*ndim
     o_fion=n+1; n=n+cq_npah
@@ -366,6 +368,9 @@ contains
     real(dp),dimension(1:nvector)::sigma
     real(dp),dimension(1:nvector,1:ndust)::rho_dust
     real(dp),dimension(1:nvector,1:npah)::rho_pah
+#if NGSD > 0
+    real(dp),dimension(1:nvector,1:npah+ndust)::gsd_nt
+#endif
 #endif
     real(kind=8)::wallclock,t0
     integer::k,err_idx
@@ -390,6 +395,9 @@ contains
     sigma(1)=r(o_sig)
     rho_dust(1,:)=r(o_dust:o_dust+ndust-1)
     rho_pah(1,:)=r(o_pah:o_pah+npah-1)
+#if NGSD > 0
+    gsd_nt(1,:)=r(o_gsd:o_gsd+cq_ngsd-1)
+#endif
     if(r(o_hwd)>0d0)then
        if(.not.allocated(tva_wdrift_batch))allocate(tva_wdrift_batch(1:nvector,1:ntva,1:ndim))
        tva_wdrift_batch(1,:,:)=reshape(r(o_wd:o_wd+ntva*ndim-1),(/ntva,ndim/))
@@ -404,6 +412,9 @@ contains
                           ,dx_SS_H2, err_idx &
 #ifdef CALIMA
                           ,sigma=sigma, rho_dust=rho_dust, rho_pah=rho_pah &
+#if NGSD > 0
+                          ,gsd_nt=gsd_nt &
+#endif
 #endif
                           )
     r(o_cost)=wallclock()-t0
@@ -422,6 +433,9 @@ contains
 #ifdef CALIMA
     r(o_dust:o_dust+ndust-1)=rho_dust(1,:)
     r(o_pah:o_pah+npah-1)=rho_pah(1,:)
+#if NGSD > 0
+    r(o_gsd:o_gsd+cq_ngsd-1)=gsd_nt(1,:)
+#endif
     if(npah>0)r(o_fion:o_fion+npah-1)=pah_fion_vec(1,1:npah)
 #endif
     r(o_stat)=dble(err_idx)
@@ -765,7 +779,7 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
   use dust_optics, only: get_IR_mean_cross_sections
   use dust_interface, only: reset_cell_warm_starts
 #if NGSD > 0
-  use dust_gsd, only: gsd_rescale
+  use dust_gsd, only: gsd_iN
 #endif
 #endif
   use mpi_mod
@@ -830,6 +844,9 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
   real(dp),dimension(1:nvector) :: sigma
   real(dp),dimension(1:nvector,1:ndust) :: rho_dust
   real(dp),dimension(1:nvector,1:npah) :: rho_pah
+#if NGSD > 0
+  real(dp),dimension(1:nvector,1:npah+ndust) :: gsd_nt   ! every bin's number as Ntilde [g cm-3], PAH bins first
+#endif
   integer :: jbin, ileaf
   ! IR trapping from the actual CALIMA Rosseland extinction
   real(dp) :: chi_R_IR, E_IR_loc, T_rad_loc, f_ion_pah
@@ -1360,6 +1377,14 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
 #endif
          end do
       end if
+#if NGSD > 0
+      ! the bins' numbers (dust_gsd), carried through the dust update
+      do i=1,nleaf
+         do jbin=1,npah+ndust
+            gsd_nt(i,jbin) = uold(ind_leaf(i),gsd_iN(jbin)) * scale_d
+         end do
+      end do
+#endif
 #endif
 #ifdef RTZ
      ! Check that the total density is consistent with the sum of the species densities (elements,
@@ -1573,6 +1598,9 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
                  cq_rec(o_sig,n)=sigma(i)
                  cq_rec(o_dust:o_dust+ndust-1,n)=rho_dust(i,:)
                  cq_rec(o_pah:o_pah+npah-1,n)=rho_pah(i,:)
+#if NGSD > 0
+                 cq_rec(o_gsd:o_gsd+npah+ndust-1,n)=gsd_nt(i,:)
+#endif
                  cq_rec(o_hwd,n)=0d0
                  if(allocated(tva_wdrift))then
                     cq_rec(o_hwd,n)=1d0
@@ -1611,6 +1639,9 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
 #ifdef CALIMA
                  rho_dust(i,:)=cq_rec(o_dust:o_dust+ndust-1,n)
                  rho_pah(i,:)=cq_rec(o_pah:o_pah+npah-1,n)
+#if NGSD > 0
+                 gsd_nt(i,:)=cq_rec(o_gsd:o_gsd+npah+ndust-1,n)
+#endif
                  if(npah>0)pah_fion_vec(i,1:npah)=cq_rec(o_fion:o_fion+npah-1,n)
 #endif
                  T2(i)=cq_home(1,n); nH(i)=cq_home(2,n); ekk(i)=cq_home(3,n); err(i)=cq_home(4,n)
@@ -1645,6 +1676,9 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
                                  ,sigma=sigma &
                                  ,rho_dust=rho_dust &
                                  ,rho_pah=rho_pah &
+#if NGSD > 0
+                                 ,gsd_nt=gsd_nt &
+#endif
 #endif
                                  )
            end select
@@ -1821,9 +1855,12 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
 
 #ifdef CALIMA
 #if NGSD > 0
-      ! The bins' numbers at a fixed in-bin state: the dust update moves the masses only (dust_gsd)
+      ! The bins' numbers, as the dust update left them (the GSD cell operator, and the frozen in-bin state of
+      ! the ODE's processes: compute_dust_update)
       do i=1,nleaf
-         call gsd_rescale(uold(ind_leaf(i),1:nvar), rho_pah(i,:)/scale_d, rho_dust(i,:)/scale_d)
+         do jbin=1,npah+ndust
+            uold(ind_leaf(i),gsd_iN(jbin)) = gsd_nt(i,jbin) / scale_d
+         end do
       end do
 #endif
       ! Update dust and PAH densities for CALIMA

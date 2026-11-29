@@ -840,6 +840,119 @@ contains
     end subroutine compute_dust_coolrates
 
     subroutine compute_dust_update(dinfo,nElement,xelem_ions,dt,Np,step_ok, dUU)
+        ! The dust and PAH update over one RTZ substep (rtz_cool_step).
+        ! NGSD=0: the dust ODE (dust_ode_update).
+        ! NGSD=1 (gsd_dust_update): the ODE of the processes still in it, each bin's number following its
+        ! mass at a fixed in-bin state, then the GSD's cell operator (calima/dust_gsd_update.f90: thermal
+        ! sputtering by the remap).
+        ! dinfo      <--> the cell's dust state (rho_dust, rho_pah; gsd_nt with NGSD=1) and the precool's rates
+        ! nElement   <--> element number densities [cm-3]; xelem_ions <--> their ion fractions
+        ! dt         --> the substep [s]; Np --> the photon densities (RT)
+        ! step_ok    <--  false: the substep is rejected (RTZ halves it); dUU <-- the largest fractional change
+        implicit none
+        class(DustChemistryInfo), intent(inout) :: dinfo
+        real(dp), intent(in) :: dt
+        real(dp), intent(inout) :: nElement(:), xelem_ions(:,:)
+        real(dp), intent(in), optional :: Np(:)
+        logical, intent(out) :: step_ok
+        real(dp), intent(out) :: dUU
+#if NGSD > 0
+        call gsd_dust_update(dinfo,nElement,xelem_ions,dt,Np,step_ok,dUU)
+#else
+        call dust_ode_update(dinfo,nElement,xelem_ions,dt,Np,step_ok,dUU)
+#endif
+    end subroutine compute_dust_update
+
+#if NGSD > 0
+    subroutine gsd_dust_update(dinfo,nElement,xelem_ions,dt,Np,step_ok,dUU)
+        ! compute_dust_update with NGSD=1 (same arguments).
+        ! 1. The dust ODE of the processes still in it (dust_ode_update). Each bin's Ntilde is scaled by its
+        !    mass change (a frozen in-bin state; a bin that was empty starts at its reference mass), per substep.
+        ! 2. The GSD's cell operator (gsd_cell_update): thermal sputtering of every chain at the substep's
+        !    gas temperature; the mass the grains lose goes back to the gas, every element in its fraction.
+        ! dUU is the larger of the ODE's and the operator's, each against its own start: the operator's from
+        ! the elements and the chains' total masses with the ODE's trace floors (gsd_chain_duu: not bin by bin).
+        ! A NaN/Inf from the operator is a bug (the operator is exact at any dt): it stops.
+        ! In the RTZ single-cell replay (rtz_single_cell_test) every call prints the operator's inputs and
+        ! outputs (lines 'GSD3 in' and 'GSD3 out'), which tests/gsd_p3_onecell replays through the mirror.
+        use dust_gsd_update, only: gsd_cell_update, gsd_chain_duu
+        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+#ifdef RTZ
+        use rtz_module, only: elements
+        use rt_parameters, only: rtz_single_cell_test
+#endif
+        implicit none
+        class(DustChemistryInfo), intent(inout) :: dinfo
+        real(dp), intent(in) :: dt
+        real(dp), intent(inout) :: nElement(:), xelem_ions(:,:)
+        real(dp), intent(in), optional :: Np(:)
+        logical, intent(out) :: step_ok
+        real(dp), intent(out) :: dUU
+        real(dp), dimension(1:ndust+npah) :: m0, m1, m2, m_bin
+        real(dp), dimension(1:n_elements) :: n1, m_el, mass_g
+        real(dp), dimension(1:n_elements,1) :: yg
+        integer :: k, ii
+
+        ! 1. the ODE, and the numbers at a fixed in-bin state
+        call bin_masses(dinfo, m0)
+        call dust_ode_update(dinfo,nElement,xelem_ions,dt,Np,step_ok,dUU)
+        if (.not. step_ok) return
+        call bin_masses(dinfo, m1)
+        do k = 1, ndust+npah
+            if (m1(k) == m0(k)) cycle
+            if (m0(k) > 0d0 .and. dinfo%gsd_nt(k) > 0d0) then
+                dinfo%gsd_nt(k) = dinfo%gsd_nt(k) * (max(m1(k), 0d0) / m0(k))
+            else
+                dinfo%gsd_nt(k) = max(m1(k), 0d0)
+            end if
+        end do
+        if (.not. gsd_sputtering) return
+
+        ! 2. the cell operator
+        n1 = nElement(1:n_elements)
+#ifdef RTZ
+        if (rtz_single_cell_test) write(*,'(A,*(ES25.16E3))') 'GSD3 in  ', dinfo%local_Tk, dt, nElement(1:n_elements), &
+            dinfo%rho_dust(1:ndust), dinfo%gsd_nt(npah+1:npah+ndust)
+#endif
+        call gsd_cell_update(dinfo%rho_dust, dinfo%gsd_nt(npah+1:npah+ndust), nElement, dinfo%local_Tk, dt)
+#ifdef RTZ
+        if (rtz_single_cell_test) write(*,'(A,*(ES25.16E3))') 'GSD3 out ', nElement(1:n_elements), &
+            dinfo%rho_dust(1:ndust), dinfo%gsd_nt(npah+1:npah+ndust)
+#endif
+        if (.not. (all(ieee_is_finite(dinfo%rho_dust)) .and. all(ieee_is_finite(dinfo%gsd_nt)) .and. &
+                   all(ieee_is_finite(nElement(1:n_elements))))) then
+            write(*,'(A)') ' CALIMA GSD ERROR: NaN/Inf from the cell operator (gsd_cell_update)'
+            write(*,'(A,3ES12.4)') '   T [K], nH [cm-3], dt [s] = ', dinfo%local_Tk, dinfo%local_nH, dt
+            write(*,'(A,*(ES12.4))') '   M before (PAH first) = ', m1
+            flush(6)
+            call clean_stop
+        end if
+#ifdef RTZ
+        do ii = 1, n_elements
+            mass_g(ii) = elements(ii)%atomic_mass_g
+        end do
+        do ii = 1, n_elements
+            if (elements(ii)%atomic_number > 0) &
+                dUU = max(dUU, abs(nElement(ii) - n1(ii)) * mass_g(ii) / (n1(ii) * mass_g(ii) + y_min))
+        end do
+        yg(:,1) = n1 * mass_g
+        call trace_reference_masses(npah, yg, m1, m_el, m_bin)
+        call bin_masses(dinfo, m2)
+        dUU = max(dUU, gsd_chain_duu(m1(npah+1:npah+ndust), m2(npah+1:npah+ndust), x_trace * m_bin(npah+1:npah+ndust)))
+#endif
+    end subroutine gsd_dust_update
+
+    subroutine bin_masses(dinfo, m)
+        ! m <-- every bin's mass density [g cm-3], PAH bins first (the GSD's and the ODE's order)
+        class(DustChemistryInfo), intent(in) :: dinfo
+        real(dp), dimension(:), intent(out) :: m
+        if (npah > 0) m(1:npah) = dinfo%rho_pah(1:npah)
+        if (ndust > 0) m(npah+1:npah+ndust) = dinfo%rho_dust(1:ndust)
+    end subroutine bin_masses
+#endif
+
+    subroutine dust_ode_update(dinfo,nElement,xelem_ions,dt,Np,step_ok, dUU)
+        ! The dust ODE over one RTZ substep (compute_dust_update)
 
         use ode_driver_mod, only: integrate_dust_ode
         use ode_interface_mod, only: dust_solver_step
@@ -1026,7 +1139,7 @@ contains
         end do
 #endif
 
-    end subroutine compute_dust_update
+    end subroutine dust_ode_update
 
     subroutine check_dust_rates_finite(dinfo, dt, y_gas, y_dust)
         ! Called when a dust update came out NaN/Inf. Finite rates at the starting state mean the step

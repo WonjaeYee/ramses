@@ -337,7 +337,8 @@ ifeq ($(CALIMA),1)
    else ifeq ($(RT),1)
       MODOBJ += rt_parameters.o rt_hydro_commons.o
    endif
-   MODOBJ += dust_utils.o dustbin_types.o dust_commons.o dust_gsd.o dust_gsd_closure.o dust_charging.o dust_cooling.o \
+   MODOBJ += dust_utils.o dustbin_types.o dust_commons.o dust_gsd.o dust_gsd_closure.o dust_gsd_pieces.o dust_gsd_remap.o dust_gsd_sinks.o \
+               dust_gsd_update.o dust_charging.o dust_cooling.o \
                dust_photophysics.o dust_radpressure.o dust_dynamics.o dust_seeding.o  \
                dust_surface_chemistry.o dust_rates.o dust_solver.o dust_interface.o \
                dust_init.o dust_test.o

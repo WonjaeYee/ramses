@@ -38,7 +38,7 @@ module dust_gsd
     ! Ntilde/M of the cells of the current hydro sweep (gsd_cell_ratios): (vector, bin, i, j, k)
     real(dp), allocatable, dimension(:,:,:,:,:), public :: gsd_rcell
 
-    public :: gsd_init, gsd_fill_number, gsd_cell_ratios, gsd_face_from_mass, gsd_prolong, gsd_rescale, &
+    public :: gsd_init, gsd_fill_number, gsd_cell_ratios, gsd_face_from_mass, gsd_prolong, &
         & gsd_clip
 
     ! a vector of face states (the hydro solver) or one face (the MHD solver)
@@ -184,32 +184,6 @@ contains
             end do
         end do
     end subroutine gsd_prolong
-
-    !------------------------------------------------------------
-    ! u(1:nvar), one cell before an update that changes the bins' masses only (the dust update until
-    ! it moves the numbers itself): each bin's number scaled with its mass, its in-bin state kept. A
-    ! bin that was empty starts at the reference mass. m_pah(1:npah), m_dust(1:ndust): the new
-    ! masses in uold's units; u's mass slots are left to the caller.
-    !------------------------------------------------------------
-    subroutine gsd_rescale(u, m_pah, m_dust)
-        real(dp), dimension(1:nvar), intent(inout) :: u
-        real(dp), dimension(1:npah), intent(in) :: m_pah
-        real(dp), dimension(1:ndust), intent(in) :: m_dust
-        integer :: k
-        real(dp) :: m_new
-        do k = 1, gsd_nbin
-            if (k <= npah) then
-                m_new = m_pah(k)
-            else
-                m_new = m_dust(k-npah)
-            end if
-            if (u(gsd_iM(k)) > 0d0 .and. u(gsd_iN(k)) > 0d0) then
-                u(gsd_iN(k)) = u(gsd_iN(k)) * (max(m_new, 0d0) / u(gsd_iM(k)))
-            else
-                u(gsd_iN(k)) = max(m_new, 0d0)
-            end if
-        end do
-    end subroutine gsd_rescale
 
     !------------------------------------------------------------
     ! One cell u(1:nvar): every bin whose mean grain mass lies outside the bin has its number moved to the
