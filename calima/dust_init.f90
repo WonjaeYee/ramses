@@ -224,6 +224,25 @@ module dust_init
             if(myid==1)write(*,*)'Error: NGSD=1 thermal sputtering needs gsd_tables_dir (gsd_sputtering_Chain_NN.dat)'
             check_params_dust=.false.
         end if
+        ! Coagulation and shattering are the two-moment collision operator (calima/dust_gsd_collide.f90): its
+        ! velocities are Ormel & Cuzzi's with the Brownian motion, and it has no ice factor yet (process 9)
+        if ((dust_coagulation .or. dust_shattering) .and. ndust > 0) then
+            if (poppe_ice_enhancement) then
+                if(myid==1)write(*,*)'Error: poppe_ice_enhancement is not available with NGSD=1 (the ice modifiers ', &
+                    & 'of the coagulation threshold come with process 9); set it to .false.'
+                check_params_dust=.false.
+            end if
+            if (trim(dust_velocity_model) /= 'Ormel2007') then
+                if(myid==1)write(*,*)'Error: NGSD=1 coagulation/shattering use the Ormel2007 velocities (with the ', &
+                    & 'Brownian motion); dust_velocity_model = ', trim(dust_velocity_model), ' is not available'
+                check_params_dust=.false.
+            end if
+            if (len_trim(gsd_tables_dir) == 0) then
+                if(myid==1)write(*,*)'Error: NGSD=1 coagulation/shattering need gsd_tables_dir ', &
+                    & '(gsd_collisions_Chain_NN.dat, gsd_flux_quantile.dat)'
+                check_params_dust=.false.
+            end if
+        end if
 #endif
         ! The drag law, decoded once: the TVA kernels test draine_on and draine_pz
         select case (trim(drag_model))
@@ -661,6 +680,8 @@ module dust_init
 #if NGSD > 0
         ! NGSD=1: thermal sputtering is the GSD remap (calima/dust_gsd_update.f90), not an ODE process
         gsd_sputtering = dust_sputtering .and. ndust > 0
+        ! and coagulation and shattering the two-moment collision operator (calima/dust_gsd_collide.f90)
+        gsd_collisions = (dust_coagulation .or. dust_shattering) .and. ndust > 0
 #endif
         if (ndust > 0) then
             if (dust_accretion) then
@@ -672,10 +693,10 @@ module dust_init
             if (dust_sublimation) then
                 ndust_processes = ndust_processes + 1
             end if
-            if (dust_coagulation) then
+            if (dust_coagulation .and. .not. gsd_collisions) then
                 ndust_processes = ndust_processes + 1
             end if
-            if (dust_shattering) then
+            if (dust_shattering .and. .not. gsd_collisions) then
                 ndust_processes = ndust_processes + 1
             end if
             if (dust_ratd) then
@@ -721,7 +742,7 @@ module dust_init
                     dust_processes_list(ndust_processes)%sink = .true.
                     dust_processes_list(ndust_processes)%comp_rate => sublimation_rate
                 end if
-                if (dust_coagulation) then
+                if (dust_coagulation .and. .not. gsd_collisions) then
                     ndust_processes = ndust_processes + 1
                     dust_processes_list(ndust_processes)%name = 'coagulation'
                     dust_processes_list(ndust_processes)%source = .false.
@@ -736,7 +757,7 @@ module dust_init
                         dust_processes_list(ndust_processes)%comp_rate => Aoyama2017_coagulation_rate
                     end if
                 end if
-                if (dust_shattering) then
+                if (dust_shattering .and. .not. gsd_collisions) then
                     ndust_processes = ndust_processes + 1
                     dust_processes_list(ndust_processes)%name = 'shattering'
                     dust_processes_list(ndust_processes)%source = .false.

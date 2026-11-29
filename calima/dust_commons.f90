@@ -90,11 +90,12 @@ module dust_commons
     ! The GSD's cell operator (NGSD=1, calima/dust_gsd_update.f90): the in-bin closure of its remap and sinks
     ! ('ea' or 'pl2m'); the directory of its tables (gsd_sputtering_Chain_NN.dat, with the trailing slash);
     ! its parity test with the mirror; and, set at init, whether thermal sputtering runs there (and not in
-    ! the dust ODE)
+    ! the dust ODE), and whether coagulation and shattering do (the two-moment collisions, process 4)
     character(len=16)::gsd_closure='ea'
     character(len=256)::gsd_tables_dir=''
     logical ::gsd_update_test=.false.
     logical ::gsd_sputtering=.false.
+    logical ::gsd_collisions=.false.
     real(dp),dimension(1:ndust)::drag_coefficient=1d0 ! Constant drag coefficient for testing
     real(dp) ::epstein_coef=1d0                  ! sqrt(pi*gamma/8), set once in init_CALIMA_dust.
                                                  ! Epstein drag uses the MEAN thermal speed

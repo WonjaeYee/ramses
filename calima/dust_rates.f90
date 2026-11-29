@@ -96,6 +96,9 @@ module dust_rates
             temp_L = dust_info%local_dx
         end if
 
+#if NGSD == 0
+        ! (NGSD=1: coagulation and shattering are the GSD's collision operator, which needs neither the
+        ! dust-dust speeds, parts 1 and 3, nor the ice factor; PAH freezing keeps part 2)
         if (poppe_ice_enhancement) then
             if (size(nElement) >= 8) then
                 nO = nElement(8)
@@ -153,6 +156,7 @@ module dust_rates
                 end do
             end do
         end do
+#endif
 
         ! 2. Cache PAH-dust sticking speeds
 #if NPAH > 0
@@ -180,6 +184,7 @@ module dust_rates
 #endif
 
         ! 3. Cache shattering fragments
+#if NGSD == 0
         do jj = 1, ndchemtype
             ii1 = istart_chemtype(jj)
             ii2 = ii1 + dustbins_per_chemtype(jj) - 1
@@ -195,6 +200,7 @@ module dust_rates
                 end do
             end do
         end do
+#endif
     end subroutine compute_rate_caches
 
     subroutine compute_shattered_fragments_direct(dust_info,id1,id2,local_sigma,local_L,chi_frag_dest_out,chi_frag_out,chi_frag_pah_out,interact_pah)

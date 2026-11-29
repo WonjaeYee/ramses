@@ -868,14 +868,18 @@ contains
         ! compute_dust_update with NGSD=1 (same arguments).
         ! 1. The dust ODE of the processes still in it (dust_ode_update). Each bin's Ntilde is scaled by its
         !    mass change (a frozen in-bin state; a bin that was empty starts at its reference mass), per substep.
-        ! 2. The GSD's cell operator (gsd_cell_update): thermal sputtering of every chain at the substep's
-        !    gas temperature; the mass the grains lose goes back to the gas, every element in its fraction.
+        ! 2. The GSD's cell operator (gsd_cell_update), per chain: coagulation and shattering (the two-moment
+        !    collisions in the cell's gas: T, n_H, sigma and dx as the turbulence, local_rho, local_mu, n_e/n_H;
+        !    with dust_eq_test sigma(n_H) and L(n_H) as compute_rate_caches), then thermal sputtering at the
+        !    substep's gas temperature; the mass the grains lose goes back to the gas, every element in its
+        !    fraction. If a chain's collisions do not reach dt, the substep is rejected (step_ok false).
         ! dUU is the larger of the ODE's and the operator's, each against its own start: the operator's from
         ! the elements and the chains' total masses with the ODE's trace floors (gsd_chain_duu: not bin by bin).
         ! A NaN/Inf from the operator is a bug (the operator is exact at any dt): it stops.
         ! In the RTZ single-cell replay (rtz_single_cell_test) every call prints the operator's inputs and
         ! outputs (lines 'GSD3 in' and 'GSD3 out'), which tests/gsd_p3_onecell replays through the mirror.
         use dust_gsd_update, only: gsd_cell_update, gsd_chain_duu
+        use dust_gsd_collisions, only: gsd_gas_t
         use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 #ifdef RTZ
         use rtz_module, only: elements
@@ -892,6 +896,8 @@ contains
         real(dp), dimension(1:n_elements) :: n1, m_el, mass_g
         real(dp), dimension(1:n_elements,1) :: yg
         integer :: k, ii
+        type(gsd_gas_t) :: gas
+        logical :: trace, cok
 
         ! 1. the ODE, and the numbers at a fixed in-bin state
         call bin_masses(dinfo, m0)
@@ -906,15 +912,36 @@ contains
                 dinfo%gsd_nt(k) = max(m1(k), 0d0)
             end if
         end do
-        if (.not. gsd_sputtering) return
+        if (.not. (gsd_sputtering .or. gsd_collisions)) return
 
         ! 2. the cell operator
         n1 = nElement(1:n_elements)
+        gas%T = dinfo%local_Tk
+        gas%n_H = dinfo%local_nH
+        if (dust_eq_test) then
+            gas%v_turb = 5.67d5 * (dinfo%local_nH/1d2)**(-0.25d0)
+            gas%L = 10d0 * pc2cm * (dinfo%local_nH/1d2)**(-1d0/3d0)
+        else
+            gas%v_turb = dinfo%local_sigma
+            gas%L = dinfo%local_dx
+        end if
+        gas%rho_gas = dinfo%local_rho
+        gas%mu = dinfo%local_mu
+        gas%x_ion = min(max(dinfo%local_ne / dinfo%local_nH, 0d0), 1d0)
+        trace = .false.
 #ifdef RTZ
+        trace = rtz_single_cell_test
+        if (trace .and. gsd_collisions) write(*,'(A,*(ES25.16E3))') 'GSD4 cell', gas%n_H, gas%v_turb, gas%L, &
+            & gas%rho_gas, gas%mu, gas%x_ion
         if (rtz_single_cell_test) write(*,'(A,*(ES25.16E3))') 'GSD3 in  ', dinfo%local_Tk, dt, nElement(1:n_elements), &
             dinfo%rho_dust(1:ndust), dinfo%gsd_nt(npah+1:npah+ndust)
 #endif
-        call gsd_cell_update(dinfo%rho_dust, dinfo%gsd_nt(npah+1:npah+ndust), nElement, dinfo%local_Tk, dt)
+        call gsd_cell_update(dinfo%rho_dust, dinfo%gsd_nt(npah+1:npah+ndust), nElement, dinfo%local_Tk, dt, gas, cok, &
+            & trace)
+        if (.not. cok) then
+            step_ok = .false.
+            return
+        end if
 #ifdef RTZ
         if (rtz_single_cell_test) write(*,'(A,*(ES25.16E3))') 'GSD3 out ', nElement(1:n_elements), &
             dinfo%rho_dust(1:ndust), dinfo%gsd_nt(npah+1:npah+ndust)

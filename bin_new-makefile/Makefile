@@ -345,7 +345,7 @@ ifeq ($(CALIMA),1)
    ifeq ($(RTZ),1)
       MODOBJ += safe_math_module.o rtz_module.o
    endif
-   MODOBJ += dust_utils.o dustbin_types.o dust_commons.o dust_gsd.o dust_gsd_closure.o dust_gsd_pieces.o dust_gsd_remap.o dust_gsd_sinks.o \
+   MODOBJ += dust_utils.o dustbin_types.o dust_commons.o dust_gsd.o dust_gsd_closure.o dust_gsd_pieces.o dust_gsd_remap.o dust_gsd_sinks.o dust_gsd_collisions.o dust_gsd_collide.o \
                dust_gsd_update.o dust_charging.o dust_cooling.o \
                dust_dynamics.o dust_photophysics.o dust_seeding.o dust_surface_chemistry.o \
                dust_rates.o dust_solver.o dust_init.o dust_interface.o

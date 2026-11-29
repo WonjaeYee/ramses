@@ -14,6 +14,13 @@
 !    only).
 ! Growth (accretion) and sublimation stay in the dust ODE for now (process 3 after review): the remap
 ! takes its velocity law as an argument, so a growth law joins without restructuring.
+! 0. (process 4) coagulation and shattering, first, as the mirror's collide (dust_gsd_collide, with the
+!    model of dust_gsd_collisions): the two-moment pair transfers in MPRK22, the fragments below the chain
+!    to the gas (until the PAH bins join the carbon chain, process 7). What grows past the chain's top
+!    (no overflow bin before process 8) goes into the top bin, its number raised only as far as its mean
+!    mass needs to stay <= the top edge (gsd_top_deposit): the mass exact, the number labelled, counted,
+!    with a warning when a cell's deposit exceeds 1 % of its chain. Neutral grains, no drift (for now).
+!    The material of each chain: gsd_collisions_Chain_NN.dat; the flux quantiles: gsd_flux_quantile.dat.
 !
 ! The sputtering law: da/dt(a) = -sum_el n_el y_el(a, T), with y_el from gsd_sputtering_Chain_NN.dat
 ! (gsd_tables_dir; pyCALIMA gsd.sputtering.erosion_rate per element at unit density, on the mirror's 33
@@ -30,10 +37,14 @@ module dust_gsd_update
     use amr_parameters, only: dp
     use hydro_parameters, only: ndust, npah, ndchemtype, n_elements
     use dust_gsd_pieces, only: gsd_chain_t, gsd_pieces_t, GSD_KP, GSD_NBMAX, gsd_chain_set, gsd_pieces, &
-        & gsd_pieces_select, gsd_closure_id, GSD_CLOSURE_EA, gsd_np_interp
+        & gsd_pieces_select, gsd_closure_id, GSD_CLOSURE_EA, gsd_np_interp, gsd_nodes
     use dust_gsd_remap, only: gsd_vtable_t, gsd_vtable_init, gsd_vtable_new_law, gsd_advance, gsd_remap, &
         & gsd_realisable
     use dust_gsd_sinks, only: GSD_NNODE, gsd_survival, gsd_sink_samples, gsd_deposit_power_law
+    use dust_gsd_collisions, only: gsd_material_t, gsd_gas_t, GSD_NSPEED, GSD_NCH, gsd_quantile_set, &
+        & gsd_coll_set, gsd_coll_nodes, gsd_coll_rates, gsd_coll_products, gsd_coll_fields, gsd_coll_ystar
+    use dust_gsd_collide, only: gsd_collide, gsd_coll_terms, gsd_model_nodes, gsd_model_rates, &
+        & gsd_model_products, GSD_COLL_ERRMAX, GSD_COLL_ATOL, gsd_coll_gate, gsd_coll_nskip
     implicit none
     private
 
@@ -60,7 +71,26 @@ module dust_gsd_update
     integer :: law_n = 0
     real(dp), dimension(1:GSD_NLAW_MAX) :: law_la = 0d0, law_v = 0d0
 
-    public :: gsd_update_init, gsd_cell_update, gsd_explode, gsd_sputter, gsd_run_update_test, gsd_chain_duu
+    ! the chains' materials for the collisions (gsd_collisions_Chain_NN.dat)
+    type(gsd_material_t), dimension(1:GSD_NCHAIN_MAX) :: cmats
+
+    ! Collision diagnostics (per rank): operator calls, MPRK22 steps, forced steps, calls that hit the step
+    ! limit (the substep is rejected), top-bin deposits, the largest deposit as a share of its chain
+    integer(kind=8), public :: gsd_coll_ncall = 0, gsd_coll_nstep = 0, gsd_coll_nforced = 0, gsd_coll_nfail = 0
+    integer(kind=8), public :: gsd_top_ndep = 0
+    real(dp), public :: gsd_top_share_max = 0d0
+    integer :: top_nwarn = 0
+    integer, parameter :: TOP_NWARN_MAX = 10
+    real(dp), parameter :: TOP_WARN = 0.01d0
+
+    ! McKinnon+18's test kernels (gsd_update_test only): the nodes, and the kernels' constants
+    integer :: tk_np = 0
+    real(dp), dimension(1:2*GSD_NBMAX) :: tk_a, tk_m
+    real(dp) :: tk_v = 0d0, tk_athr = 0d0, tk_alo = 0d0, tk_ahi = 0d0, tk_v0 = 0d0, tk_vc = 0d0, tk_rho = 0d0, &
+        & tk_aref = 0d0
+
+    public :: gsd_update_init, gsd_cell_update, gsd_explode, gsd_sputter, gsd_run_update_test, gsd_chain_duu, &
+        & gsd_top_deposit
 
 contains
 
@@ -71,9 +101,10 @@ contains
     !------------------------------------------------------------
     subroutine gsd_update_init(myid)
         use dust_commons, only: dustbins_props, istart_chemtype, dustbins_per_chemtype, gsd_closure, &
-            & gsd_sputtering, gsd_tables_dir
+            & gsd_sputtering, gsd_tables_dir, gsd_collisions, dust_coagulation, dust_shattering, coagulation_model, &
+            & shattering_model, dust_drift_collisions
         integer, intent(in) :: myid
-        integer :: jj, ii1, nbc, i, k, d1
+        integer :: jj, ii1, nbc, i, k, d1, nch_ct
         real(dp), dimension(0:GSD_NBMAX) :: m_e
         real(dp) :: rho
         logical :: ok
@@ -108,6 +139,25 @@ contains
             if (i > 0) call close_chain(d1, i, m_e, rho)
         end do
         if (gsd_sputtering) call read_sputtering_tables(myid, gsd_tables_dir)
+        if (gsd_collisions) then
+            ! a chemtype whose bins make several chains would not collide, nor pass products, across the gap
+            do jj = 1, ndchemtype
+                ii1 = istart_chemtype(jj)
+                nch_ct = 0
+                do i = 1, gsd_nchain
+                    if (chain_d1(i) >= ii1 .and. chain_d1(i) <= ii1 + dustbins_per_chemtype(jj) - 1) nch_ct = nch_ct + 1
+                end do
+                if (nch_ct > 1) then
+                    if (myid == 1) write(*,'(A,I3,A,I3,A)') ' ERROR: NGSD=1 coagulation/shattering: chemtype', jj, &
+                        & ' has', nch_ct, ' chains (its bins do not touch in mass); collisions would not cross the gap'
+                    call clean_stop()
+                end if
+            end do
+            call read_collision_tables(myid, gsd_tables_dir)
+            gsd_model_nodes => gsd_coll_nodes
+            gsd_model_rates => gsd_coll_rates
+            gsd_model_products => gsd_coll_products
+        end if
         if (myid == 1) then
             write(*,'(A,A,A,I3,A)') ' CALIMA GSD: cell operator closure ', trim(gsd_closure), ', ', gsd_nchain, ' chain(s)'
             do jj = 1, gsd_nchain
@@ -118,6 +168,26 @@ contains
             if (gsd_sputtering) then
                 write(*,'(A,A)') ' CALIMA GSD: thermal sputtering by the remap (not in the dust ODE), tables in ', &
                     & trim(gsd_tables_dir)
+            end if
+            if (gsd_collisions) then
+                write(*,'(A,L2,A,L2,A)') ' CALIMA GSD: grain-grain collisions by the two-moment operator (not in the '// &
+                    & 'dust ODE): coagulation', dust_coagulation, ', shattering', dust_shattering, &
+                    & '; MPRK22, errmax 1e-3, 2 median nodes per bin'
+                write(*,'(A,I2,A)') '   Ormel & Cuzzi (2007) turbulence (exact y*) + Brownian rms, ', GSD_NSPEED, &
+                    & ' shattering speeds, KT10 ejecta, a^-3.3 fragments, Chokshi threshold (F_stick 10)'
+                write(*,'(A)') '   neutral grains (charges with process 5), no drift term; fragments below a chain '// &
+                    & 'go to the gas; growth past the top into the top bin (no overflow bin before process 8)'
+                write(*,'(A)') ' CALIMA GSD: unused with NGSD=1 coagulation/shattering: coagulation_model = '// &
+                    & trim(coagulation_model)//', shattering_model = '//trim(shattering_model)// &
+                    & ' (the operator is the all-pairs kernel); Youngs_modulus, Poisson_ratio, surf_energy (the chains'' '// &
+                    & 'HY09 records below); slope_frag_func (the fragments are a^-3.3)'
+                write(*,'(A,L2,A)') '   dust_drift_collisions =', dust_drift_collisions, &
+                    & ' acts on the PAH freezing only (no drift term in the grain-grain collisions yet)'
+                do jj = 1, gsd_nchain
+                    write(*,'(A,I3,A,A,A,9ES11.3)') '   chain', jj, ': ', trim(cmats(jj)%name), &
+                        & ' (rho c0 s v_shat P1 P_v gamma E nu) =', cmats(jj)%rho, cmats(jj)%c0, cmats(jj)%s, &
+                        & cmats(jj)%v_shat, cmats(jj)%P1, cmats(jj)%P_v, cmats(jj)%gamma, cmats(jj)%E_young, cmats(jj)%nu
+                end do
             end if
         end if
     contains
@@ -226,6 +296,86 @@ contains
     end subroutine read_sputtering_tables
 
     !------------------------------------------------------------
+    ! gsd_collisions_Chain_NN.dat of every chain (header lines #, then the material name, then rho c0 s v_shat
+    ! P1 P_v gamma E_young nu, cgs: pyCALIMA's HY09 Table 2 record at the chain's density) and
+    ! gsd_flux_quantile.dat (header lines #, then n_z, then z_min z_max y_max, then u(1:n_z): the mirror's
+    ! velocities._QuantileTable at zero drift). Stops on a missing file or a density other than the chain's.
+    !------------------------------------------------------------
+    subroutine read_collision_tables(myid, dir)
+        use node_shared, only: node_reader, node_bcast_r8
+        integer, intent(in) :: myid
+        character(len=*), intent(in) :: dir
+        character(len=256) :: fname
+        character(len=512) :: line
+        integer :: ic, u, istat
+        real(dp), dimension(9) :: c
+        character(len=32) :: nm
+        do ic = 1, gsd_nchain
+            write(fname,'(A,A,I2.2,A)') trim(dir), 'gsd_collisions_Chain_', ic, '.dat'
+            if (node_reader()) then
+                open(newunit=u, file=trim(fname), status='old', action='read', iostat=istat)
+                if (istat /= 0) then
+                    write(*,*) 'ERROR: cannot open the GSD collision table ', trim(fname), ' (gsd_tables_dir)'
+                    call clean_stop()
+                end if
+                do
+                    read(u,'(A)') line
+                    if (line(1:1) /= '#') exit
+                end do
+                nm = adjustl(line)
+                read(u,*) c
+                close(u)
+            end if
+            call node_bcast_r8(c, 9)
+            cmats(ic)%rho = c(1); cmats(ic)%c0 = c(2); cmats(ic)%s = c(3); cmats(ic)%v_shat = c(4)
+            cmats(ic)%P1 = c(5); cmats(ic)%P_v = c(6); cmats(ic)%gamma = c(7); cmats(ic)%E_young = c(8)
+            cmats(ic)%nu = c(9)
+            if (node_reader()) cmats(ic)%name = nm
+            if (abs(cmats(ic)%rho / chains(ic)%rho - 1d0) > 1d-6) then
+                if (myid == 1) write(*,'(A,A,A,2ES12.5)') ' ERROR: ', trim(fname), &
+                    & ' is for another density (table, chain sgrain) ', cmats(ic)%rho, chains(ic)%rho
+                call clean_stop()
+            end if
+        end do
+        call read_quantile_row(dir)
+    end subroutine read_collision_tables
+
+    ! gsd_flux_quantile.dat in dir (read_collision_tables; gsd_update_test)
+    subroutine read_quantile_row(dir)
+        use node_shared, only: node_reader, node_bcast_i, node_bcast_r8
+        character(len=*), intent(in) :: dir
+        character(len=256) :: fname
+        character(len=512) :: line
+        integer :: u, istat, nbuf(1)
+        real(dp), dimension(3) :: zr
+        real(dp), allocatable :: uq(:)
+        write(fname,'(A,A)') trim(dir), 'gsd_flux_quantile.dat'
+        if (node_reader()) then
+            open(newunit=u, file=trim(fname), status='old', action='read', iostat=istat)
+            if (istat /= 0) then
+                write(*,*) 'ERROR: cannot open ', trim(fname), ' (gsd_tables_dir)'
+                call clean_stop()
+            end if
+            do
+                read(u,'(A)') line
+                if (line(1:1) /= '#') exit
+            end do
+            read(line,*) nbuf(1)
+        end if
+        call node_bcast_i(nbuf, 1)
+        allocate(uq(nbuf(1)))
+        if (node_reader()) then
+            read(u,*) zr
+            read(u,*) uq
+            close(u)
+        end if
+        call node_bcast_r8(zr, 3)
+        call node_bcast_r8(uq, nbuf(1))
+        call gsd_quantile_set(nbuf(1), zr(1), zr(2), zr(3), uq)
+        deallocate(uq)
+    end subroutine read_quantile_row
+
+    !------------------------------------------------------------
     ! The sputtering law of chain ic at temperature T [K] and element densities nel(1:n_elements)
     ! [cm^-3] -> law_la, law_v (da/dt at the table's radii [cm s^-1])
     !------------------------------------------------------------
@@ -284,31 +434,64 @@ contains
     end function sput_law
 
     !------------------------------------------------------------
-    ! One cell, one substep dt [s] (compute_dust_update, NGSD=1): thermal sputtering of every chain at
-    ! the gas temperature T [K], every chain's law from the gas at the operator's start (the result does
-    ! not depend on the chains' order). rho_dust(1:ndust) [g cm^-3], nt_dust(1:ndust) (the dust bins'
-    ! Ntilde [g cm^-3]) and nElement(1:n_elements) [cm^-3] are updated; a chain the substep leaves
-    ! unchanged is not written.
+    ! One cell, one substep dt [s] (compute_dust_update, NGSD=1), per chain: coagulation and shattering
+    ! (gsd_collisions; the cell's gas g), the top-bin deposit of what grew past the chain, then thermal
+    ! sputtering at the gas temperature T [K], every chain's law from the gas at the operator's start (the
+    ! result does not depend on the chains' order). rho_dust(1:ndust) [g cm^-3], nt_dust(1:ndust) (the dust
+    ! bins' Ntilde [g cm^-3]) and nElement(1:n_elements) [cm^-3] are updated; a chain the substep leaves
+    ! unchanged is not written. ok <- false if a chain's collisions did not reach dt in GSD_COLL_MAXSTEPS
+    ! steps (RTZ then halves its substep). With trace (the single-cell replay), a line per chain's collisions.
     !------------------------------------------------------------
-    subroutine gsd_cell_update(rho_dust, nt_dust, nElement, T, dt)
-        use dust_commons, only: dustbins_props, gsd_sputtering
+    subroutine gsd_cell_update(rho_dust, nt_dust, nElement, T, dt, g, ok, trace)
+        use dust_commons, only: dustbins_props, gsd_sputtering, gsd_collisions, dust_coagulation, dust_shattering
         real(dp), dimension(:), intent(inout) :: rho_dust, nt_dust, nElement
         real(dp), intent(in) :: T, dt
-        real(dp), dimension(1:GSD_NBMAX) :: N, M
+        type(gsd_gas_t), intent(in) :: g
+        logical, intent(out) :: ok
+        logical, intent(in) :: trace
+        real(dp), dimension(1:GSD_NBMAX) :: N, M, N0c, M0c
         real(dp), dimension(1:n_elements) :: n0
-        real(dp) :: dM
-        integer :: ic, i, d, k, e
-        logical :: changed
-        if (.not. gsd_sputtering) return
+        real(dp) :: dM, oN, oM, sinkM, worst, share
+        integer :: ic, i, d, k, e, nb, nsteps, nforced
+        logical :: changed, cok
+        ok = .true.
+        if (.not. (gsd_sputtering .or. gsd_collisions)) return
         n0 = nElement(1:n_elements)
         do ic = 1, gsd_nchain
-            do i = 1, chains(ic)%nb
+            nb = chains(ic)%nb
+            do i = 1, nb
                 d = chain_d1(ic) + i - 1
                 N(i) = nt_dust(d) / dustbins_props(d)%mgrain
                 M(i) = rho_dust(d)
             end do
-            call set_sputtering_law(ic, T, n0)
-            call gsd_sputter(chains(ic), vtabs(ic), N, M, dt, dM, changed)
+            changed = .false.
+            dM = 0d0
+            if (gsd_collisions .and. any(N(1:nb) > 0d0)) then
+                N0c(1:nb) = N(1:nb); M0c(1:nb) = M(1:nb)
+                call gsd_coll_set(cmats(ic), dust_shattering, dust_coagulation, chains(ic)%a_e(0), g)
+                call gsd_collide(chains(ic), N(1:nb), M(1:nb), dt, .false., GSD_ALPHA_FRAG, GSD_COLL_ERRMAX, &
+                    & GSD_COLL_ATOL, oN, oM, sinkM, nsteps, nforced, worst, cok)
+                gsd_coll_ncall = gsd_coll_ncall + 1
+                gsd_coll_nstep = gsd_coll_nstep + nsteps
+                gsd_coll_nforced = gsd_coll_nforced + nforced
+                if (.not. cok) then
+                    gsd_coll_nfail = gsd_coll_nfail + 1
+                    ok = .false.
+                    return
+                end if
+                call gsd_top_deposit(chains(ic), N(1:nb), M(1:nb), oN, oM, share)
+                if (trace) write(*,'(A,I3,2I8,*(ES25.16E3))') 'GSD4 coll ', ic, nsteps, nforced, worst, oN, oM, sinkM
+                dM = sinkM
+                changed = any(N(1:nb) /= N0c(1:nb)) .or. any(M(1:nb) /= M0c(1:nb))
+            end if
+            if (gsd_sputtering) then
+                call set_sputtering_law(ic, T, n0)
+                call gsd_sputter(chains(ic), vtabs(ic), N, M, dt, sinkM, cok)
+                if (cok) then
+                    dM = dM + sinkM
+                    changed = .true.
+                end if
+            end if
             if (.not. changed) cycle
             do i = 1, chains(ic)%nb
                 d = chain_d1(ic) + i - 1
@@ -324,6 +507,36 @@ contains
             end associate
         end do
     end subroutine gsd_cell_update
+
+    !------------------------------------------------------------
+    ! What grew past the chain's top (oN [cm^-3], oM [g cm^-3]) into the top bin, until the overflow bin
+    ! (process 8): N_top, M_top += oN, oM, then N_top raised to M_top/m_max if its mean mass would exceed the
+    ! top edge. The mass is exact; the number is labelled (the true grains are heavier). Counted, and a
+    ! warning (the first TOP_NWARN_MAX per rank) when the deposit exceeds TOP_WARN of the chain's mass.
+    ! share <- oM / the chain's mass after the deposit.
+    !------------------------------------------------------------
+    subroutine gsd_top_deposit(ch, N, M, oN, oM, share)
+        type(gsd_chain_t), intent(in) :: ch
+        real(dp), dimension(:), intent(inout) :: N, M
+        real(dp), intent(in) :: oN, oM
+        real(dp), intent(out) :: share
+        integer :: nb
+        nb = ch%nb
+        share = 0d0
+        if (.not. oM > 0d0) return
+        N(nb) = N(nb) + oN
+        M(nb) = M(nb) + oM
+        N(nb) = max(N(nb), M(nb) / ch%m_e(nb))
+        share = oM / sum(M(1:nb))
+        gsd_top_ndep = gsd_top_ndep + 1
+        gsd_top_share_max = max(gsd_top_share_max, share)
+        if (share > TOP_WARN .and. top_nwarn < TOP_NWARN_MAX) then
+            top_nwarn = top_nwarn + 1
+            write(*,'(A,ES10.3,A,ES10.3,A)') ' CALIMA GSD WARNING: coagulation past the chain top: ', share, &
+                & ' of the chain''s mass deposited in its top bin (number labelled; overflow bin: process 8). '// &
+                & 'Largest so far ', gsd_top_share_max, ' (only the first 10 warnings per rank are printed)'
+        end if
+    end subroutine gsd_top_deposit
 
     !------------------------------------------------------------
     ! The operator's share of RTZ's dUU: the largest relative change of a chain's total mass between the
@@ -444,9 +657,21 @@ contains
     !   6 ns dt    a_s(ns), k_s(ns)                  -> the survival fractions fN, fM
     !   7 ic T nz  Z(nz), n(nz)                      -> the run's chain ic's sputtering law at T (da/dt at its radii)
     !   8 nrep na dt  law                            -> sputtering repeated nrep times on copies: microseconds per call
-    ! Operations 3 and 4 advance the case's state (a time series); the others leave it.
+    ! The collisions (process 4); each is followed by a model block (read_coll_model): a line with the model
+    ! (1: dust_gsd_collisions, then a line T n_H v_turb L rho_gas mu x_ion shat coag and a line rho c0 s v_shat
+    ! P1 P_v gamma E_young nu; 2: McKinnon+18's Fig. 15 shattering, then v a_thr a_lo a_hi; 3: their Fig. 16
+    ! coagulation, then v0 v_coag rho a_ref):
+    !   9                                            -> the nodes: per bin m(1:2) w(1:2) wid(1:2)
+    !  10 nst  model  St(nst)                        -> y*(St); then per node pair p <= q: dV v_mean K_shat v_imp(4) v_coag K_stick
+    !  11      model                                 -> per pair p <= q and channel: K rem(2) frag(2) ahi(2) alo(2)
+    !  12 gate h model                               -> the terms for a step h (the gate's): F (rows 0:nb+1, per donor), L, H
+    !  13 dt errmax atol top gate model              -> collide (top: the top deposit): N, M, oN, oM, sink, nsteps,
+    !                                                   nforced, worst, ok
+    !  14 nrep dt model                              -> collide repeated nrep times on copies: microseconds per call
+    ! Operations 3, 4 and 13 advance the case's state (a time series); the others leave it.
     !------------------------------------------------------------
     subroutine gsd_run_update_test()
+        use dust_commons, only: gsd_tables_dir
         integer :: u_in, u_out, ncase, ic, icl, nb, nop, iop, op, nq, na, ns, i, k, nz, j, rep, nrep
         integer(kind=8) :: c0, c1, crate
         real(dp), dimension(0:GSD_NBMAX) :: m_e
@@ -460,8 +685,21 @@ contains
         type(gsd_pieces_t) :: P
         logical :: changed
         integer :: closure_save
+        real(dp), dimension(1:2,1:GSD_NBMAX) :: mn, wn, wd
+        real(dp), dimension(0:GSD_NBMAX+1,0:GSD_NBMAX-1) :: F
+        real(dp), dimension(0:GSD_NBMAX,0:GSD_NBMAX-1) :: H
+        real(dp), dimension(0:GSD_NBMAX-1) :: L
+        real(dp), dimension(1:2*GSD_NBMAX) :: an, mf
+        real(dp), dimension(1:GSD_NSPEED) :: vimp
+        real(dp), dimension(1:GSD_NCH) :: Kch
+        real(dp), dimension(2) :: rem, frag, ahi, alo
+        real(dp) :: errmax, atol, alpha_f, oN, oM, sinkM, worst, share, dV, vmean, Ksh, vc, Kst
+        integer :: np, q, nch, c, ip, nsteps, nforced, igate, itop, nst
+        logical :: keep, cok, qex
 
         closure_save = gsd_closure_id
+        inquire(file=trim(gsd_tables_dir)//'gsd_flux_quantile.dat', exist=qex)
+        if (qex) call read_quantile_row(gsd_tables_dir)
         open(newunit=u_in, file='gsd_update_test.in', status='old', action='read')
         open(newunit=u_out, file='gsd_update_test.out', status='replace', action='write')
         read(u_in,*) ncase
@@ -555,6 +793,83 @@ contains
                     call system_clock(c1)
                     write(u_out,'(A,I3)') 'op', op
                     write(u_out,'(*(ES26.17E3))') 1d6 * dble(c1 - c0) / dble(crate) / dble(nrep), Mc(1:nb)
+                case (9)
+                    read(u_in,*) op
+                    call gsd_pieces(ch, N(1:nb), M(1:nb), P)
+                    call gsd_nodes(ch, N(1:nb), M(1:nb), P, mn, wn, wd)
+                    write(u_out,'(A,I3)') 'op', op
+                    do i = 1, nb
+                        write(u_out,'(*(ES26.17E3))') mn(1:2,i), wn(1:2,i), wd(1:2,i)
+                    end do
+                case (10)
+                    read(u_in,*) op, nst
+                    call read_coll_model(u_in, ch, keep, alpha_f)
+                    allocate(x(nst))
+                    read(u_in,*) x
+                    write(u_out,'(A,I3)') 'op', op
+                    write(u_out,'(*(ES26.17E3))') (gsd_coll_ystar(x(i)), i = 1, nst)
+                    deallocate(x)
+                    call test_nodes(ch, N, M, np, an, mf)
+                    do i = 1, np
+                        do q = i, np
+                            call gsd_coll_fields(i, q, dV, vmean, Ksh, vimp, vc, Kst)
+                            write(u_out,'(*(ES26.17E3))') dV, vmean, Ksh, vimp, vc, Kst
+                        end do
+                    end do
+                case (11)
+                    read(u_in,*) op
+                    call read_coll_model(u_in, ch, keep, alpha_f)
+                    call test_nodes(ch, N, M, np, an, mf)
+                    write(u_out,'(A,I3)') 'op', op
+                    ip = 0
+                    do i = 1, np
+                        do q = i, np
+                            ip = ip + 1
+                            call gsd_model_rates(i, q, ip, nch, Kch)
+                            do c = 1, nch
+                                call gsd_model_products(i, q, ip, c, rem, frag, ahi, alo)
+                                write(u_out,'(*(ES26.17E3))') Kch(c), rem, frag, ahi, alo
+                            end do
+                        end do
+                    end do
+                case (12)
+                    read(u_in,*) op, igate, dt
+                    call read_coll_model(u_in, ch, keep, alpha_f)
+                    gsd_coll_gate = igate == 1
+                    call gsd_coll_terms(ch, N(1:nb), M(1:nb), keep, alpha_f, dt, F, L, H)
+                    gsd_coll_gate = .true.
+                    write(u_out,'(A,I3)') 'op', op
+                    do k = 0, nb - 1
+                        write(u_out,'(*(ES26.17E3))') F(0:nb+1,k)
+                    end do
+                    write(u_out,'(*(ES26.17E3))') L(0:nb-1)
+                    do k = 0, nb - 1
+                        write(u_out,'(*(ES26.17E3))') H(0:nb,k)
+                    end do
+                case (13)
+                    read(u_in,*) op, dt, errmax, atol, itop, igate
+                    call read_coll_model(u_in, ch, keep, alpha_f)
+                    gsd_coll_gate = igate == 1
+                    call gsd_collide(ch, N(1:nb), M(1:nb), dt, keep, alpha_f, errmax, atol, oN, oM, sinkM, nsteps, &
+                        & nforced, worst, cok)
+                    gsd_coll_gate = .true.
+                    if (itop == 1 .and. cok) call gsd_top_deposit(ch, N(1:nb), M(1:nb), oN, oM, share)
+                    write(u_out,'(A,I3)') 'op', op
+                    write(u_out,'(*(ES26.17E3))') N(1:nb), M(1:nb), oN, oM, sinkM, dble(nsteps), dble(nforced), worst, &
+                        & merge(1d0, 0d0, cok)
+                case (14)
+                    read(u_in,*) op, nrep, dt
+                    call read_coll_model(u_in, ch, keep, alpha_f)
+                    call system_clock(c0, crate)
+                    do rep = 1, nrep
+                        Nc(1:nb) = N(1:nb); Mc(1:nb) = M(1:nb)
+                        call gsd_collide(ch, Nc(1:nb), Mc(1:nb), dt, keep, alpha_f, GSD_COLL_ERRMAX, GSD_COLL_ATOL, &
+                            & oN, oM, sinkM, nsteps, nforced, worst, cok)
+                    end do
+                    call system_clock(c1)
+                    write(u_out,'(A,I3)') 'op', op
+                    write(u_out,'(*(ES26.17E3))') 1d6 * dble(c1 - c0) / dble(crate) / dble(nrep), dble(nsteps), &
+                        & dble(gsd_coll_nskip)
                 case default
                     write(*,*) 'gsd_update_test: unknown operation ', op
                     call clean_stop()
@@ -572,6 +887,125 @@ contains
             read(u,*) law_la(1:n)
             read(u,*) law_v(1:n)
         end subroutine read_law
+
+        ! the current state's collision nodes, handed to the model (as gsd_coll_terms does)
+        subroutine test_nodes(chn, Nn, Mn, npn, a, mm)
+            type(gsd_chain_t), intent(in) :: chn
+            real(dp), dimension(:), intent(in) :: Nn, Mn
+            integer, intent(out) :: npn
+            real(dp), dimension(:), intent(out) :: a, mm
+            type(gsd_pieces_t) :: Pn
+            real(dp), dimension(1:2,1:GSD_NBMAX) :: m2, w2, d2
+            integer :: ii, jj
+            real(dp) :: pi
+            pi = acos(-1d0)
+            call gsd_pieces(chn, Nn(1:chn%nb), Mn(1:chn%nb), Pn)
+            call gsd_nodes(chn, Nn(1:chn%nb), Mn(1:chn%nb), Pn, m2, w2, d2)
+            npn = 2 * chn%nb
+            do ii = 1, chn%nb
+                do jj = 1, 2
+                    mm(2*(ii-1)+jj) = m2(jj,ii)
+                    a(2*(ii-1)+jj) = (3d0 * m2(jj,ii) / (4d0 * pi * chn%rho))**(1d0 / 3d0)
+                end do
+            end do
+            call gsd_model_nodes(npn, a, mm)
+        end subroutine test_nodes
     end subroutine gsd_run_update_test
+
+    !------------------------------------------------------------
+    ! gsd_update_test: a collision model block (see gsd_run_update_test) for chain chn; sets the model
+    ! pointers, keep (the collector: grains kept at the lowest edge) and alpha_f
+    !------------------------------------------------------------
+    subroutine read_coll_model(u, chn, keep, alpha_f)
+        integer, intent(in) :: u
+        type(gsd_chain_t), intent(in) :: chn
+        logical, intent(out) :: keep
+        real(dp), intent(out) :: alpha_f
+        integer :: model
+        real(dp), dimension(9) :: gl, ml
+        type(gsd_gas_t) :: g
+        type(gsd_material_t) :: mt
+        read(u,*) model
+        alpha_f = GSD_ALPHA_FRAG
+        select case (model)
+        case (1)
+            read(u,*) gl
+            read(u,*) ml
+            g%T = gl(1); g%n_H = gl(2); g%v_turb = gl(3); g%L = gl(4); g%rho_gas = gl(5); g%mu = gl(6)
+            g%x_ion = gl(7)
+            mt%name = 'test'
+            mt%rho = ml(1); mt%c0 = ml(2); mt%s = ml(3); mt%v_shat = ml(4); mt%P1 = ml(5); mt%P_v = ml(6)
+            mt%gamma = ml(7); mt%E_young = ml(8); mt%nu = ml(9)
+            call gsd_coll_set(mt, gl(8) > 0.5d0, gl(9) > 0.5d0, chn%a_e(0), g)
+            gsd_model_nodes => gsd_coll_nodes
+            gsd_model_rates => gsd_coll_rates
+            gsd_model_products => gsd_coll_products
+            keep = .false.
+        case (2)
+            read(u,*) tk_v, tk_athr, tk_alo, tk_ahi
+            gsd_model_nodes => tk_nodes
+            gsd_model_rates => tk_shat_rates
+            gsd_model_products => tk_shat_products
+            keep = .true.
+        case (3)
+            read(u,*) tk_v0, tk_vc, tk_rho, tk_aref
+            gsd_model_nodes => tk_nodes
+            gsd_model_rates => tk_coag_rates
+            gsd_model_products => tk_coag_products
+            keep = .true.
+        case default
+            write(*,*) 'gsd_update_test: unknown collision model ', model
+            call clean_stop()
+        end select
+    end subroutine read_coll_model
+
+    ! McKinnon et al. (2018)'s test kernels (pyCALIMA diagnostics/gsd/check_mckinnon18_tests.py): the nodes
+    subroutine tk_nodes(np, a, m)
+        integer, intent(in) :: np
+        real(dp), dimension(:), intent(in) :: a, m
+        tk_np = np
+        tk_a(1:np) = a(1:np); tk_m(1:np) = m(1:np)
+    end subroutine tk_nodes
+
+    ! Fig. 15 (FullShattering): v_rel = tk_v only if both grains exceed tk_athr; both shatter entirely into
+    ! a^-3.3 fragments over [tk_alo, tk_ahi]
+    subroutine tk_shat_rates(p, q, ip, nch, K)
+        integer, intent(in) :: p, q, ip
+        integer, intent(out) :: nch
+        real(dp), dimension(:), intent(out) :: K
+        nch = 1
+        K(1) = 0d0
+        if (tk_a(p) > tk_athr .and. tk_a(q) > tk_athr) K(1) = acos(-1d0) * (tk_a(p) + tk_a(q))**2 * tk_v * 1d0
+    end subroutine tk_shat_rates
+
+    subroutine tk_shat_products(p, q, ip, c, rem, frag, ahi, alo)
+        integer, intent(in) :: p, q, ip, c
+        real(dp), dimension(2), intent(out) :: rem, frag, ahi, alo
+        rem = 0d0
+        frag(1) = tk_m(p); frag(2) = tk_m(q)
+        ahi = tk_ahi; alo = tk_alo
+    end subroutine tk_shat_products
+
+    ! Fig. 16 (coag_kernel): v_rel = v0 ((a1/a_ref)^1/2 + (a2/a_ref)^1/2) head-on, sticking below tk_vc
+    subroutine tk_coag_rates(p, q, ip, nch, K)
+        integer, intent(in) :: p, q, ip
+        integer, intent(out) :: nch
+        real(dp), dimension(:), intent(out) :: K
+        real(dp) :: pi, a1, a2, vrel
+        pi = acos(-1d0)
+        nch = 1
+        a1 = (3d0 * tk_m(p) / (4d0 * pi * tk_rho))**(1d0 / 3d0)
+        a2 = (3d0 * tk_m(q) / (4d0 * pi * tk_rho))**(1d0 / 3d0)
+        vrel = tk_v0 * (sqrt(a1 / tk_aref) + sqrt(a2 / tk_aref))
+        K(1) = 0d0
+        if (vrel < tk_vc) K(1) = pi * (a1 + a2)**2 * vrel * 1d0
+    end subroutine tk_coag_rates
+
+    subroutine tk_coag_products(p, q, ip, c, rem, frag, ahi, alo)
+        integer, intent(in) :: p, q, ip, c
+        real(dp), dimension(2), intent(out) :: rem, frag, ahi, alo
+        rem(1) = tk_m(p) + tk_m(q); rem(2) = 0d0
+        frag = 0d0; ahi = 1d0; alo = 1d0
+    end subroutine tk_coag_products
 
 end module dust_gsd_update

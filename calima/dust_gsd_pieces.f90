@@ -19,6 +19,10 @@
 ! Mirror: pyCALIMA gsd.closures (pieces, _ea_nb, _solve_cut, _ip, _mom, _amplitudes) and gsd.pl2m
 ! (BinProfile; _kernels.solve_beta). The arithmetic follows the mirror's operation by operation; pi is
 ! acos(-1), not constants.f90's 8-digit value.
+!
+! gsd_nodes queries the same pieces for the collision operator (dust_gsd_collide): two nodes per bin, each
+! with half the bin's number, the lower at the mean mass of the lower half (the mirror's collisions.bin_nodes,
+! rule 'median').
 !################################################################
 module dust_gsd_pieces
     use amr_parameters, only: dp
@@ -66,7 +70,7 @@ module dust_gsd_pieces
         end function log1p
     end interface
 
-    public :: gsd_chain_set, gsd_pieces_select, gsd_pieces, gsd_ip, gsd_mom, gsd_cubic_p, gsd_np_interp, &
+    public :: gsd_chain_set, gsd_pieces_select, gsd_pieces, gsd_nodes, gsd_ip, gsd_mom, gsd_cubic_p, gsd_np_interp, &
         & gsd_expm1, gsd_log1p
 
 contains
@@ -169,6 +173,171 @@ contains
             end do
         end do
     end subroutine gsd_pieces
+
+    !------------------------------------------------------------
+    ! The two collision nodes of every bin of a chain (the mirror's collisions.bin_nodes, rule 'median'):
+    ! each holds half the bin's number; the lower sits at the mean mass of the lower half of the grains, the
+    ! upper takes the rest of the mass exactly. wid are the mass widths of the nodes' intervals [m_L, m_med]
+    ! and [m_med, m_R] (0 for spikes), which spread the products of their collisions. Empty bins: weight 0,
+    ! masses at the bin's geometric centre.
+    ! PL2M: bin_nodes' own closed form on the profile. EA (closures._nodes_nb): the median from the pieces,
+    ! in closed form for one power-law piece (_quantile_one), else by bisection of the cumulative number
+    ! (_mass_of_lowest), stopped once it can no longer move (the mirror's 80 bisections give the same bits).
+    ! in:  ch, N(1:nb) [cm^-3], M(1:nb) [g cm^-3], P (gsd_pieces of the same N, M)
+    ! out: mnod(1:2,1:nb) [g], wnod(1:2,1:nb) [cm^-3], wid(1:2,1:nb) [g]
+    !------------------------------------------------------------
+    subroutine gsd_nodes(ch, N, M, P, mnod, wnod, wid)
+        type(gsd_chain_t), intent(in) :: ch
+        real(dp), dimension(:), intent(in) :: N, M
+        type(gsd_pieces_t), intent(in) :: P
+        real(dp), dimension(:,:), intent(out) :: mnod, wnod, wid
+        real(dp) :: mL, mR, mc, mbar, lam, p1, uR, u_med, lo, m_med, us, mlow, x1, tsplit
+        integer :: i, j, active, single
+        logical :: allspike
+        do i = 1, ch%nb
+            mL = ch%m_e(i-1); mR = ch%m_e(i)
+            mc = sqrt(mL * mR)
+            mnod(1:2,i) = mc; wnod(1:2,i) = 0d0; wid(1:2,i) = 0d0
+            if (.not. N(i) > 0d0) cycle
+            if (gsd_closure_id == GSD_CLOSURE_PL2M) then
+                wnod(1:2,i) = 0.5d0 * N(i)
+                if (P%sp(1,i)) then
+                    mnod(1:2,i) = mL * P%u1(1,i)**3
+                    cycle
+                end if
+                lam = P%lam(1,i); uR = ch%uR(i); p1 = lam + 1d0
+                if (abs(p1) < 1d-12) then
+                    u_med = sqrt(uR)
+                else
+                    u_med = (0.5d0 * (1d0 + uR**p1))**(1d0 / p1)
+                end if
+                lo = int_pow(lam + 3d0, u_med) / int_pow(lam, u_med)
+                mnod(1,i) = mL * lo
+                mnod(2,i) = 2d0 * M(i) / N(i) - mnod(1,i)
+                m_med = mL * u_med**3
+                wid(1,i) = m_med - mL; wid(2,i) = mR - m_med
+                cycle
+            end if
+            mbar = M(i) / N(i)
+            if (N(i) < 1d-300) then
+                mnod(1:2,i) = min(max(mbar, mL), mR)
+                wnod(1:2,i) = 0.5d0 * N(i)
+                cycle
+            end if
+            allspike = .true.; active = 0; single = -1
+            do j = 1, GSD_KP
+                if (P%n(j,i) /= 0d0) then
+                    active = active + 1
+                    single = j
+                    if (.not. P%sp(j,i)) allspike = .false.
+                end if
+            end do
+            if (active /= 1) then
+                single = -1
+            else if (P%sp(single,i)) then
+                single = -1
+            end if
+            wnod(1:2,i) = 0.5d0 * N(i)
+            tsplit = 0.5d0 * N(i)
+            if (allspike) then
+                mnod(1:2,i) = mbar
+                cycle
+            end if
+            call lowest(P, i, ch%uR(i), tsplit, single, us, mlow)
+            x1 = min(max(mL * mlow / tsplit, mL), mR)
+            mnod(1,i) = x1
+            mnod(2,i) = min(max(2d0 * mbar - x1, mL), mR)
+            if (.not. (wnod(1,i) > 0d0 .and. wnod(2,i) > 0d0)) cycle
+            m_med = mL * us**3
+            wid(1,i) = m_med - mL
+            wid(2,i) = mR - m_med
+        end do
+    contains
+        ! the mirror's pl2m.int_pow from 1 to u (lam = -1 handled)
+        real(dp) function int_pow(lm, u)
+            real(dp), intent(in) :: lm, u
+            real(dp) :: pp
+            pp = lm + 1d0
+            if (abs(lm + 1d0) < 1d-12) then
+                int_pow = log(u / 1d0)
+            else
+                int_pow = (u**pp - 1d0**pp) / pp
+            end if
+        end function int_pow
+    end subroutine gsd_nodes
+
+    ! (u*, mass/m_L of the t lowest grains of bin i): closed form for one power-law piece, else bisection on
+    ! the cumulative number (the mirror's _lowest, _quantile_one, _mass_of_lowest)
+    subroutine lowest(P, i, uR, t, single, us, mlow)
+        type(gsd_pieces_t), intent(in) :: P
+        integer, intent(in) :: i, single
+        real(dp), intent(in) :: uR, t
+        real(dp), intent(out) :: us, mlow
+        real(dp) :: f, L, pp, lo, hi, mid, c, mm, ulo, uhi, lo0, hi0
+        integer :: it
+        if (single >= 1) then
+            f = min(max(t / P%n(single,i), 0d0), 1d0)
+            if (f <= 0d0) then
+                us = P%u1(single,i); mlow = 0d0
+                return
+            end if
+            L = log(P%u2(single,i) / P%u1(single,i))
+            pp = P%lam(single,i) + 1d0
+            if (abs(pp * L) < 1d-12) then
+                us = P%u1(single,i) * exp(f * L)
+            else
+                us = P%u1(single,i) * exp(log1p(f * expm1(pp * L)) / pp)
+            end if
+            us = min(max(us, P%u1(single,i)), P%u2(single,i))
+            mlow = t * gsd_mom(P%lam(single,i), P%u1(single,i), us, 3d0)
+            return
+        end if
+        lo = 0d0; hi = log(uR)
+        do it = 1, 80
+            lo0 = lo; hi0 = hi
+            mid = 0.5d0 * (lo + hi)
+            call cum(P, i, exp(mid), c, mm)
+            if (c >= t) then
+                hi = mid
+            else
+                lo = mid
+            end if
+            if (lo == lo0 .and. hi == hi0) exit
+        end do
+        ulo = exp(lo); uhi = exp(hi)
+        call cum(P, i, ulo, c, mm)
+        if (c > t) then
+            us = ulo; mlow = t * ulo**3
+        else
+            us = uhi; mlow = mm + (t - c) * uhi**3
+        end if
+    end subroutine lowest
+
+    ! number and mass/m_L of bin i's grains below u (spikes at u count as below; the mirror's _cum)
+    subroutine cum(P, i, u, c, mm)
+        type(gsd_pieces_t), intent(in) :: P
+        integer, intent(in) :: i
+        real(dp), intent(in) :: u
+        real(dp), intent(out) :: c, mm
+        real(dp) :: hi
+        integer :: j
+        c = 0d0; mm = 0d0
+        do j = 1, GSD_KP
+            if (P%n(j,i) == 0d0) cycle
+            if (P%sp(j,i)) then
+                if (P%u1(j,i) <= u) then
+                    c = c + P%n(j,i)
+                    mm = mm + P%n(j,i) * P%u1(j,i)**3
+                end if
+                cycle
+            end if
+            hi = min(u, P%u2(j,i))
+            if (hi > P%u1(j,i)) then
+                c = c + P%A(j,i) * gsd_ip(P%lam(j,i), P%u1(j,i), hi)
+                mm = mm + P%A(j,i) * gsd_ip(P%lam(j,i) + 3d0, P%u1(j,i), hi)
+            end if
+        end do
+    end subroutine cum
 
     !------------------------------------------------------------
     ! The PL2M profile of every bin (the mirror's BinProfile): the radius exponent lam, the spike flag
