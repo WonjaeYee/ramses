@@ -571,6 +571,27 @@ contains
         ! clipped after the solve, as the mirror (np.maximum(solve, 0)): a round-off negative must not enter the
         ! other components
         zn(0:nz-1) = max(zn(0:nz-1), 0d0)
+        ! the columns of A sum to 1, so the solution's sum is the right-hand side's. This elimination order
+        ! drifts by ~3e-16 per solve where LAPACK's (the mirror's) stays at round-off (1.3e-13 against 1.0e-14
+        ! over 451 MPRK22 steps, L2 2026-11-29), so the defect, from compensated (Kahan) sums, is added to the
+        ! largest component: one rounding of 1e-16 relative there, and the sum exact
+        cs = ksum(zo, nz) - ksum(zn, nz)
+        l = maxloc(zn(0:nz-1), dim=1) - 1
+        if (zn(l) + cs >= 0d0) zn(l) = zn(l) + cs
+    contains
+        real(dp) function ksum(v, n)
+            real(dp), dimension(0:), intent(in) :: v
+            integer, intent(in) :: n
+            real(dp) :: c, y, t
+            integer :: j
+            ksum = 0d0; c = 0d0
+            do j = 0, n - 1
+                y = v(j) - c
+                t = ksum + y
+                c = (t - ksum) - y
+                ksum = t
+            end do
+        end function ksum
     end subroutine patankar
 
     !------------------------------------------------------------
