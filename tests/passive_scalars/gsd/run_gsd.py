@@ -3,7 +3,8 @@
 Every case of ps_cases.gsd_cases runs twice from the same initial conditions: with the NGSD=1 build (set HHeCO_gsd)
 and with its NGSD=0 twin (set HHeCO, the same bins without their numbers). PASS if
 - every field the twin has (rho, velocity, pressure, every passive scalar) is bit for bit the same in both runs, at
-  every output: the number slots are passive and change nothing else;
+  every output: the number slots are passive and change nothing else (not in the cases with thermal sputtering,
+  which NGSD=1 does by the GSD cell operator, RAMSES process 3: there the invariants below only);
 - the GSD run passes ps_check, with the GSD metrics held to round-off: no bin's mean grain mass leaves the bin
   (gsd_real), a uniform in-bin state stays uniform (gsd_state), and every slot's box mass, the numbers' included, is
   conserved (slot).
@@ -62,12 +63,17 @@ def main():
             print(f"FAIL {case['id']}: exit {rc_g} (gsd), {rc_t} (twin)")
             results.append(dict(id=case["id"], verdict="FAIL", error="exit")); continue
         print(f"--- {case['id']} ({dt:.1f} s)")
-        diff = twin_differences(os.path.join(rundir, "gsd"), os.path.join(rundir, "twin"))
-        print(f"  {'PASS' if not diff else 'FAIL'} twin      " + ("bit for bit" if not diff else ", ".join(diff[:6])))
         r = ps_check.check(os.path.join(rundir, "gsd"), do_plot=False)
-        r["twin"] = "PASS" if not diff else "FAIL"
-        if diff:
-            r["verdict"] = "FAIL"
+        if "dust_sputtering=.true." in case.get("calima_extra", ""):
+            # NGSD=1 sputters the grains by the GSD cell operator (process 3): the twin differs by design
+            print("  SKIP twin      (thermal sputtering: the GSD remap with NGSD=1, the ODE in the twin)")
+            r["twin"] = "SKIP"
+        else:
+            diff = twin_differences(os.path.join(rundir, "gsd"), os.path.join(rundir, "twin"))
+            print(f"  {'PASS' if not diff else 'FAIL'} twin      " + ("bit for bit" if not diff else ", ".join(diff[:6])))
+            r["twin"] = "PASS" if not diff else "FAIL"
+            if diff:
+                r["verdict"] = "FAIL"
         results.append(r)
     os.makedirs(os.path.join(a.out, a.label, "gsd"), exist_ok=True)
     json.dump(results, open(os.path.join(a.out, a.label, "gsd", "summary.json"), "w"), indent=1)

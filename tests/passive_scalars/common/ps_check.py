@@ -116,7 +116,9 @@ def gsd_bounds(rundir):
 
 def gsd_metrics(lay, snaps, case, bounds):
     """GSD (NGSD=1): the worst excursion of a bin's M/Ntilde beyond its bounds (gsd_real); the worst relative change of
-    a number slot's box mass (gsd_nmass); for a uniform in-bin state, the worst |M/Ntilde / r0 - 1| (gsd_state)."""
+    a number slot's box mass (gsd_nmass); for a uniform in-bin state, the worst |M/Ntilde / r0 - 1| (gsd_state). With
+    the chemistry on (case 'chem': the dust update changes the in-bin state in time) gsd_state is the box's spread,
+    max/min of M/Ntilde - 1 over the cells (a uniform box stays uniform)."""
     ndim = case.get("ndim", 1)
     res = dict(gsd_real=[], gsd_nmass=[])
     n0 = None
@@ -130,9 +132,13 @@ def gsd_metrics(lay, snaps, case, bounds):
             ok = fm > 0
             r = fm[ok] / np.maximum(fn[ok], 1e-300)
             lo, hi = bounds[j]
-            real = max(real, float(np.max(np.maximum(np.maximum(lo / r - 1.0, r / hi - 1.0), 0.0))))
-            if "gsd_state" in res:
-                state = max(state, float(np.max(np.abs(r / r0 - 1.0))))
+            if r.size:                    # (a bin the dust update has emptied has no state)
+                real = max(real, float(np.max(np.maximum(np.maximum(lo / r - 1.0, r / hi - 1.0), 0.0))))
+            if "gsd_state" in res and r.size:
+                if case.get("chem"):
+                    state = max(state, float(r.max() / r.min() - 1.0))
+                else:
+                    state = max(state, float(np.max(np.abs(r / r0 - 1.0))))
         res["gsd_real"].append(real)
         nm = np.array([(d["density"] * d[lay.rnames[kn]] * d["dx"] ** ndim).sum() for _, kn in lay.gsd_pairs])
         n0 = nm if n0 is None else n0

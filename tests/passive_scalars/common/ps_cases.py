@@ -42,6 +42,8 @@ SPECIES_SETS = {
     # HHeCO with the two-moment GSD (NGSD=1): every PAH and dust bin also carries its number
     "HHeCO_gsd": dict(elements=["H", "He", "C", "O"], nions={"C": 3, "O": 3}, h2=True, co=True,
                       ndust=4, npah=2, ndchemtype=1, gsd=True),
+    # all ten elements with the two-moment GSD: a carbon and a silicate chemtype (the GSD cell operator's tests)
+    "full_gsd": dict(elements=ALL, h2=True, co=True, ndust=4, npah=2, ndchemtype=2, gsd=True),
     # 3D sink test (individual stars need all ten elements; no CALIMA, to keep it light)
     "full_nodust": dict(elements=ALL, h2=True, co=True, ndust=0, npah=0),
 }
@@ -346,6 +348,14 @@ def source_cases(quick=False):
     return _finish(out)
 
 
+def gsd_tables_dir():
+    """The GSD cell operator's tables for the HHeCO sets' two carbon chains (gsd_sputtering_Chain_01/02.dat):
+    $GSD_TABLES_DIR, else $RTZ_DATA/calima_gsd/hheco/."""
+    data = os.environ.get("RTZ_DATA", "/Users/currodri/Documents/RAMSES_dev/rtzdata_for_public_ramses/")
+    d = os.environ.get("GSD_TABLES_DIR", os.path.join(data, "calima_gsd", "hheco"))
+    return d.rstrip("/") + "/"
+
+
 def gsd_cases(quick=False):
     """gsd: the two-moment GSD's bins (NGSD=1) advected with the mixture, on a uniform grid (one crossing) and on an
     AMR grid refined on the contacts, for three sets of in-bin states (GSD_STATES). Run with gsd/run_gsd.py, which
@@ -363,15 +373,18 @@ def gsd_cases(quick=False):
             c.update(levelmin=6, levelmax=8, amr=True)
         c.update(kw)
         out.append(c)
-    # the dust update moves the masses only: the numbers must follow at a fixed in-bin state, also next to a bin's
-    # bound. Hot dense gas (1e6 K, n_H ~ 100) with grain and PAH sputtering, which empties the PAH bins in the run (the
-    # grain bins do not sputter in this 1D setup, as in source_cases' hot regime: for the dust update's own tests)
+    # the dust update: hot dense gas (1e6 K, n_H ~ 100) with grain and PAH sputtering, which empties the PAH bins in
+    # the run. The PAH bins' numbers follow their masses at a fixed in-bin state (the ODE); the grains sputter by the
+    # GSD cell operator (RAMSES process 3: the RM2026 yields, gsd_tables_dir), so the NGSD=0 twin differs and run_gsd
+    # checks the invariants only (bounds, a uniform box staying uniform, no clip). Its physics against the mirror is
+    # CALIMA_GSD_dev tests/gsd_p3_onecell.
     for state in ("uniform", "edge"):
         if quick and state == "uniform":
             continue
         out.append(dict(test="source", set="HHeCO_gsd", prof="uniform", conc="solar", gsd=state, slope=1,
                         regime="hot", levelmin=3, levelmax=3, tend=2.0, chem=True, rho_contrast=100.0, w=13900.0,
-                        calima_extra="dust_sputtering=.true.\npah_sputtering=.true.\n"))
+                        calima_extra=("dust_sputtering=.true.\npah_sputtering=.true.\nsputtering_model='RM2026'\n"
+                                      f"gsd_tables_dir='{gsd_tables_dir()}'\n")))
     return _finish(out)
 
 
