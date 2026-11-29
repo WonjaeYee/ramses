@@ -164,6 +164,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
    use dust_commons, only: dust_log, dust_log_tdust_solver_print_reset
    use dust_interface, only: rtgroups_reset_warm
 #endif
+   use rtz_co_cooling, only: co_nlte, co_set_redshift
    implicit none
    real(dp):: aexp
    real(dp),dimension(1:nvector):: T2
@@ -260,6 +261,9 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
    vol_loc = dx_loc**ndim
 
    call units(scale_l,scale_t,scale_d,scale_v,scale_nH,scale_T2)
+
+   ! the CO cooling table's slice at this T_cmb ('nlte_table'; rebuilt only when aexp has changed)
+   call co_set_redshift(aexp)
 
    ! if it is not initialized, it can be accumulated for all cells(?)
    loopCodes = 0
@@ -906,6 +910,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       real(dp), dimension(1:50):: prime_cooling_rates            ! the rates of the T(1 +- 1e-5) calls (unsaved)
       character(len=20), dimension(1:50):: prime_cooling_rates_names
       type(TIndepHeat):: t_indep                                 ! all_cooling's T-independent terms at T, for the dC/dT calls
+      real(dp):: co_col, co_b2, dx_co                            ! CO line trapping ('nlte_table'): N(CO), b_turb^2, length
       real(dp):: ss_factor, f_dust
 #ifdef RT
       integer::igroup,idim
@@ -1706,10 +1711,22 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 #ifdef CALIMA
          dust_helper%use_precomp = .true.
 #endif
+         ! CO line trapping ('nlte_table'): N(CO) over the self-shielding length (the cell without one) and the
+         ! line width beyond thermal, b_turb^2 = rtz_co_bturb^2 + (rtz_co_bturb_sigma sigma dx_SS_H2/dx)^2 [km^2 s^-2]
+         co_col = 0d0 ; co_b2 = 0d0
+         if (co_nlte) then
+            dx_co = dx_SS_H2(icell)
+            if (dx_co <= 0d0) dx_co = dx_loc*scale_l
+            co_col = nCO(icell)*dx_co
+            co_b2 = rtz_co_bturb**2
+#ifdef CALIMA
+            co_b2 = co_b2 + (rtz_co_bturb_sigma*sigma(icell)*1d-5*dx_co/(dx_loc*scale_l))**2
+#endif
+         end if
          call all_cooling(TK, ne, aexp, nElement_dep(1:n_elements), dXion, nCO(icell), f_shd, trans_dust, advected_G0, UV_background_G0, dust_to_gas_mass_ratio_over_mw, xe, &
                            primary_cosmic_ray_ionization_rate, H2_cosmic_ray_ionization_rate, &
                            ss_factor, dNp, ilevel, Crate, saved_cooling_rates, saved_cooling_rates_names, &
-                           t_indep_out=t_indep)
+                           t_indep_out=t_indep, co_col=co_col, co_b2=co_b2)
          prime_cooling_rates = 0.d0
 #ifdef CALIMA
          call rtgroups_derivative_calls(.true.)    ! WDB06rt: served from the precool solve
@@ -1717,13 +1734,13 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          call all_cooling(TK + (1.d-5*TK), ne, aexp, nElement_dep(1:n_elements), dXion, nCO(icell), f_shd, trans_dust, advected_G0, UV_background_G0, dust_to_gas_mass_ratio_over_mw, xe, &
                            primary_cosmic_ray_ionization_rate, H2_cosmic_ray_ionization_rate, &
                            ss_factor, dNp, ilevel, Crate_prime_a, prime_cooling_rates, prime_cooling_rates_names, &
-                           t_indep_in=t_indep)
+                           t_indep_in=t_indep, co_col=co_col, co_b2=co_b2)
          if (rtz_dCdT_central) then
             prime_cooling_rates = 0.d0
             call all_cooling(TK - (1.d-5*TK), ne, aexp, nElement_dep(1:n_elements), dXion, nCO(icell), f_shd, trans_dust, advected_G0, UV_background_G0, dust_to_gas_mass_ratio_over_mw, xe, &
                               primary_cosmic_ray_ionization_rate, H2_cosmic_ray_ionization_rate, &
                               ss_factor, dNp, ilevel, Crate_prime_b, prime_cooling_rates, prime_cooling_rates_names, &
-                              t_indep_in=t_indep)
+                              t_indep_in=t_indep, co_col=co_col, co_b2=co_b2)
          end if
 #ifdef CALIMA
          call rtgroups_derivative_calls(.false.)

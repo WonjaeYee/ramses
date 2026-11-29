@@ -264,6 +264,16 @@ module rt_parameters
   ! rtz_rate_tables: the charge-exchange fits and the metals' recombination rates from cubic Hermite tables in
   ! log10 T (relative error ~1e-8); .false. evaluates the fits at every call, as before
   logical::rtz_rate_tables=.true.
+  ! CO line cooling. 'koyama00': the optically thin rotational formula (McKee et al. 1982) and two vibrational terms
+  ! (Koyama & Inutsuka 2000), CO_cooling_koyama_00. 'nlte_table': the net cooling per CO molecule from a table of
+  ! non-LTE escape-probability solves with the CMB (rtz_co_cooling.f90): line trapping over the column
+  ! n_CO dx_SS_H2 (the CO self-shielding column), line width b^2 = b_th^2 + rtz_co_bturb^2
+  ! + (rtz_co_bturb_sigma sigma dx_SS_H2/dx)^2 with sigma the cell's velocity spread (CALIMA's cmp_sigma_turb,
+  ! turned on by rtz_co_bturb_sigma > 0); net heating below T_cmb. rtz_co_table_file is relative to data_dir
+  character(len=16)::rtz_co_cooling_model='koyama00'
+  character(len=256)::rtz_co_table_file='co_cooling/co_rtz_v1.bin'
+  real(dp)::rtz_co_bturb=0d0                          ! [km/s]
+  real(dp)::rtz_co_bturb_sigma=0.3333333333333333d0
   logical::rtz_single_cell_test=.false.
   character(len=256)::rtz_single_cell_test_file=''
   real(dp),dimension(nGroups,1:27,1:27)::signc,sigec,PHrate
