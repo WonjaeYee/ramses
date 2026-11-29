@@ -271,7 +271,7 @@ module rt_parameters
   ! + (rtz_co_bturb_sigma sigma dx_SS_H2/dx)^2 with sigma the cell's velocity spread (CALIMA's cmp_sigma_turb,
   ! turned on by rtz_co_bturb_sigma > 0); net heating below T_cmb. rtz_co_table_file is relative to data_dir
   character(len=16)::rtz_co_cooling_model='koyama00'
-  character(len=256)::rtz_co_table_file='co_cooling/co_rtz_v1.bin'
+  character(len=256)::rtz_co_table_file='co_cooling/co_rtz_v2.bin'
   real(dp)::rtz_co_bturb=0d0                          ! [km/s]
   real(dp)::rtz_co_bturb_sigma=0.3333333333333333d0
   logical::rtz_single_cell_test=.false.

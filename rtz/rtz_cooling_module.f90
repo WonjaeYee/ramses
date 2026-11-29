@@ -164,7 +164,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
    use dust_commons, only: dust_log, dust_log_tdust_solver_print_reset
    use dust_interface, only: rtgroups_reset_warm
 #endif
-   use rtz_co_cooling, only: co_nlte, co_set_redshift
+   use rtz_co_cooling, only: co_nlte
    implicit none
    real(dp):: aexp
    real(dp),dimension(1:nvector):: T2
@@ -261,9 +261,6 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
    vol_loc = dx_loc**ndim
 
    call units(scale_l,scale_t,scale_d,scale_v,scale_nH,scale_T2)
-
-   ! the CO cooling table's slice at this T_cmb ('nlte_table'; rebuilt only when aexp has changed)
-   call co_set_redshift(aexp)
 
    ! if it is not initialized, it can be accumulated for all cells(?)
    loopCodes = 0
@@ -3167,6 +3164,7 @@ SUBROUTINE rtz_run_single_cell_test(filename)
    ! Read a crash dump written by rtz_solve_cooling's loopcnt guard and
    ! replay just that one cell in isolation for diagnosis.
    use photoionization_UVB_module, only: update_UVB
+   use rtz_co_cooling, only: co_update_redshift
    implicit none
    character(len=*), intent(in) :: filename
 
@@ -3244,6 +3242,7 @@ SUBROUTINE rtz_run_single_cell_test(filename)
    ! Restore physics globals to crash-time values before replay
    rt_c_cgs(ilevel_r) = rt_c_cgs_r
    call update_UVB((1.d0/aexp_r) - 1.d0)
+   call co_update_redshift(aexp_r)      ! the CO cooling table's slice at the dump's redshift (cosmological runs)
 
    write(*,*) '*** Crash-time state:'
    write(*,*) '    aexp=', aexp_r, '  dt=', dt_r

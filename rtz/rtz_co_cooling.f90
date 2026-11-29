@@ -19,10 +19,10 @@
 ! b_turb^2 = rtz_co_bturb^2 + (rtz_co_bturb_sigma sigma dx_SS_H2/dx)^2 with sigma the cell's velocity spread
 ! (cmp_sigma_turb, CALIMA builds; rtz_co_bturb_sigma = 1/3 gives Ntil = n_CO/|dv/ds| at the cell scale).
 !
-! Interpolation (validated against the direct solves: p99 ~4% over molecular-cloud and warm high-z gas, z = 0-30;
-! studies/wonjae_bake_eq_20261128/co_cooling_design):
-!   * T_cmb: the working slice, linear in log T_cmb of log Q, rebuilt when aexp changes (co_set_redshift), with
-!     the exact D at that T_cmb. z < 0 (non-cosmological runs with aexp_ini > 1) is taken as z = 0;
+! Interpolation (validated against the direct solves: p99 ~4% over molecular-cloud and warm high-z gas, z = 0-30):
+!   * T_cmb: the working slice, linear in log T_cmb of log Q, with the exact D at that T_cmb; built at the start for
+!     the cooling's aexp and, in cosmological runs, rebuilt once per coarse step (co_update_redshift, amr_step).
+!     z < 0 (non-cosmological runs with aexp > 1) is taken as z = 0;
 !   * (log T, log n_H, log Ntil): multilinear in log Q; f: linear in Q between the two f nodes;
 !   * outside the axes: T held; n_H below the first node Q ~ n_H (sub-critical), above the last held (LTE);
 !     Ntil below the first node held (thin), above the last continued with the last slope (thick).
@@ -30,41 +30,46 @@
 ! Cost: the call at T (co_rate_central) also returns dL/dT analytically (including b_th(T) in Ntil), so
 ! all_cooling's calls at T (1 +- 1e-5) for the semi-implicit dC/dT take L(T_c) + (T - T_c) dL/dT (TIndepHeat).
 !
-! Storage: all slices as real(4), node-shared with shared_tables (node rank 0 reads); the working slice real(8)
-! per rank. The file (data_dir/rtz_co_table_file) is unformatted stream:
-!   character(16) 'RTZ_CO_TABLE_V1 ', int32 nTc, nT, nn, nf, nNt, nmeta, real(8) E1,
-!   real(8) T_cmb(nTc), logT(nT), logn_H(nn), f(nf), logNtil(nNt), character(nmeta) metadata,
-!   real(4) log10 Q(nT, nn, nf, nNt, nTc) (T fastest).
+! Storage (node-shared with shared_tables, like the other RTZ tables: node rank 0 reads and fills, the node's ranks
+! map the same memory):
+!   * the working slice, real(4) (0.66 MB);
+!   * cosmological runs only: the slices from the start's T_cmb down to 2.725 K as int16 (0.33 MB each, <= 7 MB
+!     for z <= 99), which the per-coarse-step rebuild interpolates; non-cosmological runs read the one or two slices
+!     around their T_cmb at the start and keep nothing else.
+! The file (data_dir/rtz_co_table_file, utils/py/rtz/co_cooling/make_co_cooling_table.py) is unformatted stream:
+!   character(16) 'RTZ_CO_TABLE_V2 ', int32 nTc, nT, nn, nf, nNt, nmeta, real(8) E1, qmin, qstep,
+!   real(8) T_cmb(nTc) (ascending), logT(nT), logn_H(nn), f(nf), logNtil(nNt), character(nmeta) metadata,
+!   int16 k(nT, nn, nf, nNt, nTc) (T fastest), log10 Q = qmin + qstep (k + 32768).
 !################################################################
 !################################################################
 module rtz_co_cooling
   use amr_parameters, only: dp
   implicit none
   private
-  public :: init_co_cooling, co_set_redshift, co_rate_central
+  public :: init_co_cooling, co_update_redshift, co_rate_central
   logical, public, protected :: co_nlte = .false.       ! rtz_co_cooling_model = 'nlte_table' is on
 
   real(dp), parameter :: TCMB0 = 2.725d0
   real(dp), parameter :: LN10 = 2.302585092994046d0
   real(dp), parameter :: BTH2_PER_K = 2.d0*1.380649d-16/(28.010d0*1.66053907d-24)/1.d10   ! b_th^2 [km^2 s^-2] per K
 
-  integer :: nTc = 0, nT, nn, nf, nNt
-  real(dp) :: E1, lt0, idlt, ln0, dln, idln, lNt0, dlNt, idlNt
+  integer :: nTc = 0, nT, nn, nf, nNt, nkeep = 0
+  real(dp) :: E1, qmin, qstep, lt0, idlt, ln0, dln, idln, lNt0, dlNt, idlNt
   real(dp), allocatable :: lTc_ax(:), f_ax(:)
-  real(kind=4), pointer, contiguous :: lq_all(:,:,:,:,:) => null()   ! (T, n, f, Ntil, T_cmb), node-shared
-  real(dp), allocatable :: lq(:,:,:,:)                                ! the working slice at the run's T_cmb
-  real(dp) :: aexp_now = -1d0, exp_tcmb = 0d0
+  integer(kind=2), pointer, contiguous :: iq(:,:,:,:,:) => null()    ! cosmological runs: the slices 1..nkeep
+  real(kind=4), pointer, contiguous :: lq(:,:,:,:) => null()          ! the working slice (log10 Q at tcmb_now)
+  real(dp) :: tcmb_now = -1d0, exp_tcmb = 0d0
 
 contains
 
   !----------------------------------------------------------------------------------------------------------
   SUBROUTINE init_co_cooling()
-    ! After the namelists: read the table for 'nlte_table' (node rank 0, or every rank without shared_tables)
-    use amr_commons, only: myid
+    ! After the namelists, on every rank: read the table for 'nlte_table' (node rank 0 with shared_tables, else every
+    ! rank) and build the working slice at the cooling's T_cmb
+    use amr_commons, only: myid, aexp, aexp_ini, cosmo, haardt_madau
     use hydro_parameters, only: data_dir
     use rt_parameters, only: rtz_co_cooling_model, rtz_co_table_file, rtz_co_bturb_sigma, isCO_rtz
-    use node_shared, only: node_reader, node_tables, node_shared_alloc, node_bcast_i, node_bcast_r8, node_publish
-    use iso_c_binding, only: c_f_pointer
+    use node_shared, only: node_reader, node_bcast_i, node_bcast_r8, node_publish
 #ifdef CALIMA
     use dust_commons, only: comp_sigma_turb
 #endif
@@ -72,9 +77,11 @@ contains
     character(len=16) :: magic
     character(len=512) :: fname
     character(len=4096) :: meta
-    integer :: u, ios, ibuf(7), nmeta
+    integer :: u, ios, ibuf(7), nmeta, j, nr
+    integer(kind=8) :: slice_bytes, pos_data
     real(dp), allocatable :: rbuf(:), lt_ax(:), ln_ax(:), lNt_ax(:), tc_ax(:)
-    integer(kind=8) :: ntot
+    integer(kind=2), allocatable :: tmp(:,:,:,:,:)
+    real(dp) :: a_cool, tc
 
     select case (trim(rtz_co_cooling_model))
     case ('koyama00')
@@ -97,50 +104,72 @@ contains
          'CALIMA (cmp_sigma_turb): the line width is b_th and rtz_co_bturb only'
 #endif
 
+    ! header
     fname = trim(data_dir)//'/'//trim(rtz_co_table_file)
     ibuf = 0 ; ios = 0 ; meta = ''
     if (node_reader()) then
        open(newunit=u, file=trim(fname), access='stream', form='unformatted', status='old', action='read', iostat=ios)
        if (ios == 0) read(u, iostat=ios) magic
-       if (ios == 0 .and. magic /= 'RTZ_CO_TABLE_V1 ') ios = -99
+       if (ios == 0 .and. magic /= 'RTZ_CO_TABLE_V2 ') ios = -99
        if (ios == 0) read(u, iostat=ios) ibuf(1:6)
     end if
     ibuf(7) = ios
     call node_bcast_i(ibuf, 7)
     if (ibuf(7) /= 0) then
-       if (myid == 1) write(*,*) 'Error: cannot read the CO cooling table '//trim(fname)//' (made by '// &
-            'utils/py/rtz/co_cooling/make_co_cooling_table.py; it belongs in the RTZ data directory)'
+       if (myid == 1) write(*,*) 'Error: cannot read the CO cooling table '//trim(fname)//' (format RTZ_CO_TABLE_V2, '// &
+            'made by utils/py/rtz/co_cooling/make_co_cooling_table.py; it belongs in the RTZ data directory)'
        call clean_stop
     end if
     nTc = ibuf(1) ; nT = ibuf(2) ; nn = ibuf(3) ; nf = ibuf(4) ; nNt = ibuf(5) ; nmeta = ibuf(6)
-    allocate(rbuf(1 + nTc + nT + nn + nf + nNt))
+    allocate(rbuf(3 + nTc + nT + nn + nf + nNt))
     if (node_reader()) then
        read(u, iostat=ios) rbuf
        if (ios == 0) read(u, iostat=ios) meta(1:min(nmeta, len(meta)))
-       if (ios == 0 .and. nmeta > len(meta)) call skip_bytes(u, nmeta - len(meta), ios)
+       inquire(u, pos=pos_data)
+       pos_data = pos_data + max(nmeta - len(meta), 0)          ! the start of the int16 data
     end if
     call node_bcast_r8(rbuf, size(rbuf))
-    E1 = rbuf(1)
+    E1 = rbuf(1) ; qmin = rbuf(2) ; qstep = rbuf(3)
     allocate(tc_ax(nTc), lt_ax(nT), ln_ax(nn), f_ax(nf), lNt_ax(nNt), lTc_ax(nTc))
-    tc_ax = rbuf(2:1+nTc)
-    lt_ax = rbuf(2+nTc:1+nTc+nT)
-    ln_ax = rbuf(2+nTc+nT:1+nTc+nT+nn)
-    f_ax = rbuf(2+nTc+nT+nn:1+nTc+nT+nn+nf)
-    lNt_ax = rbuf(2+nTc+nT+nn+nf:1+nTc+nT+nn+nf+nNt)
+    j = 3
+    tc_ax = rbuf(j+1:j+nTc) ; j = j + nTc
+    lt_ax = rbuf(j+1:j+nT) ; j = j + nT
+    ln_ax = rbuf(j+1:j+nn) ; j = j + nn
+    f_ax = rbuf(j+1:j+nf) ; j = j + nf
+    lNt_ax = rbuf(j+1:j+nNt)
     lTc_ax = log10(tc_ax)
     call uniform_axis(lt_ax, lt0, idlt, 'log T')
     call uniform_axis(ln_ax, ln0, idln, 'log n_H')
     call uniform_axis(lNt_ax, lNt0, idlNt, 'log Ntil')
     dln = 1d0/idln ; dlNt = 1d0/idlNt
+    slice_bytes = 2_8*nT*nn*nf*nNt
 
-    ntot = int(nT,8)*nn*nf*nNt*nTc
-    if (node_tables()) then
-       call c_f_pointer(node_shared_alloc(4_8*ntot), lq_all, (/nT, nn, nf, nNt, nTc/))
-    else
-       allocate(lq_all(nT, nn, nf, nNt, nTc))
+    ! the T_cmb of the cooling's aexp (cooling_fine: aexp_ini when it selects the UVB redshift of a
+    ! non-cosmological run)
+    a_cool = aexp
+    if (.not. cosmo .and. haardt_madau .and. aexp_ini <= 1.) a_cool = aexp_ini
+    tc = tcmb_of(a_cool)
+
+    ! the slices to read: cosmological runs keep 1..nkeep (T_cmb ascends: up to the first at or above the start's),
+    ! non-cosmological runs only the one or two around their T_cmb, for the working slice
+    j = bracket(tc)
+    if (cosmo) then
+       nkeep = min(j + 1, nTc)
+       call alloc_i2_5(iq, nT, nn, nf, nNt, nkeep)
     end if
+    call alloc_r4_4(lq, nT, nn, nf, nNt)
+    ios = 0
     if (node_reader()) then
-       read(u, iostat=ios) lq_all
+       if (cosmo) then
+          read(u, pos=pos_data, iostat=ios) iq
+          if (ios == 0) call build_slice(iq, 1, tc)
+       else
+          nr = min(2, nTc - j + 1)
+          allocate(tmp(nT, nn, nf, nNt, nr))
+          read(u, pos=pos_data + (j - 1)*slice_bytes, iostat=ios) tmp
+          if (ios == 0) call build_slice(tmp, j, tc)
+          deallocate(tmp)
+       end if
        close(u)
     end if
     ibuf(1) = ios
@@ -150,25 +179,88 @@ contains
        call clean_stop
     end if
     call node_publish()
-    allocate(lq(nT, nn, nf, nNt))
+    call set_tcmb(tc)
     if (myid == 1) then
        write(*,'(A)') ' CO cooling: non-LTE table '//trim(fname)
        write(*,'(A,I0,A,F7.2,A,F7.2,A,I0,A,I0,A,I0,A,I0,A)') '   ', nTc, ' T_cmb slices (', tc_ax(1), '-', &
             tc_ax(nTc), ' K), ', nT, ' T x ', nn, ' n_H x ', nf, ' f x ', nNt, ' Ntil'
+       write(*,'(A,F7.3,A,I0,A,F6.2,A)') '   T_cmb now ', tc, ' K; slices kept ', nkeep, ' (', &
+            (nkeep*slice_bytes + 2*slice_bytes)/1d6, ' MB with the working slice, per node with shared_tables)'
        if (nmeta > 0) write(*,'(A)') '   '//trim(meta(1:min(nmeta, 300)))
     end if
   END SUBROUTINE init_co_cooling
 
-  subroutine skip_bytes(u, n, ios)
-    integer, intent(in) :: u, n
-    integer, intent(out) :: ios
-    character(len=1) :: c
-    integer :: i
-    do i = 1, n
-       read(u, iostat=ios) c
-       if (ios /= 0) return
+  pure function tcmb_of(a) result(tc)
+    ! T_cmb [K] at the expansion factor a; a > 1 (z < 0: non-cosmological runs with aexp > 1) is taken as z = 0
+    real(dp), intent(in) :: a
+    real(dp) :: tc
+    tc = TCMB0/min(a, 1d0)
+  end function tcmb_of
+
+  integer function bracket(tc)
+    ! the slice j with log T_cmb(j) <= log tc < log T_cmb(j+1) (1 below the first, nTc - 1 above the last)
+    real(dp), intent(in) :: tc
+    real(dp) :: x
+    x = log10(tc)
+    bracket = 1
+    do while (bracket < nTc - 1 .and. lTc_ax(min(bracket + 1, nTc)) <= x)
+       bracket = bracket + 1
     end do
-  end subroutine skip_bytes
+    if (nTc == 1) bracket = 1
+  end function bracket
+
+  subroutine build_slice(src, j0, tc)
+    ! lq = log10 Q at tc, linear in log T_cmb between the bracketing slices of src (whose first slice is the
+    ! table's j0); held beyond the table's first and last slices
+    integer(kind=2), intent(in) :: src(:,:,:,:,:)
+    integer, intent(in) :: j0
+    real(dp), intent(in) :: tc
+    integer :: j, ja, jb
+    real(dp) :: x, w
+    x = log10(tc)
+    j = bracket(tc)
+    if (nTc == 1 .or. x <= lTc_ax(1)) then
+       w = 0d0
+    else if (x >= lTc_ax(nTc)) then
+       w = 1d0
+    else
+       w = (x - lTc_ax(j))/(lTc_ax(j+1) - lTc_ax(j))
+    end if
+    ja = j - j0 + 1
+    jb = min(ja + 1, size(src, 5))
+    lq = real(qmin + qstep*((1d0 - w)*(real(src(:,:,:,:,ja), dp) + 32768d0) &
+                          + w*(real(src(:,:,:,:,jb), dp) + 32768d0)), kind=4)
+  end subroutine build_slice
+
+  subroutine set_tcmb(tc)
+    real(dp), intent(in) :: tc
+    tcmb_now = tc
+    exp_tcmb = exp(-E1/min(max(tc, 10d0**lTc_ax(1)), 10d0**lTc_ax(nTc)))
+  end subroutine set_tcmb
+
+  subroutine alloc_r4_4(a, n1, n2, n3, n4)
+    use node_shared, only: node_tables, node_shared_alloc
+    use iso_c_binding, only: c_f_pointer
+    real(kind=4), pointer, contiguous :: a(:,:,:,:)
+    integer, intent(in) :: n1, n2, n3, n4
+    if (node_tables()) then
+       call c_f_pointer(node_shared_alloc(4_8*n1*n2*n3*n4), a, (/n1, n2, n3, n4/))
+    else
+       allocate(a(n1, n2, n3, n4))
+    end if
+  end subroutine alloc_r4_4
+
+  subroutine alloc_i2_5(a, n1, n2, n3, n4, n5)
+    use node_shared, only: node_tables, node_shared_alloc
+    use iso_c_binding, only: c_f_pointer
+    integer(kind=2), pointer, contiguous :: a(:,:,:,:,:)
+    integer, intent(in) :: n1, n2, n3, n4, n5
+    if (node_tables()) then
+       call c_f_pointer(node_shared_alloc(2_8*n1*n2*n3*n4*n5), a, (/n1, n2, n3, n4, n5/))
+    else
+       allocate(a(n1, n2, n3, n4, n5))
+    end if
+  end subroutine alloc_i2_5
 
   subroutine uniform_axis(ax, x0, idx, name)
     use amr_commons, only: myid
@@ -187,34 +279,28 @@ contains
   end subroutine uniform_axis
 
   !----------------------------------------------------------------------------------------------------------
-  SUBROUTINE co_set_redshift(aexp)
-    ! The working slice at T_cmb = 2.725/aexp K (at least 2.725 K), when aexp has changed: linear in log T_cmb
-    ! of log Q between the two bracketing slices (held beyond the first and the last)
+  SUBROUTINE co_update_redshift(a)
+    ! Cosmological runs, once per coarse step (amr_step, at levelmin), on every rank: the working slice at
+    ! T_cmb(a) when it has moved by more than 1e-6. Collective on the node with shared_tables: a barrier first, so
+    ! that no rank still reads the old slice, then node rank 0 rebuilds it and publishes
+    use node_shared, only: node_reader, node_tables, node_comm, node_publish
+    use mpi_mod
     implicit none
-    real(dp), intent(in) :: aexp
-    real(dp) :: tcmb, x, w
-    integer :: j
-    if (.not. co_nlte) return
-    if (aexp == aexp_now) return
-    tcmb = TCMB0/aexp
-    if (aexp > 1d0) tcmb = TCMB0
-    x = log10(tcmb)
-    if (nTc == 1 .or. x <= lTc_ax(1)) then
-       lq = real(lq_all(:,:,:,:,1), dp)
-    else if (x >= lTc_ax(nTc)) then
-       lq = real(lq_all(:,:,:,:,nTc), dp)
-    else
-       j = 1
-       do while (lTc_ax(j+1) < x)
-          j = j + 1
-       end do
-       w = (x - lTc_ax(j))/(lTc_ax(j+1) - lTc_ax(j))
-       lq = (1d0 - w)*real(lq_all(:,:,:,:,j), dp) + w*real(lq_all(:,:,:,:,j+1), dp)
-    end if
-    tcmb = 10d0**min(max(x, lTc_ax(1)), lTc_ax(nTc))
-    exp_tcmb = exp(-E1/tcmb)
-    aexp_now = aexp
-  END SUBROUTINE co_set_redshift
+    real(dp), intent(in) :: a
+    real(dp) :: tc
+#ifndef WITHOUTMPI
+    integer :: ierr
+#endif
+    if (.not. co_nlte .or. nkeep == 0) return
+    tc = tcmb_of(a)
+    if (abs(tc/tcmb_now - 1d0) < 1d-6) return
+#ifndef WITHOUTMPI
+    if (node_tables()) call MPI_BARRIER(node_comm, ierr)
+#endif
+    if (node_reader()) call build_slice(iq, 1, tc)
+    call node_publish()
+    call set_tcmb(tc)
+  END SUBROUTINE co_update_redshift
 
   pure subroutine upos(x, x0, idx, n, i, w, ext)
     ! index and weight on a uniform axis; ext = the distance beyond its ends in nodes (negative below)

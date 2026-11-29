@@ -19,14 +19,16 @@ Build: ~6 s per T_cmb slice on 8 cores (numba threads: NUMBA_NUM_THREADS).
 Needs the pop2_transition project (poptrans, its CO data) and pyCALIMA: POPTRANS_DIR, PYCALIMA_SRC (co_ref.py).
 The header records the SHA-256 of poptrans/lines.py and of the CO data files, since poptrans has no version tag.
 
-Output (RTZ data directory, co_cooling/co_rtz_v1.bin): unformatted stream, native (little-endian) byte order:
-  char[16] 'RTZ_CO_TABLE_V1 ', int32 nTc, nT, nn, nf, nNt, nmeta, float64 E1,
-  float64 T_cmb[nTc], logT[nT], logn_H[nn], f[nf], logNtil[nNt], char[nmeta] metadata (JSON),
-  float32 log10 Q[nTc][nNt][nf][nn][nT] (C order, i.e. Fortran (nT, nn, nf, nNt, nTc): T fastest).
+Output (RTZ data directory, co_cooling/co_rtz_v2.bin): unformatted stream, little-endian:
+  char[16] 'RTZ_CO_TABLE_V2 ', int32 nTc, nT, nn, nf, nNt, nmeta, float64 E1, qmin, qstep,
+  float64 T_cmb[nTc] (ascending), logT[nT], logn_H[nn], f[nf], logNtil[nNt], char[nmeta] metadata (JSON),
+  int16 k[nTc][nNt][nf][nn][nT] (C order, i.e. Fortran (nT, nn, nf, nNt, nTc): T fastest),
+  log10 Q = qmin + qstep (k + 32768), qstep = (max - min of log10 Q) / 65535 (~3e-4 dex: < 0.04% in Q, against the
+  table's ~4% p99). A slice is 2 nT nn nf nNt bytes (0.33 MB); the reader takes only the slices a run needs.
 
 Usage:
-  python make_co_cooling_table.py --out co_rtz_v1.bin                  build (default axes) and write
-  python make_co_cooling_table.py --out co_rtz_v1.bin --npz built.npz  write from a table built before (npz with
+  python make_co_cooling_table.py --out co_rtz_v2.bin                  build (default axes) and write
+  python make_co_cooling_table.py --out co_rtz_v2.bin --npz built.npz  write from a table built before (npz with
                                                                          logq (tcmb, T, n, f, N), tcmb, lt, ln, f, lnt)
 """
 from __future__ import annotations
@@ -39,7 +41,7 @@ from pathlib import Path
 
 import numpy as np
 
-MAGIC = b"RTZ_CO_TABLE_V1 "
+MAGIC = b"RTZ_CO_TABLE_V2 "
 TCMB0 = 2.725
 AX_LT = np.round(np.arange(0.0, 3.70001, 0.1), 6)
 AX_LN = np.round(np.arange(-2.0, 12.0001, 0.5), 6)
@@ -83,17 +85,27 @@ def sources_digest():
     return out
 
 
+def quantize(logq):
+    """(qmin, qstep, int16 k) with log10 Q = qmin + qstep (k + 32768)."""
+    qmin, qmax = float(np.min(logq)), float(np.max(logq))
+    qstep = (qmax - qmin) / 65535.0
+    k = np.rint((logq - qmin) / qstep) - 32768.0
+    return qmin, qstep, np.clip(k, -32768, 32767).astype("<i2")
+
+
 def write_table(path, tcmb, lt, ln, fax, lnt, logq, E1, meta):
-    """logq: (tcmb, T, n, f, N)."""
+    """logq: (tcmb, T, n, f, N), tcmb ascending."""
+    assert np.all(np.diff(tcmb) > 0), "T_cmb must ascend"
+    qmin, qstep, k = quantize(logq)
     meta_b = json.dumps(meta, sort_keys=True).encode()
     with open(path, "wb") as fh:
         fh.write(MAGIC)
         np.array([len(tcmb), len(lt), len(ln), len(fax), len(lnt), len(meta_b)], dtype="<i4").tofile(fh)
-        np.array([E1], dtype="<f8").tofile(fh)
+        np.array([E1, qmin, qstep], dtype="<f8").tofile(fh)
         for ax in (tcmb, lt, ln, fax, lnt):
             np.asarray(ax, dtype="<f8").tofile(fh)
         fh.write(meta_b)
-        np.ascontiguousarray(np.transpose(logq, (0, 4, 3, 2, 1)), dtype="<f4").tofile(fh)
+        np.ascontiguousarray(np.transpose(k, (0, 4, 3, 2, 1))).tofile(fh)
 
 
 def read_table(path):
@@ -101,10 +113,11 @@ def read_table(path):
     with open(path, "rb") as fh:
         assert fh.read(16) == MAGIC, "not an RTZ CO table"
         nTc, nT, nn, nf, nNt, nmeta = np.fromfile(fh, "<i4", 6)
-        E1 = float(np.fromfile(fh, "<f8", 1)[0])
+        E1, qmin, qstep = (float(x) for x in np.fromfile(fh, "<f8", 3))
         axes = [np.fromfile(fh, "<f8", k) for k in (nTc, nT, nn, nf, nNt)]
         meta = json.loads(fh.read(nmeta).decode())
-        lq = np.fromfile(fh, "<f4", nTc * nT * nn * nf * nNt).reshape(nTc, nNt, nf, nn, nT)
+        k = np.fromfile(fh, "<i2", nTc * nT * nn * nf * nNt).reshape(nTc, nNt, nf, nn, nT)
+        lq = qmin + qstep * (k.astype(float) + 32768.0)
     return (*axes, np.transpose(lq, (0, 4, 3, 2, 1)), E1, meta)
 
 
@@ -142,7 +155,7 @@ def main():
     back = read_table(a.out)
     err = np.max(np.abs(back[5] - logq))
     print(f"wrote {a.out}: {len(tcmb)} T_cmb ({tcmb[0]:.3f}-{tcmb[-1]:.3f} K) x {logq[0].size} nodes, "
-          f"{Path(a.out).stat().st_size / 1e6:.1f} MB; float32 round trip max |d log Q| = {err:.2e}")
+          f"{Path(a.out).stat().st_size / 1e6:.1f} MB; int16 round trip max |d log10 Q| = {err:.2e}")
 
 
 if __name__ == "__main__":
