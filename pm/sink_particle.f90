@@ -788,7 +788,11 @@ subroutine grow_sink(ilevel,on_creation)
      if (msink(isink)>0.)then ! if msink=0 then there was no accretion and thus no shift
 
         ! Update mass from accretion
+#ifdef INDIVIDUAL_SINK_STARS
+        msink_actual(isink)=msink_actual(isink)+msink_all(isink)
+#else
         msink(isink)=msink(isink)+msink_all(isink)
+#endif
         msmbh(isink)=msmbh(isink)+msmbh_all(isink)
         dmfsink(isink)=dmfsink(isink)+dmfsink_all(isink)
 
@@ -932,7 +936,7 @@ subroutine grow_sink(ilevel,on_creation)
         end if
 
         ! Check if we are on the main-sequence
-        if (msink(isink).ge.msink_actual(isink)) then
+        if (msink_actual(isink).ge.msink(isink)) then
 
            ! If the star is pre main-sequence put it on the main sequence
            if (ABS(evolution_flag(isink)).eq.1) then
@@ -956,7 +960,7 @@ subroutine grow_sink(ilevel,on_creation)
 
               ! Now need to reset msink_actual because we probably overshot the mass by a small amount
               ! This will allow us to compute stellar evolution more accurately
-              msink_actual(isink) = msink(isink)
+              msink(isink) = msink_actual(isink)
            end if
         end if
 
@@ -1843,9 +1847,9 @@ subroutine compute_accretion_rate(write_sinks)
 #ifdef INDIVIDUAL_SINK_STARS
      ! Limit accretion rate so what we don't overshoot the mass by too much
      ! This only matters in the case of strong accretion
-     if (msink(isink) + dMsink_overdt(isink) * dtnew(levelmax_current) .gt. msink_actual(isink)) then
+     if (msink_actual(isink) + dMsink_overdt(isink) * dtnew(levelmax_current) .gt. msink(isink)) then
         ! Small factor needed in the denominator so we overshoot by a little
-        dMsink_overdt(isink) = (msink_actual(isink) - msink(isink)) / (0.99d0 * dtnew(levelmax_current)) 
+        dMsink_overdt(isink) = (msink(isink) - msink_actual(isink)) / (0.99d0 * dtnew(levelmax_current)) 
      end if
 #endif
 
@@ -2405,7 +2409,11 @@ subroutine make_sink_from_clump(ilevel)
 #endif
   do isink=1,nsink
      if(oksink_all(isink)==1)then
+#ifdef INDIVIDUAL_SINK_STARS
+        msink_actual(isink)=msink_all(isink)
+#else
         msink(isink)=msink_all(isink)
+#endif
         msmbh(isink)=msmbh_all(isink)
         dmfsink(isink)=dmfsink_all(isink)
         xsink(isink,1:ndim)=xsink_all(isink,1:ndim)
@@ -2426,15 +2434,15 @@ subroutine make_sink_from_clump(ilevel)
 
         ! Use the metallicity to draw a final mass from the IMF
         if (star_met.lt.z_crit_pop3) then ! Pop III case
-           msink_actual(isink) = sample_IMF_pop3(isink) * M_sun / (scale_d*scale_l**ndim)
+           msink(isink) = sample_IMF_pop3(isink) * M_sun / (scale_d*scale_l**ndim)
         else ! Pop II case
            ! If we return a negative number, than we set the sink mass to the group mass and the particle is degenerate
-           msink_actual(isink) = sample_IMF_pop2(imf_m0,imf_m1,imf_m2,imf_a1,imf_a2,group_mass,lp_mass,isink) * M_sun / (scale_d*scale_l**ndim)
-           if (msink_actual(isink).lt.0.d0) then
+           msink(isink) = sample_IMF_pop2(imf_m0,imf_m1,imf_m2,imf_a1,imf_a2,group_mass,lp_mass,isink) * M_sun / (scale_d*scale_l**ndim)
+           if (msink(isink).lt.0.d0) then
               ! Flag the particles as degenerate
               evolution_flag(isink) = -1
               ! Set the sink mass to the lp_mass
-              msink_actual(isink) = lp_mass * M_sun / (scale_d*scale_l**ndim)
+              msink(isink) = lp_mass * M_sun / (scale_d*scale_l**ndim)
            end if
 
         end if
@@ -3852,6 +3860,9 @@ subroutine synchronize_sink_info
   call MPI_BCAST(idsink,     nsinkmax, MPI_INTEGER,          0, MPI_COMM_WORLD, info)
   call MPI_BCAST(tsink,      nsinkmax, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, info)
   call MPI_BCAST(new_born,   nsinkmax, MPI_LOGICAL,          0, MPI_COMM_WORLD, info)
+#ifdef INDIVIDUAL_SINK_STARS
+  call MPI_BCAST(msink_actual, nsinkmax, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, info)
+#endif
 
 end subroutine synchronize_sink_info
 #endif
