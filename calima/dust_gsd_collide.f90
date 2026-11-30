@@ -97,6 +97,7 @@ contains
         logical, intent(out) :: ok
         integer :: nb, nz, k
         real(dp) :: t, h, tiny, err, fac, oN2, sz, sN
+        logical :: have0
         real(dp), dimension(0:GSD_NBMAX+1) :: z, z1, z2, th, scale_z
         real(dp), dimension(0:GSD_NBMAX-1) :: Nc, N1, N2, N2h, M1, M2h, L0, L1, Lm, scale_N
         real(dp), dimension(0:GSD_NBMAX+1,0:GSD_NBMAX-1) :: F0, F1, Fm
@@ -112,6 +113,7 @@ contains
         z(nb) = 0d0; z(nb+1) = 0d0
         t = 0d0
         h = dt
+        have0 = .false.
         do while (t < dt * (1d0 - 1d-12))
             if (nsteps >= GSD_COLL_MAXSTEPS) then
                 ok = .false.
@@ -119,7 +121,9 @@ contains
             end if
             h = min(h, dt - t)
             tiny = 1d-30 * max(sum(Nc(0:nb-1)), 1d-300)
-            call gsd_coll_terms(ch, Nc(0:nb-1), z(0:nb-1), keep_small, alpha_f, dt, F0, L0, H0)
+            ! the old state's terms (kept from a rejected attempt: the state has not changed)
+            if (.not. have0) call gsd_coll_terms(ch, Nc(0:nb-1), z(0:nb-1), keep_small, alpha_f, dt, F0, L0, H0)
+            have0 = .true.
             if (.not. (any(F0(0:nz-1,0:nb-1) /= 0d0) .or. any(L0(0:nb-1) /= 0d0))) exit
             ! stage 1 (first order): the rates at the old state
             call patankar(nz, nb, z, z, F0, h, z1)
@@ -169,6 +173,7 @@ contains
                 z(0:nb-1) = M2h(0:nb-1)
                 z(nb:nb+1) = z2(nb:nb+1)
                 oN = oN + oN2
+                have0 = .false.
             end if
             fac = 0.9d0 * sqrt(errmax / max(err, 1d-300))
             h = h * min(5d0, max(0.2d0, fac))
@@ -204,6 +209,7 @@ contains
         real(dp), dimension(2) :: geo_m, geo_a
         real(dp) :: pi, eM, eN, mfac, fac, r, thrN, thrM, mp, mq, fp, fq, mr, hw, mfr
         real(dp) :: m_own, w_own, l_own, m_oth, w_oth, l_oth, s_own, s_oth, lop, loq, acc
+        real(dp) :: lo_last, Llo_last, PloM_last, PloN_last
         integer :: nb, np, p, q, i, ia, j, jb, c, nc, kk, st, ncount, ii, jj
         integer :: jl
         nb = ch%nb
@@ -232,6 +238,7 @@ contains
             GM(kk) = ch%a_e(kk)**eM
             GN(kk) = ch%a_e(kk)**eN
         end do
+        lo_last = -1d0; Llo_last = 0d0; PloM_last = 0d0; PloN_last = 0d0
         geo_m(1) = log(ch%m_e(0)); geo_m(2) = 1d0 / log(ch%m_e(1) / ch%m_e(0))
         geo_a(1) = log(ch%a_e(0)); geo_a(2) = 1d0 / log(ch%a_e(1) / ch%a_e(0))
         ! pass 1: every pair's channel rates
@@ -427,9 +434,15 @@ contains
                 end if
                 return
             end if
-            Llo = log(lo)
-            PloM = exp(eM * Llo)
-            PloN = exp(eN * Llo)
+            if (lo /= lo_last) then
+                lo_last = lo
+                Llo_last = log(lo)
+                PloM_last = exp(eM * Llo_last)
+                PloN_last = exp(eN * Llo_last)
+            end if
+            Llo = Llo_last
+            PloM = PloM_last
+            PloN = PloN_last
             Lhi = log(hi)
             PhiM = exp(eM * Lhi)
             PhiN = exp(eN * Lhi)
