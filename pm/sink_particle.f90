@@ -860,7 +860,7 @@ subroutine grow_sink(ilevel,on_creation)
                  star_met = (10.d0**(star_met - 8.69d0)) * 0.02d0
 
                  ! Now get the mass loss for normal SN
-                 if (msink_actual(isink).ge.8.d0) then 
+                 if (msink_actual(isink)*scale_m/M_sun.ge.8.d0) then 
                     counter = 0
                     do iElement = 1,27
                        if (elements(iElement)%atomic_number .gt. 0) then
@@ -900,7 +900,7 @@ subroutine grow_sink(ilevel,on_creation)
 
         ! Check if there has been a SNIa
         ! ?? star_met could have been changed?
-        if (star_met.ge.z_crit_pop3 .and. msink_actual(isink).ge.MAX(group_mass,3.d0) .and. msink_actual(isink).lt.8.d0 .and. evolution_flag(isink).eq.2) then 
+        if (star_met.ge.z_crit_pop3 .and. msink_actual(isink)*scale_m/M_sun.ge.MAX(group_mass,3.d0) .and. msink_actual(isink)*scale_m/M_sun.lt.8.d0 .and. evolution_flag(isink).eq.2) then 
 
            ! Get the age of the star
            star_age_Myr = getStarAgeMyr(main_sequence_time(isink))
@@ -1390,7 +1390,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                        is_sn = .true.
 
                        ! Get the energy of the SN
-                       sn_e = get_popIII_sn_energy(msink_actual(isink),isink)
+                       sn_e = get_popIII_sn_energy(msink_actual(isink)*scale_m/M_sun,isink)
 
                        ! Is this a hypernova
                        ! ?? inconsistent with the method in `grow_sink`?
@@ -1434,7 +1434,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                        star_met = (10.d0**(star_met - 8.69d0)) * 0.02d0
 
                        ! We only explode stars with mass > 8 Msol
-                       if (msink_actual(isink).ge.8.d0) then 
+                       if (msink_actual(isink)*scale_m/M_sun.ge.8.d0) then 
 
                           ! Trigger a SN
                           is_sn = .true.
@@ -1485,7 +1485,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
 
               ! SNIa case (typically between 3.0 and 8.0 Msol but we don't let grouped particles explode)
               ! Only for Pop II stars, in a given mass range that have already evolved off the main sequence
-              if (star_met.ge.z_crit_pop3 .and. msink_actual(isink).ge.MAX(group_mass,3.d0) .and. msink_actual(isink).lt.8.d0 .and. evolution_flag(isink).eq.2) then 
+              if (star_met.ge.z_crit_pop3 .and. msink_actual(isink)*scale_m/M_sun.ge.MAX(group_mass,3.d0) .and. msink_actual(isink)*scale_m/M_sun.lt.8.d0 .and. evolution_flag(isink).eq.2) then 
 
                  ! Get the age of the star
                  star_age_Myr = getStarAgeMyr(main_sequence_time(isink))
