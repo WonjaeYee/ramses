@@ -13,12 +13,15 @@
 !   GSD_EPS times the bin's; the chain's ends count as empty) is a front: a truncated power law with the
 !   neighbour's exponent, on [1, u_c] or [u_c, u_R], blended with the PL2M base by the front weight.
 ! - 'pl2m': one power law over the bin, its exponent fixed by M/N (EA's base).
-! The exponent comes from the exact solve of the mean mass (Illinois, |dbeta| < 1e-10), not from the
-! drift's beta table (dust_gsd_closure): the mirror's cell operators solve it exactly.
+! The exponent comes from the exact solve of the mean mass (to the mirror's exits, |f| < 1e-15 r or
+! |dbeta| < 1e-10), not from the drift's beta table (dust_gsd_closure): the mirror's cell operators solve
+! it exactly.
 !
 ! Mirror: pyCALIMA gsd.closures (pieces, _ea_nb, _solve_cut, _ip, _mom, _amplitudes) and gsd.pl2m
 ! (BinProfile; _kernels.solve_beta). The arithmetic follows the mirror's operation by operation; pi is
-! acos(-1), not constants.f90's 8-digit value.
+! acos(-1), not constants.f90's 8-digit value. The two root solves (solve_beta, solve_cut) reach the
+! mirror's exits by safeguarded Newton steps where the mirror iterates Illinois (2026-11-29, the cost of
+! process 4): the roots agree to those exits, not bit for bit.
 !
 ! gsd_nodes queries the same pieces for the collision operator (dust_gsd_collide): two nodes per bin, each
 ! with half the bin's number, the lower at the mean mass of the lower half (the mirror's collisions.bin_nodes,
@@ -365,7 +368,7 @@ contains
             r_hi = mean_ratio(bm, le)
             delta(i) = filled .and. (ratio <= r_lo .or. ratio >= r_hi)
             u_delta(i) = min(max(ratio, 1d0), eta)**(1d0/3d0)
-            lam(i) = 3d0 * solve_beta(ratio, le, bm, r_lo, r_hi) + 2d0
+            lam(i) = 3d0 * solve_beta(ratio, le, eta, bm, r_lo, r_hi) + 2d0
             A(i) = 0d0
             if (filled .and. .not. delta(i)) then
                 p = lam(i) + 1d0
@@ -390,12 +393,15 @@ contains
         end if
     end function mean_ratio
 
-    ! the exponent beta whose mean mass ratio is ratio (Illinois on the monotone mean_ratio; the
-    ! mirror's _kernels.solve_beta, to |dbeta| < 1e-10)
-    real(dp) function solve_beta(ratio, le, bm, r_lo, r_hi)
-        real(dp), intent(in) :: ratio, le, bm, r_lo, r_hi
-        real(dp) :: r, a, b, fa, fb, c, fc
-        integer :: it, side
+    ! the exponent beta whose mean mass ratio is ratio (eta = e^le): the mirror's _kernels.solve_beta exits
+    ! (|f| < 1e-15 r, or the bracket below 1e-10), reached by Newton steps on the monotone mean_ratio
+    ! instead of Illinois (5 evaluations per solve instead of 13-16; the roots agree to the exits). The start
+    ! eta/(eta - r) - 1/(r - 1) - 2 is exact at both edges and at the bin's centre; a step that leaves the
+    ! bracket, or has no usable slope, bisects it.
+    real(dp) function solve_beta(ratio, le, eta, bm, r_lo, r_hi)
+        real(dp), intent(in) :: ratio, le, eta, bm, r_lo, r_hi
+        real(dp) :: r, a, b, fa, fb, c, fc, R_c, dl, cn
+        integer :: it
         r = min(max(ratio, r_lo), r_hi)
         a = -bm; b = bm
         fa = r_lo - r; fb = r_hi - r
@@ -407,25 +413,43 @@ contains
             solve_beta = b
             return
         end if
-        side = 0
-        c = 0d0
+        c = eta / (eta - r) - 1d0 / (r - 1d0) - 2d0
+        if (.not. (c > a .and. c < b)) c = 0.5d0 * (a + b)
         do it = 1, 4 * GSD_BETA_NITER
-            c = (a * fb - b * fa) / (fb - fa)
-            fc = mean_ratio(c, le) - r
+            call ratio_dlog(c, le, R_c, dl)
+            fc = R_c - r
             if (fc == 0d0 .or. b - a < 1d-10) exit
             if (fc > 0d0) then
-                b = c; fb = fc
-                if (side == -1) fa = fa * 0.5d0
-                side = -1
+                b = c
             else
-                a = c; fa = fc
-                if (side == 1) fb = fb * 0.5d0
-                side = 1
+                a = c
             end if
             if (abs(fc) < 1d-15 * r) exit
+            cn = a - 1d0
+            if (dl > 0d0 .and. dl < huge(dl)) cn = c - fc / (R_c * dl)
+            if (.not. (cn > a .and. cn < b)) cn = 0.5d0 * (a + b)
+            c = cn
         end do
         solve_beta = c
     end function solve_beta
+
+    ! mean_ratio(b, le) (its general branch's arithmetic) and its log-derivative, from the same expm1
+    ! (E_k = expm1((b+k) le)): d ln(ratio)/db = 1/((b+1)(b+2)) + le (1/E2 - 1/E1); dl = 0 (no slope) next
+    ! to b = -1, -2
+    subroutine ratio_dlog(b, le, R_b, dl)
+        real(dp), intent(in) :: b, le
+        real(dp), intent(out) :: R_b, dl
+        real(dp) :: E1, E2
+        if (abs(b + 1d0) < 1d-6 .or. abs(b + 2d0) < 1d-6) then
+            R_b = mean_ratio(b, le)
+            dl = 0d0
+            return
+        end if
+        E1 = expm1((b + 1d0) * le)
+        E2 = expm1((b + 2d0) * le)
+        R_b = (b + 1d0) / (b + 2d0) * E2 / E1
+        dl = 1d0 / ((b + 1d0) * (b + 2d0)) + le * (1d0 / E2 - 1d0 / E1)
+    end subroutine ratio_dlog
 
     !------------------------------------------------------------
     ! The edge-aware pieces (the mirror's _ea_nb, ea: the neighbour's exponent): N, the clipped mean mass
@@ -507,13 +531,15 @@ contains
         end do
     end subroutine ea_pieces
 
-    ! the support cut u_c of u^lam with <u^3> = r: right, [1, u_c]; else [u_c, uR] (Illinois in the
-    ! log width; the mirror's _solve_cut)
+    ! the support cut u_c of u^lam with <u^3> = r: right, [1, u_c]; else [u_c, uR], solved in the log width
+    ! L: the mirror's _solve_cut exits (|f| < 1e-15 r, or the bracket below 1e-15 L_max), reached by Newton
+    ! steps from Illinois's first point (4-6 evaluations instead of 6-10); a step that leaves the bracket, or
+    ! has no usable slope, bisects it
     real(dp) function solve_cut(r, lam, uR, right)
         real(dp), intent(in) :: r, lam, uR
         logical, intent(in) :: right
-        real(dp) :: Lmax, a, b, fa, fb, c, fc
-        integer :: it, side
+        real(dp) :: Lmax, a, b, fa, fb, c, fc, d, cn
+        integer :: it
         Lmax = log(uR)
         a = 0d0; b = Lmax
         fa = cut_f(a, r, lam, uR, right)
@@ -526,21 +552,19 @@ contains
             solve_cut = merge(uR, 1d0, right)
             return
         end if
-        side = 0
-        c = a
+        c = (a * fb - b * fa) / (fb - fa)
         do it = 1, 200
-            c = (a * fb - b * fa) / (fb - fa)
-            fc = cut_f(c, r, lam, uR, right)
+            call cut_fd(c, r, lam, uR, right, fc, d)
             if (fc == 0d0 .or. b - a < 1d-15 * Lmax .or. abs(fc) < 1d-15 * r) exit
             if (fc > 0d0) then
-                b = c; fb = fc
-                if (side == -1) fa = fa * 0.5d0
-                side = -1
+                b = c
             else
-                a = c; fa = fc
-                if (side == 1) fb = fb * 0.5d0
-                side = 1
+                a = c
             end if
+            cn = a - 1d0
+            if (d > 0d0 .and. d < huge(d)) cn = c - fc / d
+            if (.not. (cn > a .and. cn < b)) cn = 0.5d0 * (a + b)
+            c = cn
         end do
         if (right) then
             solve_cut = exp(c)
@@ -559,6 +583,39 @@ contains
         end if
     end function cut_f
 
+    ! cut_f (gsd_mom's and lphi's arithmetic) and its derivative in L: <u^3> on a support of log
+    ! width L' has d ln<u^3>/dL' = (p+3) h((p+3) L') - p h(p L'), h = lphi' from lphi's own expm1, and the
+    ! left support's u1^3 = (uR e^-L)^3 adds -3
+    subroutine cut_fd(L, r, lam, uR, right, f, d)
+        real(dp), intent(in) :: L, r, lam, uR
+        logical, intent(in) :: right
+        real(dp), intent(out) :: f, d
+        real(dp) :: u1, u2, Lp, p, m, l1, h1, l2, h2
+        if (right) then
+            u1 = 1d0; u2 = exp(L)
+        else
+            u1 = uR * exp(-L); u2 = uR
+        end if
+        if (u2 <= u1 * (1d0 + 1d-14)) then
+            m = u1**3d0
+            d = 0d0
+        else
+            Lp = log(u2 / u1)
+            p = lam + 1d0
+            call lphi_h((p + 3d0) * Lp, l1, h1)
+            call lphi_h(p * Lp, l2, h2)
+            m = u1**3d0 * exp(l1 - l2)
+            d = m * ((p + 3d0) * h1 - p * h2)
+            if (.not. right) d = d - 3d0 * m
+        end if
+        if (right) then
+            f = m - r
+        else
+            f = r - m
+            d = -d
+        end if
+    end subroutine cut_fd
+
     ! log(expm1(z)/z), stable for any z
     real(dp) function lphi(z)
         real(dp), intent(in) :: z
@@ -570,6 +627,26 @@ contains
             lphi = log(-expm1(z)) - log(-z)
         end if
     end function lphi
+
+    ! lz = lphi(z) (bit for bit) and hz = lphi'(z) = 1/(1 - e^-z) - 1/z from the same expm1 (1/2 + z/12 at the
+    ! origin)
+    subroutine lphi_h(z, lz, hz)
+        real(dp), intent(in) :: z
+        real(dp), intent(out) :: lz, hz
+        real(dp) :: e
+        if (abs(z) < 1d-8) then
+            lz = 0.5d0 * z
+            hz = 0.5d0 + z / 12d0
+        else if (z > 0d0) then
+            e = expm1(-z)
+            lz = z + log(-e) - log(z)
+            hz = -1d0 / e - 1d0 / z
+        else
+            e = expm1(z)
+            lz = log(-e) - log(-z)
+            hz = (1d0 + e) / e - 1d0 / z
+        end if
+    end subroutine lphi_h
 
     ! integral of u^lam du over [u1, u2] (0 if empty)
     real(dp) function gsd_ip(lam, u1, u2)
