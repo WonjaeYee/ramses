@@ -41,6 +41,7 @@ module dust_gsd_pieces
     real(dp), parameter :: GSD_LAM_FRONT = 0d0                   ! ea: front exponent next to a front
     real(dp), parameter :: GSD_NARROW = 1d-7                     ! truncated supports narrower than this: spikes
     real(dp), parameter :: GSD_BETA_MAX = 150d0, GSD_LN_POWER_MAX = 300d0
+    real(dp), parameter, public :: GSD_ALPHA_FRAG0 = 3.3d0       ! the fragments' slope of the chain's constants
     integer, parameter :: GSD_BETA_NITER = 56
 
     ! A chain: nb bins with mass edges m_e(0:nb) [g] (bin i is [m_e(i-1), m_e(i)]), radii a_e [cm], the
@@ -55,6 +56,10 @@ module dust_gsd_pieces
         real(dp), dimension(1:GSD_NBMAX) :: le = 0d0, bm = 0d0, r_lo = 1d0, r_hi = 1d0
         ! the full-bin <u^3> of EA's flat front (exponent GSD_LAM_FRONT): the bound of a front's mean mass
         real(dp), dimension(1:GSD_NBMAX) :: mom0 = 1d0
+        ! the collision operator's per-chain constants: the edges' powers a^(4 - alpha), a^(1 - alpha) for the
+        ! fragments' slope GSD_ALPHA_FRAG0, and the log grids (ln e(0), 1/ln(e(1)/e(0))) of the mass and radius edges
+        real(dp), dimension(0:GSD_NBMAX) :: GM0 = 0d0, GN0 = 0d0
+        real(dp), dimension(2) :: geo_m = 0d0, geo_a = 0d0
     end type gsd_chain_t
 
     ! The pieces of every bin of a chain: piece k of bin i is dN/du = A u^lam on [u1, u2] with number n,
@@ -65,6 +70,11 @@ module dust_gsd_pieces
     end type gsd_pieces_t
 
     integer, public :: gsd_closure_id = GSD_CLOSURE_EA
+    ! within one collide call (gsd_beta_warm, set by dust_gsd_collide): each bin's last exponent starts its next solve,
+    ! the stage-2 state being close to stage 1's; reset per call, so results do not depend on the cells' order
+    logical, public :: gsd_beta_warm = .false.
+    logical, dimension(1:GSD_NBMAX) :: beta_have = .false.
+    real(dp), dimension(1:GSD_NBMAX) :: beta_last = 0d0
 
     interface
         real(c_double) function expm1(x) bind(c, name='expm1')
@@ -78,6 +88,7 @@ module dust_gsd_pieces
     end interface
 
     public :: gsd_chain_set, gsd_pieces_select, gsd_pieces, gsd_nodes, gsd_ip, gsd_mom, gsd_cubic_p, gsd_np_interp, &
+        & gsd_beta_reset, &
         & gsd_expm1, gsd_log1p
 
 contains
@@ -137,6 +148,12 @@ contains
             ch%r_hi(i) = mean_ratio(ch%bm(i), ch%le(i))
             ch%mom0(i) = gsd_mom(GSD_LAM_FRONT, 1d0, ch%uR(i), 3d0)
         end do
+        do i = 0, nb
+            ch%GM0(i) = ch%a_e(i)**(4d0 - GSD_ALPHA_FRAG0)
+            ch%GN0(i) = ch%a_e(i)**(1d0 - GSD_ALPHA_FRAG0)
+        end do
+        ch%geo_m(1) = log(ch%m_e(0)); ch%geo_m(2) = 1d0 / log(ch%m_e(1) / ch%m_e(0))
+        ch%geo_a(1) = log(ch%a_e(0)); ch%geo_a(2) = 1d0 / log(ch%a_e(1) / ch%a_e(0))
     end subroutine gsd_chain_set
 
     !------------------------------------------------------------
@@ -397,8 +414,23 @@ contains
         type(gsd_chain_t), intent(in) :: ch
         integer, intent(in) :: i
         real(dp), intent(in) :: ratio
-        pl2m_lam = 3d0 * solve_beta(ratio, ch%le(i), ch%eta(i), ch%bm(i), ch%r_lo(i), ch%r_hi(i)) + 2d0
+        real(dp) :: beta
+        if (gsd_beta_warm .and. beta_have(i)) then
+            beta = solve_beta(ratio, ch%le(i), ch%eta(i), ch%bm(i), ch%r_lo(i), ch%r_hi(i), beta_last(i))
+        else
+            beta = solve_beta(ratio, ch%le(i), ch%eta(i), ch%bm(i), ch%r_lo(i), ch%r_hi(i))
+        end if
+        if (gsd_beta_warm) then
+            beta_last(i) = beta
+            beta_have(i) = .true.
+        end if
+        pl2m_lam = 3d0 * beta + 2d0
     end function pl2m_lam
+
+    ! a new collide call: no bin's last exponent yet
+    subroutine gsd_beta_reset()
+        beta_have(:) = .false.
+    end subroutine gsd_beta_reset
 
     ! m_bar/m_L of dN/dm ~ m^b in a bin with ln(eta) = le (the mirror's _mean_ratio)
     real(dp) function mean_ratio(b, le)
@@ -417,8 +449,9 @@ contains
     ! instead of Illinois (5 evaluations per solve instead of 13-16; the roots agree to the exits). The start
     ! eta/(eta - r) - 1/(r - 1) - 2 is exact at both edges and at the bin's centre; a step that leaves the
     ! bracket, or has no usable slope, bisects it.
-    real(dp) function solve_beta(ratio, le, eta, bm, r_lo, r_hi)
+    real(dp) function solve_beta(ratio, le, eta, bm, r_lo, r_hi, guess)
         real(dp), intent(in) :: ratio, le, eta, bm, r_lo, r_hi
+        real(dp), intent(in), optional :: guess
         real(dp) :: r, a, b, fa, fb, c, fc, R_c, dl, cn
         integer :: it
         r = min(max(ratio, r_lo), r_hi)
@@ -432,7 +465,11 @@ contains
             solve_beta = b
             return
         end if
-        c = eta / (eta - r) - 1d0 / (r - 1d0) - 2d0
+        if (present(guess)) then
+            c = guess
+        else
+            c = eta / (eta - r) - 1d0 / (r - 1d0) - 2d0
+        end if
         if (.not. (c > a .and. c < b)) c = 0.5d0 * (a + b)
         do it = 1, 4 * GSD_BETA_NITER
             call ratio_dlog(c, le, R_c, dl)
@@ -673,6 +710,19 @@ contains
             u1 = 1d0; u2 = exp(L)
         else
             u1 = uR * exp(-L); u2 = uR
+        end if
+        if (lam == 0d0 .and. u2 > u1 * (1d0 + 1d-14)) then
+            ! the flat piece: <u^3> = (u2^3 + u2^2 u1 + u2 u1^2 + u1^3)/4 (gsd_mom's), and its slope in L through the
+            ! moving end (u2 = e^L on the right, u1 = uR e^-L on the left)
+            m = (((u2 + u1) * u2 + u1**2) * u2 + u1**3) / 4d0
+            if (right) then
+                f = m - r
+                d = u2 * ((3d0 * u2 + 2d0 * u1) * u2 + u1**2) / 4d0
+            else
+                f = r - m
+                d = u1 * ((3d0 * u1 + 2d0 * u2) * u1 + u2**2) / 4d0
+            end if
+            return
         end if
         if (u2 <= u1 * (1d0 + 1d-14)) then
             m = u1**3d0
