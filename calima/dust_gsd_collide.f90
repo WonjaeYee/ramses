@@ -31,7 +31,8 @@
 !################################################################
 module dust_gsd_collide
     use amr_parameters, only: dp
-    use dust_gsd_pieces, only: gsd_chain_t, gsd_pieces_t, GSD_NBMAX, gsd_pieces, gsd_nodes
+    use dust_gsd_pieces, only: gsd_chain_t, gsd_pieces_t, GSD_NBMAX, gsd_pieces, gsd_nodes, gsd_beta_warm, gsd_beta_reset, &
+        & GSD_ALPHA_FRAG0
     use dust_gsd_collisions, only: GSD_NCH, GSD_NPAIR_MAX
     implicit none
     private
@@ -105,6 +106,8 @@ contains
         nb = ch%nb
         nz = nb + 2
         ok = .true.
+        call gsd_beta_reset()
+        gsd_beta_warm = .true.
         nsteps = 0; nforced = 0; worst = 0d0
         oN = 0d0; oM = 0d0; sinkM = 0d0
         Nc(0:nb-1) = N(1:nb)
@@ -117,6 +120,7 @@ contains
         do while (t < dt * (1d0 - 1d-12))
             if (nsteps >= GSD_COLL_MAXSTEPS) then
                 ok = .false.
+                gsd_beta_warm = .false.
                 return
             end if
             h = min(h, dt - t)
@@ -182,6 +186,7 @@ contains
         M(1:nb) = z(0:nb-1)
         oM = z(nb)
         sinkM = z(nb+1)
+        gsd_beta_warm = .false.
     end subroutine gsd_collide
 
     !------------------------------------------------------------
@@ -234,13 +239,18 @@ contains
         eM = 4d0 - alpha_f
         eN = 1d0 - alpha_f
         mfac = 4d0 / 3d0 * pi * ch%rho
-        do kk = 0, nb
-            GM(kk) = ch%a_e(kk)**eM
-            GN(kk) = ch%a_e(kk)**eN
-        end do
+        if (alpha_f == GSD_ALPHA_FRAG0) then
+            GM(0:nb) = ch%GM0(0:nb)
+            GN(0:nb) = ch%GN0(0:nb)
+        else
+            do kk = 0, nb
+                GM(kk) = ch%a_e(kk)**eM
+                GN(kk) = ch%a_e(kk)**eN
+            end do
+        end if
         lo_last = -1d0; Llo_last = 0d0; PloM_last = 0d0; PloN_last = 0d0
-        geo_m(1) = log(ch%m_e(0)); geo_m(2) = 1d0 / log(ch%m_e(1) / ch%m_e(0))
-        geo_a(1) = log(ch%a_e(0)); geo_a(2) = 1d0 / log(ch%a_e(1) / ch%a_e(0))
+        geo_m = ch%geo_m
+        geo_a = ch%geo_a
         ! pass 1: every pair's channel rates
         npair = 0
         ncount = 0
