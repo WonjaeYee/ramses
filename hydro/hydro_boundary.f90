@@ -6,6 +6,9 @@ subroutine make_boundary_hydro(ilevel)
   use amr_commons
   use hydro_commons
   use poisson_parameters
+#if NGSD > 0
+  use dust_gsd, only: gsd_fill_number
+#endif
   implicit none
   integer::ilevel
   ! -------------------------------------------------------------------
@@ -218,6 +221,11 @@ subroutine make_boundary_hydro(ilevel)
 #ifdef RTZ
               ! boundary_var holds x_ion*rho for the ions: store x_ion*rho_element
               call ps_frac_to_mass(uu,ngrid)
+#endif
+#if NGSD > 0
+              ! a GSD bin of the ghost given a mass and no number (var_bound set only the masses): all its
+              ! grains at the reference mass, as at init (dust_gsd)
+              call gsd_fill_number(uu,nvector,ngrid)
 #endif
 
               ! Scatter variables
