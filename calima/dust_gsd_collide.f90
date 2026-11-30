@@ -205,6 +205,7 @@ contains
         real(dp) :: pi, eM, eN, mfac, fac, r, thrN, thrM, mp, mq, fp, fq, mr, hw, mfr
         real(dp) :: m_own, w_own, l_own, m_oth, w_oth, l_oth, s_own, s_oth, lop, loq, acc
         integer :: nb, np, p, q, i, ia, j, jb, c, nc, kk, st, ncount, ii, jj
+        integer :: jl
         nb = ch%nb
         np = 2 * nb
         pi = acos(-1d0)
@@ -296,12 +297,22 @@ contains
                 end do
             end do
         end do
-        ! the full-bin fragment deposits from the difference array; mass staying in its bin does not move
+        ! the full-bin fragment deposits from the difference array; mass staying in its bin does not move. Each
+        ! donor's running sum stops at its last entry, where the exact sum returns to zero, and only positive sums
+        ! deposit: the round-off residual of the sum (~1e-16 of the donor's fragment flow) would otherwise flow, with
+        ! either sign, into every bin past the fragments' range (the mirror's _finish, pyCALIMA PR #44)
         do ii = 0, nb - 1
             acc = 0d0
-            do jj = 0, nb - 1
+            jl = -1
+            do jj = nb - 1, 0, -1
+                if (D(jj,ii) /= 0d0) then
+                    jl = jj
+                    exit
+                end if
+            end do
+            do jj = 0, jl - 1
                 acc = acc + D(jj,ii)
-                if (acc /= 0d0) then
+                if (acc > 0d0) then
                     F(jj,ii) = F(jj,ii) + acc * (GM(jj+1) - GM(jj)) / eM
                     H(jj,ii) = H(jj,ii) + acc / mfac * (GN(jj+1) - GN(jj)) / eN
                 end if
