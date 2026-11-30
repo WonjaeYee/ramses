@@ -354,7 +354,7 @@ contains
             integer :: k, k0, k1
             lo = mr_ - hw_
             hi = mr_ + hw_
-            k = bin_log(ch%m_e, nb, log(mr_), geo_m, mr_)
+            k = bin_of(ch%m_e, nb, mr_, geo_m)
             if (hw_ <= 0d0 .or. in_bin(k, lo, hi)) then
                 if (k >= 0) then
                     F(k,i_) = F(k,i_) + r_ * mr_ * fp_
@@ -387,8 +387,8 @@ contains
                 if (hi <= ch%m_e(0)) return
                 lo = ch%m_e(0)
             end if
-            k0 = bin_log(ch%m_e, nb, log(lo), geo_m, lo)
-            k1 = bin_log(ch%m_e, nb, log(hi), geo_m, hi)
+            k0 = bin_of(ch%m_e, nb, lo, geo_m)
+            k1 = bin_of(ch%m_e, nb, hi, geo_m)
             do k = k0, k1
                 x1 = max(lo, ch%m_e(k))
                 if (k < nb) then
@@ -510,6 +510,30 @@ contains
             end if
         end subroutine fragments
     end subroutine gsd_coll_terms
+
+    ! the bin (0-based; -1 below, nb above) of x on the edges e(0:nb): bin_log's result, by comparison with the
+    ! edges in chains of up to 8 bins (no log), else bin_log
+    integer function bin_of(e, nb, x, geo)
+        integer, intent(in) :: nb
+        real(dp), dimension(0:), intent(in) :: e
+        real(dp), intent(in) :: x
+        real(dp), dimension(2), intent(in) :: geo
+        integer :: k
+        if (nb > 8) then
+            bin_of = bin_log(e, nb, log(x), geo, x)
+            return
+        end if
+        if (x < e(0)) then
+            bin_of = -1
+            return
+        end if
+        k = 0
+        do while (k < nb)
+            if (.not. x >= e(k+1)) exit
+            k = k + 1
+        end do
+        bin_of = k
+    end function bin_of
 
     ! the bin (0-based; -1 below, nb above) of x = exp(lx) on the edges e(0:nb), from geo = (ln e(0),
     ! 1/ln(e(1)/e(0))) corrected against the edges (the mirror's _bin_log)
