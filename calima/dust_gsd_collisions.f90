@@ -28,7 +28,7 @@
 !################################################################
 module dust_gsd_collisions
     use amr_parameters, only: dp
-    use dust_gsd_pieces, only: GSD_NBMAX, gsd_expm1, gsd_log1p
+    use dust_gsd_pieces, only: GSD_NBMAX, gsd_expm1, gsd_log1p, gsd_cbrt
     implicit none
     private
 
@@ -201,7 +201,7 @@ contains
         lc_ip = -1
         if (do_coag) then
             do p = 1, np
-                na56(p) = a(p)**(5d0 / 6d0)
+                na56(p) = sqrt(a(p)) * gsd_cbrt(a(p))
             end do
         end if
         if (.not. turb) return
@@ -371,7 +371,7 @@ contains
         phi = Ei / (m1 * Q_D)
         e = phi / (1d0 + phi) * m1
         f = min(max(e / m1, 0d0), 1d0)
-        h = (FRAG_MAX * f)**(1d0 / 3d0) * a1
+        h = gsd_cbrt(FRAG_MAX * f) * a1
         r = m1 - e
     end subroutine shatter
 
