@@ -10,9 +10,12 @@ module rtz_coolrates_module
 
   ! The terms of all_cooling that do not depend on T (cosmic-ray heating, UVB and G0 photoheating,
   ! photoheating by the local field). The caller keeps them from its call at T (t_indep_out) and
-  ! passes them to the T(1 +- 1e-5) calls of its dC/dT (t_indep_in), which then skip them
+  ! passes them to the T(1 +- 1e-5) calls of its dC/dT (t_indep_in), which then skip them.
+  ! co_T, co_rate, co_drate: the tabulated CO cooling per molecule at T and its dT derivative (rtz_co_cooling,
+  ! 'nlte_table'), which those calls take to first order about T
   type, public :: TIndepHeat
      real(dp) :: cosmic_ray = 0d0, uvb = 0d0, uvb_G0 = 0d0, local = 0d0
+     real(dp) :: co_T = -1d0, co_rate = 0d0, co_drate = 0d0
   end type TIndepHeat
 
   ! Constants
@@ -2245,7 +2248,7 @@ END FUNCTION CO_cooling_koyama_00
 
 SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fractions, &
                      nCO, f_shd, trans_dust, local_G0, background_G0, f_dg, xe, xi_h_cr, xi_h2_cr, ss_factor, dNp, ilevel, rate, &
-                     saved_cooling_rates, saved_cooling_rates_names, t_indep_out, t_indep_in)
+                     saved_cooling_rates, saved_cooling_rates_names, t_indep_out, t_indep_in, co_col, co_b2)
     ! Main cooling driver
     ! 
     ! T --> Temperature [K]
@@ -2259,6 +2262,7 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     ! xe --> electron fraction i.e. ne / (rho/mH)
     ! xi_h_cr --> cosmic ray ionization rate
     use rtz_module, only: elements, G0_draine
+    use rtz_co_cooling, only: co_nlte, co_rate_central
     use rt_parameters, only: nGroups, isH2_rtz, rt_advect, rtz_include_charge_exchange, &
                              rtz_include_cosmic_ray_ionization, rtz_include_HM12_UVB, &
                              rtz_include_photoionization, rtz_equilibrium_test, isLW, &
@@ -2280,7 +2284,11 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     ! with every argument but T the same (rtz_cool_step's call at T, for its T(1 +- 1e-5) calls)
     type(TIndepHeat), intent(out), optional :: t_indep_out
     type(TIndepHeat), intent(in),  optional :: t_indep_in
-    logical :: reuse
+    ! co_col: the CO column N(CO) [cm^-2] and co_b2: b_turb^2 [km^2 s^-2] of the line trapping ('nlte_table'; absent:
+    ! optically thin, thermal width)
+    real(dp), intent(in), optional :: co_col, co_b2
+    real(dp) :: co_N, co_bt2, co_r, co_dr
+    logical :: reuse, co_reuse
     real(dp):: nH_I, nH_II, nH2, nHe_I, nHe_II, nHe_III, nH, xHI, xHII, xH2
     real(dp):: metal_cool_smooth_f1, metal_cool_smooth_f2
     real(dp):: cooling_HI, cooling_HII, cooling_HeI, cooling_HeII
@@ -2566,7 +2574,26 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     saved_cooling_rates(save_cooling_counter) = dust_coll_cooling_rate; saved_cooling_rates_names(save_cooling_counter) = 'cool_dust_col'; save_cooling_counter = save_cooling_counter + 1
 
 #ifdef CO
-    CO_cooling = CO_cooling_koyama_00(nH, nH2, nH_I, nCO, T)
+    if (co_nlte) then
+       ! the net per molecule from the non-LTE table (< 0, CMB heating, below T_cmb); the T(1 +- 1e-5) calls of
+       ! the dC/dT take it to first order about the call at T
+       co_reuse = .false.
+       if (reuse) co_reuse = t_indep_in%co_T > 0d0     ! (no short-circuit .and. on an absent argument)
+       if (co_reuse) then
+          CO_cooling = nCO*(t_indep_in%co_rate + (T - t_indep_in%co_T)*t_indep_in%co_drate)
+       else
+          co_N = 0d0 ; co_bt2 = 0d0
+          if (present(co_col)) co_N = co_col
+          if (present(co_b2)) co_bt2 = co_b2
+          call co_rate_central(T, nH, 2d0*xH2, co_N, co_bt2, co_r, co_dr)
+          CO_cooling = nCO*co_r
+          if (present(t_indep_out)) then
+             t_indep_out%co_T = T ; t_indep_out%co_rate = co_r ; t_indep_out%co_drate = co_dr
+          end if
+       end if
+    else
+       CO_cooling = CO_cooling_koyama_00(nH, nH2, nH_I, nCO, T)
+    end if
     saved_cooling_rates(save_cooling_counter) = CO_cooling; saved_cooling_rates_names(save_cooling_counter) = 'cool_CO'; save_cooling_counter = save_cooling_counter + 1
 #endif
 

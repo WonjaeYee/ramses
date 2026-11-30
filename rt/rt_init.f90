@@ -203,6 +203,7 @@ SUBROUTINE read_rt_params(nml_ok)
        & ,rtz_T_frac, rtz_x_frac, rtz_Np_frac, rtz_Fp_frac, rtz_Fp_check_cN &
        & ,rtz_hhe_implicit, rtz_hhe_nsub                                  &
        & ,rtz_dCdT_central, rtz_rate_tables                               &
+       & ,rtz_co_cooling_model, rtz_co_table_file, rtz_co_bturb, rtz_co_bturb_sigma &
        & ,rtz_single_cell_test, rtz_single_cell_test_file               &
 #endif
        ! RT regions (for initialization)                                 &
