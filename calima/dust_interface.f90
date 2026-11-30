@@ -968,7 +968,6 @@ contains
         ! outputs (lines 'GSD3 in' and 'GSD3 out'), which tests/gsd_p3_onecell replays through the mirror.
         use dust_gsd_update, only: gsd_cell_update, gsd_chain_duu
         use dust_gsd_collisions, only: gsd_gas_t
-        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 #ifdef RTZ
         use rtz_module, only: elements
         use rt_parameters, only: rtz_single_cell_test
@@ -1034,8 +1033,8 @@ contains
         if (rtz_single_cell_test) write(*,'(A,*(ES25.16E3))') 'GSD3 out ', nElement(1:n_elements), &
             dinfo%rho_dust(1:ndust), dinfo%gsd_nt(npah+1:npah+ndust)
 #endif
-        if (.not. (all(ieee_is_finite(dinfo%rho_dust)) .and. all(ieee_is_finite(dinfo%gsd_nt)) .and. &
-                   all(ieee_is_finite(nElement(1:n_elements))))) then
+        if (.not. (all(finite_dp(dinfo%rho_dust)) .and. all(finite_dp(dinfo%gsd_nt)) .and. &
+                   all(finite_dp(nElement(1:n_elements))))) then
             write(*,'(A)') ' CALIMA GSD ERROR: NaN/Inf from the cell operator (gsd_cell_update)'
             write(*,'(A,3ES12.4)') '   T [K], nH [cm-3], dt [s] = ', dinfo%local_Tk, dinfo%local_nH, dt
             write(*,'(A,*(ES12.4))') '   M before (PAH first) = ', m1
