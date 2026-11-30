@@ -53,6 +53,8 @@ module dust_gsd_pieces
         real(dp), dimension(1:GSD_NBMAX) :: eta = 1d0, uR = 1d0, da = 0d0
         ! the PL2M profile's per-bin constants: ln eta, the exponent cap bm and its mean mass ratios r(-bm), r(bm)
         real(dp), dimension(1:GSD_NBMAX) :: le = 0d0, bm = 0d0, r_lo = 1d0, r_hi = 1d0
+        ! the full-bin <u^3> of EA's flat front (exponent GSD_LAM_FRONT): the bound of a front's mean mass
+        real(dp), dimension(1:GSD_NBMAX) :: mom0 = 1d0
     end type gsd_chain_t
 
     ! The pieces of every bin of a chain: piece k of bin i is dN/du = A u^lam on [u1, u2] with number n,
@@ -133,6 +135,7 @@ contains
             ch%bm(i) = min(GSD_BETA_MAX, GSD_LN_POWER_MAX / ch%le(i))
             ch%r_lo(i) = mean_ratio(-ch%bm(i), ch%le(i))
             ch%r_hi(i) = mean_ratio(ch%bm(i), ch%le(i))
+            ch%mom0(i) = gsd_mom(GSD_LAM_FRONT, 1d0, ch%uR(i), 3d0)
         end do
     end subroutine gsd_chain_set
 
@@ -297,6 +300,13 @@ contains
             f = min(max(t / P%n(single,i), 0d0), 1d0)
             if (f <= 0d0) then
                 us = P%u1(single,i); mlow = 0d0
+                return
+            end if
+            if (P%lam(single,i) == 0d0) then
+                ! a flat piece's quantile is linear
+                us = P%u1(single,i) + f * (P%u2(single,i) - P%u1(single,i))
+                us = min(max(us, P%u1(single,i)), P%u2(single,i))
+                mlow = t * gsd_mom(0d0, P%u1(single,i), us, 3d0)
                 return
             end if
             L = log(P%u2(single,i) / P%u1(single,i))
@@ -474,7 +484,7 @@ contains
         type(gsd_pieces_t), intent(inout) :: P
         real(dp), dimension(1:GSD_NBMAX) :: eR_, eL_, lam_b
         logical, dimension(1:GSD_NBMAX) :: have
-        real(dp) :: dens, qR, qL, eR, eL, w0, w1, w2, w3, ri, lr, ll, uR
+        real(dp) :: dens, qR, qL, eR, eL, w0, w1, w2, w3, ri, lr, ll, uR, mfr
         integer :: i, nb
         nb = ch%nb
         eR_(1:nb) = 0d0; eL_(1:nb) = 0d0
@@ -516,7 +526,12 @@ contains
                         end if
                     end if
                 end if
-                if (1d0 + 1d-13 < ri .and. ri <= gsd_mom(lr, 1d0, uR, 3d0)) then
+                if (lr == GSD_LAM_FRONT) then
+                    mfr = ch%mom0(i)
+                else
+                    mfr = gsd_mom(lr, 1d0, uR, 3d0)
+                end if
+                if (1d0 + 1d-13 < ri .and. ri <= mfr) then
                     P%lam(2,i) = lr; P%u1(2,i) = 1d0; P%u2(2,i) = solve_cut(ri, lr, uR, .true.)
                     if (P%u2(2,i) < 1d0 + GSD_NARROW) then
                         P%sp(2,i) = .true.
@@ -538,7 +553,12 @@ contains
                         end if
                     end if
                 end if
-                if (gsd_mom(ll, 1d0, uR, 3d0) <= ri .and. ri < uR**3 * (1d0 - 1d-13)) then
+                if (ll == GSD_LAM_FRONT) then
+                    mfr = ch%mom0(i)
+                else
+                    mfr = gsd_mom(ll, 1d0, uR, 3d0)
+                end if
+                if (mfr <= ri .and. ri < uR**3 * (1d0 - 1d-13)) then
                     P%lam(3,i) = ll; P%u1(3,i) = solve_cut(ri, ll, uR, .false.); P%u2(3,i) = uR
                     if (P%u2(3,i) < P%u1(3,i) * (1d0 + GSD_NARROW)) then
                         P%sp(3,i) = .true.
@@ -575,7 +595,7 @@ contains
     real(dp) function solve_cut(r, lam, uR, right)
         real(dp), intent(in) :: r, lam, uR
         logical, intent(in) :: right
-        real(dp) :: Lmax, a, b, fa, fb, c, fc, d, cn
+        real(dp) :: Lmax, a, b, fa, fb, c, fc, d, cn, x, dx
         integer :: it
         Lmax = log(uR)
         a = 0d0; b = Lmax
@@ -590,6 +610,27 @@ contains
             return
         end if
         c = (a * fb - b * fa) / (fb - fa)
+        if (lam == 0d0) then
+            ! a flat profile's <u^3> is a cubic in the support's end, convex and increasing: Newton from above
+            if (right) then
+                x = min((4d0 * r)**(1d0/3d0), uR)
+                do it = 1, 60
+                    dx = (((x + 1d0) * x + 1d0) * x + 1d0 - 4d0 * r) / ((3d0 * x + 2d0) * x + 1d0)
+                    x = x - dx
+                    if (abs(dx) <= 1d-15 * x) exit
+                end do
+                cn = log(x)
+            else
+                x = uR
+                do it = 1, 60
+                    dx = (((x + uR) * x + uR**2) * x + uR**3 - 4d0 * r) / ((3d0 * x + 2d0 * uR) * x + uR**2)
+                    x = x - dx
+                    if (abs(dx) <= 1d-15 * x) exit
+                end do
+                cn = log(uR / x)
+            end if
+            if (cn > a .and. cn < b) c = cn
+        end if
         do it = 1, 200
             call cut_fd(c, r, lam, uR, right, fc, d)
             if (fc == 0d0 .or. b - a < 1d-15 * Lmax .or. abs(fc) < 1d-15 * r) exit
@@ -693,6 +734,10 @@ contains
             gsd_ip = 0d0
             return
         end if
+        if (lam == 0d0) then
+            gsd_ip = u2 - u1
+            return
+        end if
         L = log(u2 / u1)
         p = lam + 1d0
         gsd_ip = exp(p * log(u1) + lphi(p * L)) * L
@@ -704,6 +749,11 @@ contains
         real(dp) :: L, p
         if (u2 <= u1 * (1d0 + 1d-14)) then
             gsd_mom = u1**k
+            return
+        end if
+        if (lam == 0d0 .and. k == 3d0) then
+            ! (u2^4 - u1^4) / (4 (u2 - u1)) without the cancellation
+            gsd_mom = (((u2 + u1) * u2 + u1**2) * u2 + u1**3) / 4d0
             return
         end if
         L = log(u2 / u1)
