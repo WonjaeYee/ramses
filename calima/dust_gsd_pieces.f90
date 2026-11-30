@@ -51,6 +51,8 @@ module dust_gsd_pieces
         real(dp) :: rho = 0d0, mfac = 0d0
         real(dp), dimension(0:GSD_NBMAX) :: m_e = 0d0, a_e = 0d0
         real(dp), dimension(1:GSD_NBMAX) :: eta = 1d0, uR = 1d0, da = 0d0
+        ! the PL2M profile's per-bin constants: ln eta, the exponent cap bm and its mean mass ratios r(-bm), r(bm)
+        real(dp), dimension(1:GSD_NBMAX) :: le = 0d0, bm = 0d0, r_lo = 1d0, r_hi = 1d0
     end type gsd_chain_t
 
     ! The pieces of every bin of a chain: piece k of bin i is dN/du = A u^lam on [u1, u2] with number n,
@@ -127,6 +129,10 @@ contains
             end if
             ch%uR(i) = ch%eta(i)**(1d0/3d0)
             ch%da(i) = ch%a_e(i) - ch%a_e(i-1)
+            ch%le(i) = log(ch%eta(i))
+            ch%bm(i) = min(GSD_BETA_MAX, GSD_LN_POWER_MAX / ch%le(i))
+            ch%r_lo(i) = mean_ratio(-ch%bm(i), ch%le(i))
+            ch%r_hi(i) = mean_ratio(ch%bm(i), ch%le(i))
         end do
     end subroutine gsd_chain_set
 
@@ -137,25 +143,34 @@ contains
         type(gsd_chain_t), intent(in) :: ch
         real(dp), dimension(:), intent(in) :: N, M
         type(gsd_pieces_t), intent(out) :: P
-        real(dp), dimension(1:GSD_NBMAX) :: lam_b, u_delta, A_b, r
+        real(dp), dimension(1:GSD_NBMAX) :: ratio, u_delta, r
         logical, dimension(1:GSD_NBMAX) :: delta_b
+        real(dp) :: lamc, pw
         integer :: i, k, nb
 
         nb = ch%nb
-        call pl2m_profile(ch, N, M, lam_b, delta_b, u_delta, A_b)
+        call pl2m_state(ch, N, M, ratio, delta_b, u_delta)
         P%n(:,1:nb) = 0d0; P%A(:,1:nb) = 0d0; P%lam(:,1:nb) = 0d0
         P%u1(:,1:nb) = 1d0; P%u2(:,1:nb) = 1d0; P%sp(:,1:nb) = .false.
         if (gsd_closure_id == GSD_CLOSURE_PL2M) then
-            ! the mirror's _from_profile: the profile's own amplitude
+            ! the mirror's _from_profile: the profile's own amplitude (empty bins: no piece, no exponent)
             do i = 1, nb
-                if (N(i) > 0d0) P%n(1,i) = N(i)
+                if (.not. N(i) > 0d0) cycle
+                P%n(1,i) = N(i)
                 P%sp(1,i) = delta_b(i)
-                P%lam(1,i) = lam_b(i)
                 if (delta_b(i)) then
+                    P%lam(1,i) = pl2m_lam(ch, i, ratio(i))
                     P%u1(1,i) = u_delta(i); P%u2(1,i) = u_delta(i)
                 else
+                    lamc = pl2m_lam(ch, i, ratio(i))
+                    P%lam(1,i) = lamc
                     P%u2(1,i) = ch%uR(i)
-                    P%A(1,i) = A_b(i)
+                    pw = lamc + 1d0
+                    if (abs(lamc + 1d0) < 1d-12) then
+                        P%A(1,i) = N(i) / log(ch%uR(i))
+                    else
+                        P%A(1,i) = N(i) / ((ch%uR(i)**pw - 1d0**pw) / pw)
+                    end if
                 end if
             end do
             return
@@ -169,7 +184,7 @@ contains
             end if
             r(i) = min(max(r(i), 1d0), ch%eta(i))
         end do
-        call ea_pieces(ch, N, r, lam_b, delta_b, u_delta, P)
+        call ea_pieces(ch, N, r, ratio, delta_b, u_delta, P)
         do i = 1, nb
             do k = 1, GSD_KP
                 if (P%n(k,i) /= 0d0 .and. .not. P%sp(k,i)) P%A(k,i) = P%n(k,i) / gsd_ip(P%lam(k,i), P%u1(k,i), P%u2(k,i))
@@ -343,43 +358,37 @@ contains
     end subroutine cum
 
     !------------------------------------------------------------
-    ! The PL2M profile of every bin (the mirror's BinProfile): the radius exponent lam, the spike flag
-    ! (states closer to an edge than |beta| <= beta_max reaches) and its position u_delta, the amplitude A
+    ! The PL2M state of every bin (the mirror's BinProfile): the mean mass ratio M/(N m_L) (empty bins: the bin's
+    ! centre), the spike flag (states closer to an edge than |beta| <= beta_max reaches) and, for spikes, their
+    ! position u_delta. The exponent and amplitude come from pl2m_lam, where they are used.
     !------------------------------------------------------------
-    subroutine pl2m_profile(ch, N, M, lam, delta, u_delta, A)
+    subroutine pl2m_state(ch, N, M, ratio, delta, u_delta)
         type(gsd_chain_t), intent(in) :: ch
         real(dp), dimension(:), intent(in) :: N, M
-        real(dp), dimension(:), intent(out) :: lam, u_delta, A
+        real(dp), dimension(:), intent(out) :: ratio, u_delta
         logical, dimension(:), intent(out) :: delta
         integer :: i
-        real(dp) :: eta, ratio, bm, le, r_lo, r_hi, p
         logical :: filled
         do i = 1, ch%nb
-            eta = ch%eta(i)
             filled = N(i) > 0d0
             if (filled) then
-                ratio = M(i) / N(i) / ch%m_e(i-1)
+                ratio(i) = M(i) / N(i) / ch%m_e(i-1)
             else
-                ratio = 0.5d0 * (1d0 + eta)
+                ratio(i) = 0.5d0 * (1d0 + ch%eta(i))
             end if
-            le = log(eta)
-            bm = min(GSD_BETA_MAX, GSD_LN_POWER_MAX / le)
-            r_lo = mean_ratio(-bm, le)
-            r_hi = mean_ratio(bm, le)
-            delta(i) = filled .and. (ratio <= r_lo .or. ratio >= r_hi)
-            u_delta(i) = min(max(ratio, 1d0), eta)**(1d0/3d0)
-            lam(i) = 3d0 * solve_beta(ratio, le, eta, bm, r_lo, r_hi) + 2d0
-            A(i) = 0d0
-            if (filled .and. .not. delta(i)) then
-                p = lam(i) + 1d0
-                if (abs(lam(i) + 1d0) < 1d-12) then
-                    A(i) = N(i) / log(ch%uR(i))
-                else
-                    A(i) = N(i) / ((ch%uR(i)**p - 1d0**p) / p)
-                end if
-            end if
+            delta(i) = filled .and. (ratio(i) <= ch%r_lo(i) .or. ratio(i) >= ch%r_hi(i))
+            u_delta(i) = 1d0
+            if (delta(i)) u_delta(i) = min(max(ratio(i), 1d0), ch%eta(i))**(1d0/3d0)
         end do
-    end subroutine pl2m_profile
+    end subroutine pl2m_state
+
+    ! the radius exponent lam = 3 beta + 2 of bin i's power law at mean mass ratio ratio (the mirror's BinProfile.lam)
+    real(dp) function pl2m_lam(ch, i, ratio)
+        type(gsd_chain_t), intent(in) :: ch
+        integer, intent(in) :: i
+        real(dp), intent(in) :: ratio
+        pl2m_lam = 3d0 * solve_beta(ratio, ch%le(i), ch%eta(i), ch%bm(i), ch%r_lo(i), ch%r_hi(i)) + 2d0
+    end function pl2m_lam
 
     ! m_bar/m_L of dN/dm ~ m^b in a bin with ln(eta) = le (the mirror's _mean_ratio)
     real(dp) function mean_ratio(b, le)
@@ -453,18 +462,23 @@ contains
 
     !------------------------------------------------------------
     ! The edge-aware pieces (the mirror's _ea_nb, ea: the neighbour's exponent): N, the clipped mean mass
-    ! ratios r, the PL2M base (lam_b, delta_b, u_delta) -> P (amplitudes set by the caller)
+    ! ratios r, the PL2M state (ratio, delta_b, u_delta) -> P (amplitudes set by the caller). A bin's PL2M
+    ! exponent is solved only where it is used: in its base piece when that has weight, or in a neighbour's front
+    ! exponent when its coefficient (1 - the neighbour's front weight) is not zero. Elsewhere the mirror's value
+    ! is multiplied by zero or sits in a piece of no weight, so the pieces are the same.
     !------------------------------------------------------------
-    subroutine ea_pieces(ch, N, r, lam_b, delta_b, u_delta, P)
+    subroutine ea_pieces(ch, N, r, ratio, delta_b, u_delta, P)
         type(gsd_chain_t), intent(in) :: ch
-        real(dp), dimension(:), intent(in) :: N, r, lam_b, u_delta
+        real(dp), dimension(:), intent(in) :: N, r, ratio, u_delta
         logical, dimension(:), intent(in) :: delta_b
         type(gsd_pieces_t), intent(inout) :: P
-        real(dp), dimension(1:GSD_NBMAX) :: eR_, eL_
+        real(dp), dimension(1:GSD_NBMAX) :: eR_, eL_, lam_b
+        logical, dimension(1:GSD_NBMAX) :: have
         real(dp) :: dens, qR, qL, eR, eL, w0, w1, w2, w3, ri, lr, ll, uR
         integer :: i, nb
         nb = ch%nb
         eR_(1:nb) = 0d0; eL_(1:nb) = 0d0
+        have(1:nb) = .false.
         do i = 1, nb
             if (N(i) <= 0d0) cycle
             dens = N(i) / ch%da(i)
@@ -487,14 +501,20 @@ contains
                 P%sp(1,i) = .true.
                 P%u1(1,i) = u_delta(i); P%u2(1,i) = u_delta(i)
             else
-                P%lam(1,i) = lam_b(i); P%u1(1,i) = 1d0; P%u2(1,i) = uR
+                P%u1(1,i) = 1d0; P%u2(1,i) = uR
             end if
             P%n(1,i) = w0 * N(i)
             ri = r(i)
             if (w1 > 0d0) then
                 lr = GSD_LAM_FRONT
                 if (i > 1) then
-                    if (N(i-1) > 0d0 .and. .not. delta_b(i-1)) lr = (1d0 - eL_(i-1)) * lam_b(i-1) + eL_(i-1) * GSD_LAM_FRONT
+                    if (N(i-1) > 0d0 .and. .not. delta_b(i-1)) then
+                        if (1d0 - eL_(i-1) /= 0d0) then
+                            lr = (1d0 - eL_(i-1)) * lamb(i-1) + eL_(i-1) * GSD_LAM_FRONT
+                        else
+                            lr = eL_(i-1) * GSD_LAM_FRONT
+                        end if
+                    end if
                 end if
                 if (1d0 + 1d-13 < ri .and. ri <= gsd_mom(lr, 1d0, uR, 3d0)) then
                     P%lam(2,i) = lr; P%u1(2,i) = 1d0; P%u2(2,i) = solve_cut(ri, lr, uR, .true.)
@@ -510,7 +530,13 @@ contains
             if (w2 > 0d0) then
                 ll = GSD_LAM_FRONT
                 if (i < nb) then
-                    if (N(i+1) > 0d0 .and. .not. delta_b(i+1)) ll = (1d0 - eR_(i+1)) * lam_b(i+1) + eR_(i+1) * GSD_LAM_FRONT
+                    if (N(i+1) > 0d0 .and. .not. delta_b(i+1)) then
+                        if (1d0 - eR_(i+1) /= 0d0) then
+                            ll = (1d0 - eR_(i+1)) * lamb(i+1) + eR_(i+1) * GSD_LAM_FRONT
+                        else
+                            ll = eR_(i+1) * GSD_LAM_FRONT
+                        end if
+                    end if
                 end if
                 if (gsd_mom(ll, 1d0, uR, 3d0) <= ri .and. ri < uR**3 * (1d0 - 1d-13)) then
                     P%lam(3,i) = ll; P%u1(3,i) = solve_cut(ri, ll, uR, .false.); P%u2(3,i) = uR
@@ -528,7 +554,18 @@ contains
                 P%sp(4,i) = .true.
                 P%n(4,i) = w3 * N(i)
             end if
+            if (P%n(1,i) /= 0d0 .and. .not. delta_b(i)) P%lam(1,i) = lamb(i)
         end do
+    contains
+        ! bin j's PL2M exponent, solved once per call
+        real(dp) function lamb(j)
+            integer, intent(in) :: j
+            if (.not. have(j)) then
+                lam_b(j) = pl2m_lam(ch, j, ratio(j))
+                have(j) = .true.
+            end if
+            lamb = lam_b(j)
+        end function lamb
     end subroutine ea_pieces
 
     ! the support cut u_c of u^lam with <u^3> = r: right, [1, u_c]; else [u_c, uR], solved in the log width
