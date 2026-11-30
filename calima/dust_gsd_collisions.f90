@@ -64,6 +64,12 @@ module dust_gsd_collisions
     integer :: np_cur = 0
     real(dp), dimension(1:2*GSD_NBMAX) :: na, nm, nSt, nSs, nys
     real(dp), dimension(1:GSD_NPAIR_MAX) :: pair_alpha
+    ! per cell (gsd_coll_set): pi, the mean-speed factor, the material's factors of the Chokshi threshold, |v_shat|;
+    ! per quantile row: e^z_min and the channels' log(1 - (k - 1/2)/n); per pair: the flux above the threshold
+    real(dp) :: pi_c = 0d0, msn_c = 0d0, g56_c = 0d0, e13_c = 0d0, srho_c = 0d0, vsh_c = 0d0, q_ymin = 0d0
+    real(dp), dimension(1:GSD_NSPEED) :: lks_c = 0d0
+    integer :: lc_ip = -1
+    real(dp) :: lc_val = 0d0
 
     public :: gsd_quantile_set, gsd_flux_quantile, gsd_coll_set, gsd_coll_nodes, gsd_coll_rates, &
         & gsd_coll_products, gsd_coll_fields, gsd_coll_ystar
@@ -82,6 +88,7 @@ contains
         allocate(q_u(0:n-1))
         q_u(0:n-1) = u(1:n)
         q_n = n; q_zmin = zmin; q_zmax = zmax; q_ymax = ymax
+        q_ymin = exp(q_zmin)
     end subroutine gsd_quantile_set
 
     ! the normalised speed above which a fraction e^-y of the collision flux lies, at zero drift (the
@@ -90,7 +97,7 @@ contains
         real(dp), intent(in) :: y
         real(dp) :: zk, fz, tz
         integer :: j
-        zk = log(min(max(y, exp(q_zmin)), q_ymax))
+        zk = log(min(max(y, q_ymin), q_ymax))
         fz = min(max((zk - q_zmin) / (q_zmax - q_zmin) * dble(q_n - 1), 0d0), dble(q_n - 1) - 1d-9)
         j = int(fz)
         tz = fz - dble(j)
@@ -108,9 +115,20 @@ contains
         real(dp), intent(in) :: afrag
         type(gsd_gas_t), intent(in) :: g
         real(dp) :: pi, nu, x, sigma_C
+        integer :: it
         pi = acos(-1d0)
         mat = m
         do_shat = shat; do_coag = coag
+        pi_c = pi
+        msn_c = sqrt(8d0 / (3d0 * pi)) * sqrt(1.5d0)
+        g56_c = mat%gamma**(5d0 / 6d0)
+        e13_c = (mat%E_young / (2d0 * (1d0 - mat%nu**2)))**(1d0 / 3d0)
+        srho_c = sqrt(mat%rho)
+        vsh_c = sqrt(max(mat%v_shat**2 + 0d0, 0d0))
+        do it = 1, GSD_NSPEED
+            lks_c(it) = gsd_log1p(-((dble(it - 1) + 0.5d0) / dble(GSD_NSPEED)))
+        end do
+        lc_ip = -1
         a_frag = afrag
         Q_D = mat%P1 / (2d0 * mat%rho)
         T_g = g%T
@@ -156,6 +174,7 @@ contains
         real(dp) :: t_s
         np_cur = np
         na(1:np) = a(1:np); nm(1:np) = m(1:np)
+        lc_ip = -1
         if (.not. turb) return
         do p = 1, np
             t_s = mat%rho * a(p) / (rho_g * v_th)
@@ -194,16 +213,16 @@ contains
         integer :: k
         call pair_rates(p, q, 1, dV, v_mean, K_shat, v_c, K_stick)
         do k = 1, GSD_NSPEED
-            v_imp(k) = impact_speed(pair_alpha(1), k)
+            v_imp(k) = impact_speed(pair_alpha(1), log_flux_above(pair_alpha(1)), k)
         end do
     end subroutine gsd_coll_fields
 
     subroutine pair_rates(p, q, ip, dV, v_mean, K_shat, v_c, K_stick)
         integer, intent(in) :: p, q, ip
         real(dp), intent(out) :: dV, v_mean, K_shat, v_c, K_stick
-        real(dp) :: pi, ap, aq, mp, mq, sig, dV2, br, alpha, u, f, chi, R12, E, msn
-        pi = acos(-1d0)
-        msn = sqrt(8d0 / (3d0 * pi)) * sqrt(1.5d0)
+        real(dp) :: pi, ap, aq, mp, mq, sig, dV2, br, alpha, u, f, chi, R12, msn
+        pi = pi_c
+        msn = msn_c
         ap = na(p); aq = na(q); mp = nm(p); mq = nm(q)
         sig = pi * (ap + aq)**2
         br = sqrt(3d0 * KB * T_g * (mp + mq) / (mp * mq))
@@ -216,16 +235,19 @@ contains
         K_shat = 0d0; K_stick = 0d0; v_c = 0d0
         if (do_shat) then
             u = max(alpha * mat%v_shat, 0d0)
-            f = exp(gsd_log1p(u**2) - u**2)
+            ! above u^2 = 760, u^2 - ln(1 + u^2) > 753: exp underflows to 0 exactly
+            f = 0d0
+            if (u**2 <= 760d0) f = exp(gsd_log1p(u**2) - u**2)
             K_shat = sig * v_mean * f
         end if
         if (do_coag) then
             R12 = ap * aq / (ap + aq)
-            E = mat%E_young / (2d0 * (1d0 - mat%nu**2))
-            v_c = 2.14d0 * F_STICK * sqrt((ap**3 + aq**3) / (ap + aq)**3) * mat%gamma**(5d0 / 6d0) &
-                & / (E**(1d0 / 3d0) * R12**(5d0 / 6d0) * sqrt(mat%rho))
+            v_c = 2.14d0 * F_STICK * sqrt((ap**3 + aq**3) / (ap + aq)**3) * g56_c &
+                & / (e13_c * R12**(5d0 / 6d0) * srho_c)
             chi = max(alpha * v_c, 0d0)
-            f = -gsd_expm1(gsd_log1p(chi**2) - chi**2)
+            ! above chi^2 = 45, chi^2 - ln(1 + chi^2) > 41 and expm1 is -1 exactly
+            f = 1d0
+            if (chi**2 <= 45d0) f = -gsd_expm1(gsd_log1p(chi**2) - chi**2)
             K_stick = sig * v_mean * f
         end if
     end subroutine pair_rates
@@ -256,16 +278,21 @@ contains
     end function turbulent_dv
 
     ! the impact speed [cm/s] of shattering channel k of a pair with alpha = (3/2)^1/2 / dV: the flux quantile
-    ! C(u) = C(U) (1 - (k - 1/2)/GSD_NSPEED) above U = alpha v_shat
-    real(dp) function impact_speed(alpha, k)
+    ! C(u) = C(U) (1 - (k - 1/2)/GSD_NSPEED) above U = alpha v_shat; lc = ln C(U) (log_flux_above, shared by the
+    ! pair's channels)
+    real(dp) function log_flux_above(alpha)
         real(dp), intent(in) :: alpha
-        integer, intent(in) :: k
-        real(dp) :: Ua, lc, ks, y, v_q
-        Ua = alpha * sqrt(max(mat%v_shat**2 + 0d0, 0d0))
+        real(dp) :: Ua
+        Ua = alpha * vsh_c
         Ua = max(Ua, 0d0)
-        lc = gsd_log1p(Ua**2) - Ua**2
-        ks = (dble(k - 1) + 0.5d0) / dble(GSD_NSPEED)
-        y = -(lc + gsd_log1p(-ks))
+        log_flux_above = gsd_log1p(Ua**2) - Ua**2
+    end function log_flux_above
+
+    real(dp) function impact_speed(alpha, lc, k)
+        real(dp), intent(in) :: alpha, lc
+        integer, intent(in) :: k
+        real(dp) :: y, v_q
+        y = -(lc + lks_c(k))
         v_q = gsd_flux_quantile(y) / alpha
         impact_speed = sqrt(max(v_q**2 - 0d0, mat%v_shat**2))
     end function impact_speed
@@ -284,7 +311,11 @@ contains
             rem(1) = nm(p) + nm(q)
             return
         end if
-        v = impact_speed(pair_alpha(ip), c)
+        if (ip /= lc_ip) then
+            lc_val = log_flux_above(pair_alpha(ip))
+            lc_ip = ip
+        end if
+        v = impact_speed(pair_alpha(ip), lc_val, c)
         call shatter(na(p), nm(p), nm(q), v, rem(1), frag(1), ahi(1))
         call shatter(na(q), nm(q), nm(p), v, rem(2), frag(2), ahi(2))
         alo = a_frag
