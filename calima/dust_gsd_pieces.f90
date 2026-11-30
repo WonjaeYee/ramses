@@ -85,10 +85,14 @@ module dust_gsd_pieces
             import :: c_double
             real(c_double), value :: x
         end function log1p
+        real(c_double) function cbrt(x) bind(c, name='cbrt')
+            import :: c_double
+            real(c_double), value :: x
+        end function cbrt
     end interface
 
     public :: gsd_chain_set, gsd_pieces_select, gsd_pieces, gsd_nodes, gsd_ip, gsd_mom, gsd_cubic_p, gsd_np_interp, &
-        & gsd_beta_reset, &
+        & gsd_beta_reset, gsd_cbrt, &
         & gsd_expm1, gsd_log1p
 
 contains
@@ -865,5 +869,11 @@ contains
         real(dp), intent(in) :: x
         gsd_log1p = log1p(x)
     end function gsd_log1p
+
+    ! the cube root (libm's cbrt: cheaper than x**(1/3), and correctly rounded where pow with the rounded 1/3 is not)
+    real(dp) function gsd_cbrt(x)
+        real(dp), intent(in) :: x
+        gsd_cbrt = cbrt(x)
+    end function gsd_cbrt
 
 end module dust_gsd_pieces
