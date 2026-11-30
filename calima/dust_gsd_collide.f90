@@ -32,7 +32,7 @@
 module dust_gsd_collide
     use amr_parameters, only: dp
     use dust_gsd_pieces, only: gsd_chain_t, gsd_pieces_t, GSD_NBMAX, gsd_pieces, gsd_nodes, gsd_beta_warm, gsd_beta_reset, &
-        & GSD_ALPHA_FRAG0
+        & GSD_ALPHA_FRAG0, gsd_cbrt
     use dust_gsd_collisions, only: GSD_NCH, GSD_NPAIR_MAX
     implicit none
     private
@@ -232,7 +232,7 @@ contains
                 mf(2*i+ia) = mn(ia+1,i+1)
                 wf(2*i+ia) = wn(ia+1,i+1)
                 mf1(2*i+ia+1) = mf(2*i+ia)
-                af(2*i+ia+1) = (3d0 * mf(2*i+ia) / (4d0 * pi * ch%rho))**(1d0 / 3d0)
+                af(2*i+ia+1) = gsd_cbrt(3d0 * mf(2*i+ia) / (4d0 * pi * ch%rho))
             end do
         end do
         call gsd_model_nodes(np, af, mf1)
