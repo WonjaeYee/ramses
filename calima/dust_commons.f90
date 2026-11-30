@@ -21,7 +21,9 @@ module dust_commons
     ! ==== Flags and logicals (read from nml) ====
     logical ::dust_log=.false.                   ! Activate dust logging (ODE solver stats: accept/reject/substep counts)
     logical ::dust_debug=.false.                 ! Debug diagnostics: the per-process dust mass budget (dM/dt; heavier), the
-                                                 ! TVA drift-clipping report, the test diagnostics (IRTRAP_DIAG)
+                                                 ! TVA drift-clipping report, the test diagnostics (IRTRAP_DIAG), the WDB06rt
+                                                 ! charge-solve check (charge_check_<rank>.bin: tests/dust_charge/README.md) and
+                                                 ! the comparison of predicted and served bins (rtg_debug_check)
     integer ::dust_solver_type=4                 ! Solver type: 1 = RK4, 2 = Anninos, 3 = RK54, 4 = Anninos-coupled
     logical ::solver_substepped=.true.           ! Whether the dust solver uses adaptive substepping (e.g. RK4, RK54)
     logical ::dust_only_rtadv=.false.            ! Activate dust chemistry only when RT is on
@@ -171,6 +173,7 @@ module dust_commons
     real(dp) :: rtg_predict_tol=0.2d0                  ! WDB06rt: first-order prediction from the cell's last full solve while
     real(dp) :: rtg_predict_tol_shape=0.3d0            ! |d ln| of the inputs <= tol and of each group's spectrum shape <= tol_shape
                                                        ! (0: always a full solve)
+    logical  :: rtg_lattice=.false.                    ! WDB06rt: the lattice closure LG5 of the charge (rtgroups_solve_lg) in place of the root and window
 
     ! ==== PAH modelling options (read from nml) ====
     character(LEN=30)::photolysis_model='RM2026'         ! Model for UV sublimation of PAHs
@@ -204,6 +207,11 @@ module dust_commons
     logical,dimension(1:ndchemtype) ::separate_refractive_index=.false. ! Whether the dust bin has separate refractive index tables for parallel and perpendicular waves
     real(dp)::slope_frag_func=1.3D0/3D0                  ! Fragment distribution (shattering and RATD) power-law slope
     real(dp)::errmax=0.1d0            ! Criterion for convergence in dust chemistry solver
+    real(dp)::dust_sput_T_min=0d0     ! PHYSICS OPTION: no thermal sputtering (dust, PAH) below this T [K] (0: always)
+    real(dp)::pah_photo_G0_min=0d0    ! PHYSICS OPTION: no PAH photolysis / cluster evaporation below this G0 (0: always)
+    real(dp)::dust_shat_phi_min=0d0   ! PHYSICS OPTION: no shattering for pairs with phi = E_imp/(m Q*) below this (0: all)
+    real(dp), dimension(1:max(ndust,1)) :: frag_edge = 0d0  ! smallest lower mass edge of the bins a target's fragments reach
+    real(dp)::frag_min_pow_fac=1d0    ! (1e-6)**slope_frag_func: m_min**s = m_max**s * this in the shattering fragments
     real(dp)::countmax=10000          ! Maximum number of iterations in dust chemistry solver
     real(dp)::GDinit=162d0            ! Initial gas-to-dust ratio (Def: 162 as given by Zubko et al. 2004)
     real(dp)::DTMinit=-1d0            ! Initial dust-to-metal ratio (Def: 1d-3)
@@ -324,6 +332,7 @@ module dust_commons
     type(DustProcess),dimension(:),allocatable::pah_processes_list ! List of the DustProcess types to use in the PAH chemistry solver
     integer::ndust_processes=0                     ! Number of dust processes activated (length of dust_processes_list)
     integer::npah_processes=0                      ! Number of PAH processes activated (length of pah_processes_list)
+    integer::coulomb_jmax=huge(1)         ! the highest impactor charge whose Coulomb factor a process reads (dust_init)
     logical::Coulomb_precompute=.false.   ! whether to precompute the Coulomb focusing factor at beginning of dust_fine
     logical::comp_sigma_turb=.false.            ! Activate the computation of turbulent velocity dispersion
     logical::carry_gas_ions=.false.       ! Whether to carry the individual ion densities for gas species

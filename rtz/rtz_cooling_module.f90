@@ -30,7 +30,7 @@ module rtz_cooling_module
 
    private   ! default
    public rtz_solve_cooling, rtz_set_model, PHrate, T2_min_fix, signc_dust, &
-          rtz_run_single_cell_test
+          rtz_run_single_cell_test, rtg_consts_level
 
    ! real(dp),parameter::T2_min_fix=1d-2 ! Min temperature [K]
    real(dp),parameter::T2_min_fix=1d0 ! Min temperature [K]
@@ -40,6 +40,9 @@ module rtz_cooling_module
    ! The substep tolerances T_frac, x_frac, Np_frac, Fp_frac are namelist parameters now
    ! (rtz_T_frac, rtz_x_frac, rtz_Np_frac, rtz_Fp_frac in &RT_PARAMS, rt_parameters.f90)
    real(dp),dimension(nGroups, 3)::signc_dust
+   ! the level whose group constants (rtz_updateRTGroups_CoolConstants) are current: set by cooling_fine for the
+   ! duration of its call (the group properties do not change within it), -1 otherwise
+   integer, save :: rtg_consts_level = -1
    real(dp), save :: t_rad = 0.0_dp
    real(dp), save :: t_cool = 0.0_dp
    real(dp), save :: t_dust = 0.0_dp
@@ -280,7 +283,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
    loopCodes10(:,0:nslot) = 0
 
 #ifdef RT
-   call rtz_updateRTGroups_CoolConstants(ilevel)
+   if (rtg_consts_level /= ilevel) call rtz_updateRTGroups_CoolConstants(ilevel)
 #endif
    ! Store some temporary variables reduce computations
    one_over_T_FRAC = 1d0 / rtz_T_frac
@@ -955,6 +958,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       integer:: el_h, st_h, oel_h, ost_h, it_hhe, ns_h, isub_hhe
       logical:: hhe_converged, he_on
       logical:: ne_sync                       ! the next ion update sums ne over all ions again
+      real(dp):: inv_nH_ion                   ! 1/n_H in the element loop
       real(dp):: dust_effective_number_density, dust_to_gas_mass_ratio_over_mw
       real(dp):: HI_number_density, HII_number_density
       real(dp):: paired_ion_number_density
@@ -973,6 +977,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       real(dp):: alpha_H2_loc, beta_H2_loc, cr_H2, de_H2, xH2_loc, xH2_loc_eq, f_shd, f_shd_CO, sh2_loc
       real(dp):: tau_dust_FUV, tau_dust_LW, tau_dust_CO, sco_loc
       real(dp) :: trans_dust
+      logical :: band_later   ! the CALIMA block sets trans_dust and f_shd_CO's dust factor (P3)
       real(dp) :: bg_dust, bg_CO   ! mode 3: the background's shielding for the grains and metals, and for CO
 #ifdef CALIMA
       integer :: n_lw, n_fuv
@@ -1164,8 +1169,15 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          eqm_tau_dust_LW_new = tau_dust_LW ; eqm_tau_dust_CO_new = tau_dust_CO
       end if
 #endif
-      ! the grains' FUV field: advected_G0 * trans_dust + UV_background_G0 (times bg_dust in mode 3)
-      trans_dust = lw_transmission(tau_dust_FUV, 0d0)
+      ! the grains' FUV field: advected_G0 * trans_dust + UV_background_G0 (times bg_dust in mode 3). With CALIMA
+      ! and RT the block before the cooling sets trans_dust and the dust factor of f_shd_CO from the groups
+      ! (its condition: band_later), and nothing reads them before: not computed here then
+      band_later = .false.
+#if defined(CALIMA) && defined(RT)
+      band_later = rt_advect .and. rtz_equilibrium_test .le. 0 .and. rt_c_cgs(ilevel) > 0d0
+#endif
+      trans_dust = 1d0
+      if (.not. band_later) trans_dust = lw_transmission(tau_dust_FUV, 0d0)
       ! local H2 line self-shielding
       sh2_loc = 1d0
       if (isH2_rtz) &
@@ -1178,7 +1190,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          if (rtz_shielding_config .ge. 2) then
             sco_loc = comp_SCO(nCO(icell), 0.5d0*nElement_dep(1)*dXion(1,3), dx_SS_H2(icell))
             f_shd_CO = sco_loc
-            if (rtz_shielding_config .ge. 3) f_shd_CO = sco_loc * lw_transmission(tau_dust_CO, 0d0)
+            if (rtz_shielding_config .ge. 3 .and. .not. band_later) f_shd_CO = sco_loc * lw_transmission(tau_dust_CO, 0d0)
          end if
       end if
       ! Mode 3: the background is the field of the test and is shielded as the rest is: through the dust
@@ -1515,9 +1527,16 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
             call reduce_flux(dFp(:,igroup),dNp(igroup)*rt_c_cgs(ilevel))
 
             do idim=1,ndim
-               dUU = ABS(dFp(idim,igroup)-Fp(idim,igroup,icell))           &
+               if (rtz_Fp_check_cN .and. .not. (rt_isIR .and. igroup == iIR)) then
+                  ! the change against c (Np + Np_MIN), the largest flux the photons can carry (rt_parameters)
+                  dUU = ABS(dFp(idim,igroup)-Fp(idim,igroup,icell))           &
+                        / (Np(igroup,icell)*rt_c_cgs(ilevel)+Np_MIN*rt_c_cgs(ilevel)) &
+                        * one_over_Fp_FRAC
+               else
+                  dUU = ABS(dFp(idim,igroup)-Fp(idim,igroup,icell))           &
                      / (ABS(Fp(idim,igroup,icell))+Np_MIN*rt_c_cgs(ilevel))         &
                      * one_over_Fp_FRAC
+               end if
                fracMax=MAX(fracMax,dUU)   ! To check if ddt can be increased
                if(dUU .gt. 1d0) then
                   dt_rec = 0.9d0 * ddt(icell) / sqrt(2.d0+fracMax)
@@ -1625,11 +1644,6 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       ! this substep. Needs rt_advect (dustRp from compute_dust_rad_rates); the equilibrium tests
       ! keep the isotropic values above.
       if (rt_advect .and. rtz_equilibrium_test.le.0 .and. dust_helper%local_c > 0d0) then
-         call dust_shield_tau(nElement_dep(1), dx_SS_H2(icell), dust_to_gas_mass_ratio_over_mw, 0, &
-                              tau_dust_FUV, tau_dust_LW, tau_dust_CO)
-         trans_fuv = lw_transmission(tau_dust_FUV, 0d0)
-         trans_lw  = lw_transmission(tau_dust_LW, 0d0)
-         trans_co  = lw_transmission(tau_dust_CO, 0d0)
          n_lw = 0 ; n_fuv = 0
          sum_lw = 0d0 ; wsum_lw = 0d0 ; mean_lw = 0d0
          sum_fuv = 0d0 ; wsum_fuv = 0d0 ; mean_fuv = 0d0
@@ -1648,6 +1662,14 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                sum_fuv = sum_fuv + dNp(igroup) * group_egy(igroup) * trans_g
             end if
          end do
+         ! a band without groups: the isotropic transmission of the local grains
+         if (n_lw == 0 .or. n_fuv == 0) then
+            call dust_shield_tau(nElement_dep(1), dx_SS_H2(icell), dust_to_gas_mass_ratio_over_mw, 0, &
+                                 tau_dust_FUV, tau_dust_LW, tau_dust_CO)
+            trans_fuv = lw_transmission(tau_dust_FUV, 0d0)
+            trans_lw  = lw_transmission(tau_dust_LW, 0d0)
+            trans_co  = lw_transmission(tau_dust_CO, 0d0)
+         end if
          ! no photons in the band: the plain mean over its groups
          if (n_lw > 0) then
             trans_lw = mean_lw / n_lw
@@ -2425,6 +2447,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       end if
 
       ! Loop over all elements
+      inv_nH_ion = 1.d0 / nElement_dep(1)                    ! for x_e after each ion update
       do iElement = 1,n_elements
          if (elements(iElement)%atomic_number > 0) then
             if (rtz_hhe_implicit .and. iElement <= 2) cycle   ! solved above
@@ -2826,8 +2849,8 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                else
                   ne = ne + nElement_dep(iElement) * (dXion(iElement,iIon) - x_old) * real(iIon - 1, dp)
                end if
-               xe = ne / nElement_dep(1)
-               phi_s = secondary_cr_rates(xe)
+               xe = ne * inv_nH_ion                     ! inv_nH_ion = 1/n_H, set before the element loop
+               phi_s = (1.d0 - xe * (1.d0 / 1.2d0)) * (0.670d0 / (1.d0 + 20.d0 * xe))   ! secondary_cr_rates
                total_cosmic_ray_ionization_rate = primary_cosmic_ray_ionization_rate * (1.d0 + phi_s)
 
                ! Update mu and T --> only H and He (others don't matter)
