@@ -62,7 +62,8 @@ module dust_gsd_collisions
     logical :: do_shat = .false., do_coag = .false., turb = .false.
     real(dp) :: a_frag = 0d0, Q_D = 0d0, T_g = 0d0, tau_L = 0d0, tau_eta = 0d0, rho_g = 0d0, v_th = 0d0, v_g = 0d0
     integer :: np_cur = 0
-    real(dp), dimension(1:2*GSD_NBMAX) :: na, nm, nSt, nSs, nys
+    real(dp), dimension(1:2*GSD_NBMAX) :: na, nm, nSt, nSs, nys, na56
+    logical :: need_vc = .false.          ! the test mode's fields: the full coagulation threshold
     real(dp), dimension(1:GSD_NPAIR_MAX) :: pair_alpha
     ! per cell (gsd_coll_set): pi, the mean-speed factor, the material's factors of the Chokshi threshold, |v_shat|;
     ! per quantile row: e^z_min and the channels' log(1 - (k - 1/2)/n); per pair: the flux above the threshold
@@ -146,22 +147,37 @@ contains
     end subroutine gsd_coll_set
 
     ! y* = t*/t_s of Ormel & Cuzzi's eq. 21d for St = t_s/tau_L (the mirror's ormel_cuzzi_y_star)
+    ! (the root of g(y) = 2/3 y (y - 1)^2 - 1/(1 + y) + St/(1 + St) on [0, 1.6], increasing there with g' >= 0.12:
+    ! Newton steps kept inside the bracket, bisecting when a step leaves it; 1.6 when g(1.6) <= 0, St -> 0. The
+    ! mirror bisects 60 times, so the two agree to round-off)
     real(dp) function gsd_coll_ystar(St)
         real(dp), intent(in) :: St
-        real(dp) :: rhs, lo, hi, mid, f
+        real(dp) :: rhs, lo, hi, y, g, dg, yn
         integer :: it
         rhs = -St / (1d0 + St)
         lo = 0d0; hi = 1.6d0
+        if (2d0 / 3d0 * hi * (hi - 1d0)**2 - 1d0 / (1d0 + hi) - rhs <= 0d0) then
+            gsd_coll_ystar = hi
+            return
+        end if
+        y = 0.8d0
         do it = 1, 60
-            mid = 0.5d0 * (lo + hi)
-            f = 2d0 / 3d0 * mid * (mid - 1d0)**2 - 1d0 / (1d0 + mid) - rhs
-            if (f < 0d0) then
-                lo = mid
+            g = 2d0 / 3d0 * y * (y - 1d0)**2 - 1d0 / (1d0 + y) - rhs
+            if (g < 0d0) then
+                lo = y
             else
-                hi = mid
+                hi = y
             end if
+            dg = 2d0 / 3d0 * (y - 1d0) * (3d0 * y - 1d0) + 1d0 / (1d0 + y)**2
+            yn = y - g / dg
+            if (.not. (yn > lo .and. yn < hi)) yn = 0.5d0 * (lo + hi)
+            if (abs(yn - y) <= 2d-16 * y .or. hi - lo <= 2d-16 * hi) then
+                y = yn
+                exit
+            end if
+            y = yn
         end do
-        gsd_coll_ystar = 0.5d0 * (lo + hi)
+        gsd_coll_ystar = y
     end function gsd_coll_ystar
 
     !------------------------------------------------------------
@@ -175,6 +191,11 @@ contains
         np_cur = np
         na(1:np) = a(1:np); nm(1:np) = m(1:np)
         lc_ip = -1
+        if (do_coag) then
+            do p = 1, np
+                na56(p) = a(p)**(5d0 / 6d0)
+            end do
+        end if
         if (.not. turb) return
         do p = 1, np
             t_s = mat%rho * a(p) / (rho_g * v_th)
@@ -211,7 +232,9 @@ contains
         real(dp), intent(out) :: dV, v_mean, K_shat, v_c, K_stick
         real(dp), dimension(:), intent(out) :: v_imp
         integer :: k
+        need_vc = .true.
         call pair_rates(p, q, 1, dV, v_mean, K_shat, v_c, K_stick)
+        need_vc = .false.
         do k = 1, GSD_NSPEED
             v_imp(k) = impact_speed(pair_alpha(1), log_flux_above(pair_alpha(1)), k)
         end do
@@ -220,7 +243,7 @@ contains
     subroutine pair_rates(p, q, ip, dV, v_mean, K_shat, v_c, K_stick)
         integer, intent(in) :: p, q, ip
         real(dp), intent(out) :: dV, v_mean, K_shat, v_c, K_stick
-        real(dp) :: pi, ap, aq, mp, mq, sig, dV2, br, alpha, u, f, chi, R12, msn
+        real(dp) :: pi, ap, aq, mp, mq, sig, dV2, br, alpha, u, f, chi, R12, msn, vlb
         pi = pi_c
         msn = msn_c
         ap = na(p); aq = na(q); mp = nm(p); mq = nm(q)
@@ -239,6 +262,15 @@ contains
             f = 0d0
             if (u**2 <= 760d0) f = exp(gsd_log1p(u**2) - u**2)
             K_shat = sig * v_mean * f
+        end if
+        if (do_coag .and. .not. need_vc) then
+            ! v_c >= 2.14 F_stick (1/2) gamma^5/6 / (E^1/3 min(a)^5/6 rho^1/2): if even that bound saturates the
+            ! factor (chi^2 > 45), it is 1, as with the full threshold
+            vlb = 2.14d0 * F_STICK * 0.5d0 * g56_c / (e13_c * min(na56(p), na56(q)) * srho_c)
+            if ((alpha * vlb)**2 > 45d0 * (1d0 + 1d-12)) then
+                K_stick = sig * v_mean * 1d0
+                return
+            end if
         end if
         if (do_coag) then
             R12 = ap * aq / (ap + aq)
