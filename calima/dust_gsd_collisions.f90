@@ -71,6 +71,8 @@ module dust_gsd_collisions
     real(dp), dimension(1:GSD_NSPEED) :: lks_c = 0d0
     integer :: lc_ip = -1
     real(dp) :: lc_val = 0d0
+    logical :: mat_set = .false.
+    real(dp) :: m_gam = 0d0, m_E = 0d0, m_nu = 0d0, m_rho = 0d0, m_vsh = 0d0
 
     public :: gsd_quantile_set, gsd_flux_quantile, gsd_coll_set, gsd_coll_nodes, gsd_coll_rates, &
         & gsd_coll_products, gsd_coll_fields, gsd_coll_ystar
@@ -120,15 +122,21 @@ contains
         pi = acos(-1d0)
         mat = m
         do_shat = shat; do_coag = coag
-        pi_c = pi
-        msn_c = sqrt(8d0 / (3d0 * pi)) * sqrt(1.5d0)
-        g56_c = mat%gamma**(5d0 / 6d0)
-        e13_c = (mat%E_young / (2d0 * (1d0 - mat%nu**2)))**(1d0 / 3d0)
-        srho_c = sqrt(mat%rho)
-        vsh_c = sqrt(max(mat%v_shat**2 + 0d0, 0d0))
-        do it = 1, GSD_NSPEED
-            lks_c(it) = gsd_log1p(-((dble(it - 1) + 0.5d0) / dble(GSD_NSPEED)))
-        end do
+        if (.not. (mat_set .and. mat%gamma == m_gam .and. mat%E_young == m_E .and. mat%nu == m_nu .and. &
+                & mat%rho == m_rho .and. mat%v_shat == m_vsh)) then
+            ! the material's constants (the same chain's material on every call: computed when it changes)
+            pi_c = pi
+            msn_c = sqrt(8d0 / (3d0 * pi)) * sqrt(1.5d0)
+            g56_c = mat%gamma**(5d0 / 6d0)
+            e13_c = (mat%E_young / (2d0 * (1d0 - mat%nu**2)))**(1d0 / 3d0)
+            srho_c = sqrt(mat%rho)
+            vsh_c = sqrt(max(mat%v_shat**2 + 0d0, 0d0))
+            do it = 1, GSD_NSPEED
+                lks_c(it) = gsd_log1p(-((dble(it - 1) + 0.5d0) / dble(GSD_NSPEED)))
+            end do
+            m_gam = mat%gamma; m_E = mat%E_young; m_nu = mat%nu; m_rho = mat%rho; m_vsh = mat%v_shat
+            mat_set = .true.
+        end if
         lc_ip = -1
         a_frag = afrag
         Q_D = mat%P1 / (2d0 * mat%rho)
