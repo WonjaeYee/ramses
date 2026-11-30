@@ -74,6 +74,14 @@ def prepare(case, rundir, label=""):
     x = (np.arange(ncell) + 0.5) / ncell
     kw = {k: case[k] for k in ("rho_contrast", "w", "m", "u0", "gsd") if k in case}
     rho, u, p, f = C.profile(lay, case["prof"], x, conc=case["conc"], **kw)
+    if case.get("bc") == "inflow":
+        # an imposed inflow on the left with the left cell's state (var_bound: its fractions, as the IC table), the
+        # GSD number slots left 0 (only the masses given: the ghost takes the single-moment state, NGSD=1), outflow
+        # on the right
+        vb = "\n".join(f"var_bound(1,{k + 1})={0.0 if lay.kind[k] == 'gsdN' else f[k, 0]:.17e}" for k in range(lay.n))
+        sub["boundary"] = ("nboundary=2\nibound_min=-1,+1\nibound_max=-1,+1\nbound_type=3,2\n"
+                           f"d_bound={rho[0]:.17e},{rho[0]:.17e}\nu_bound={u[0]:.17e},{u[0]:.17e}\n"
+                           f"p_bound={p[0]:.17e},{p[0]:.17e}\n" + vb)
     C.write_ic_table(os.path.join(rundir, "ic_table.dat"), lay, x, rho, u, p, f)
     nml = os.path.join(rundir, case["test"] + ".nml")
     C.write_namelist(nml, lay, os.path.join(TESTDIR, case["test"], case["test"] + ".nml"), **sub)

@@ -39,7 +39,7 @@ sys.path.insert(0, HERE)
 import ps_cases as C  # noqa: E402
 
 ROUNDOFF = dict(top=1e-12, child=1e-10, child_abs=1e-12, slot=1e-12, ionmass=1e-12, gsd_real=1e-12, gsd_state=1e-12,
-                gsd_nmass=1e-12,
+                gsd_nmass=1e-12, gsd_clips=0.0, gsd_inflow=1e-10,
                 mass=1e-12, neg=-1e-14)
 
 
@@ -118,9 +118,13 @@ def gsd_metrics(lay, snaps, case, bounds):
     """GSD (NGSD=1): the worst excursion of a bin's M/Ntilde beyond its bounds (gsd_real); the worst relative change of
     a number slot's box mass (gsd_nmass); for a uniform in-bin state, the worst |M/Ntilde / r0 - 1| (gsd_state). With
     the chemistry on (case 'chem': the dust update changes the in-bin state in time) gsd_state is the box's spread,
-    max/min of M/Ntilde - 1 over the cells (a uniform box stays uniform)."""
+    max/min of M/Ntilde - 1 over the cells (a uniform box stays uniform). With an inflow (case bc 'inflow'), the worst
+    |Ntilde/M - 1| of the 4 cells next to it at the last output (gsd_inflow): what flowed in from a ghost given
+    masses only is at the single-moment state (Ntilde = M), through the gas flux and the drift alike."""
     ndim = case.get("ndim", 1)
     res = dict(gsd_real=[], gsd_nmass=[])
+    if case.get("bc") == "inflow":
+        res["gsd_inflow"] = []
     n0 = None
     if case.get("gsd") == "uniform":
         res["gsd_state"] = []
@@ -140,6 +144,10 @@ def gsd_metrics(lay, snaps, case, bounds):
                 else:
                     state = max(state, float(np.max(np.abs(r / r0 - 1.0))))
         res["gsd_real"].append(real)
+        if "gsd_inflow" in res and d is snaps[-1]:
+            near = np.argsort(d["x"])[:4]
+            res["gsd_inflow"].append(max(float(np.max(np.abs(d[lay.rnames[kn]][near] / d[lay.rnames[k]][near] - 1.0)))
+                                         for k, kn in lay.gsd_pairs))
         nm = np.array([(d["density"] * d[lay.rnames[kn]] * d["dx"] ** ndim).sum() for _, kn in lay.gsd_pairs])
         n0 = nm if n0 is None else n0
         res["gsd_nmass"].append(float(np.max(np.abs(nm / n0 - 1.0))))
@@ -249,8 +257,10 @@ def check(rundir, bounds_file=None, do_plot=True):
         res.update(gsd_metrics(lay, snaps, case, gsd_bounds(rundir)))
         res["gsd_clips"] = [float(gsd_clips(rundir))]
         g |= {"gsd_real", "gsd_state"}
-        if res["gsd_clips"][0] == 0 and not case.get("chem"):
-            g |= {"gsd_nmass"}            # a clip, or a dust update, moves the numbers
+        if res["gsd_clips"][0] == 0 and not case.get("chem") and case.get("bc", "periodic") == "periodic":
+            g |= {"gsd_nmass"}            # a clip, a dust update or an inflow moves the numbers
+        if case.get("bc") == "inflow":
+            g |= {"gsd_clips", "gsd_inflow"}   # the ghost's numbers (var_bound gives masses only)
     if os.environ.get("PS_STRICT"):     # hold any scheme to what the consistent scheme guarantees
         g = guaranteed("cma", case)
     bounds = {}
@@ -258,7 +268,7 @@ def check(rundir, bounds_file=None, do_plot=True):
         bounds = json.load(open(bounds_file)).get(case["id"], {})
     verdicts = {}; vals = {}
     for k in ("top", "child", "child_abs", "slot", "ionmass", "mass", "neg", "L1_top", "L1_ion", "gsd_real",
-              "gsd_state", "gsd_nmass", "gsd_clips"):
+              "gsd_state", "gsd_nmass", "gsd_clips", "gsd_inflow"):
         if k not in res:
             continue
         v = min(res[k]) if k == "neg" else max(res[k])

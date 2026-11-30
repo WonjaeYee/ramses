@@ -12,6 +12,11 @@ its number, as Ñ = N·m_ref, beside its mass M.
   states next to the bins' bounds;
 - hot dense gas with grain and PAH sputtering (the dust update moves the masses only; the PAH bins empty during the
   run).
+- an imposed inflow (`bound_type=3`) whose `var_bound` gives the bins' masses only, with the dust drifting: the ghost
+  takes the single-moment state (`gsd_fill_number`, as an initial condition), and the cells next to the inflow hold it
+  to round-off (gsd_inflow), with no clip. No twin (the drift is NGSD=1's per-moment TVA). The hydro faces and the
+  drift already take a cell with mass and no number at that state, so this case does not tell the boundary fill from
+  its absence in those cells; it guards what flows in.
 
 PASS if:
 - **twin**: every field the twin has (rho, velocity, pressure, every passive scalar) is bit for bit the same in both

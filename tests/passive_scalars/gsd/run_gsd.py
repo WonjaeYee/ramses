@@ -68,6 +68,10 @@ def main():
             # NGSD=1 sputters the grains by the GSD cell operator (process 3): the twin differs by design
             print("  SKIP twin      (thermal sputtering: the GSD remap with NGSD=1, the ODE in the twin)")
             r["twin"] = "SKIP"
+        elif case.get("drift"):
+            # NGSD=1 drifts N and M per moment (process 2), NGSD=0 one TVA per bin: the twin differs by design
+            print("  SKIP twin      (drift: the per-moment TVA with NGSD=1)")
+            r["twin"] = "SKIP"
         else:
             diff = twin_differences(os.path.join(rundir, "gsd"), os.path.join(rundir, "twin"))
             print(f"  {'PASS' if not diff else 'FAIL'} twin      " + ("bit for bit" if not diff else ", ".join(diff[:6])))

@@ -373,6 +373,13 @@ def gsd_cases(quick=False):
             c.update(levelmin=6, levelmax=8, amr=True)
         c.update(kw)
         out.append(c)
+    # an imposed inflow boundary whose var_bound sets only the bins' masses (their number slots 0), with the dust
+    # drifting (the per-moment TVA reads the ghost's N and M; the hydro faces take a cell with no number at the
+    # single-moment state anyway): the ghost takes the single-moment state, as an initial condition does
+    # (make_boundary_hydro: gsd_fill_number), so what flows in is realisable and nothing is clipped. Not a uniform
+    # in-bin state (the ghost's differs from the box's); no twin (NGSD=0's TVA is the single-moment one)
+    out.append(dict(test="gsd", set="HHeCO_gsd", prof="smooth", conc="solar", gsd="varying", grid="uniform", slope=1,
+                    tend=0.5, levelmin=7, levelmax=7, bc="inflow", ghost="masses", m=4, drift=0.3))
     # the dust update: hot dense gas (1e6 K, n_H ~ 100) with grain and PAH sputtering, which empties the PAH bins in
     # the run. The PAH bins' numbers follow their masses at a fixed in-bin state (the ODE); the grains sputter by the
     # GSD cell operator (RAMSES process 3: the RM2026 yields, gsd_tables_dir), so the NGSD=0 twin differs and run_gsd
