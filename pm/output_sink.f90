@@ -37,7 +37,7 @@ subroutine output_sink_csv(filename)
           ',',delta_mass(isink),&
           ',',rho_gas(isink),',',c2sink(isink),',',eps_sink(isink),&
           ',',vel_gas(isink,1),',',vel_gas(isink,2),',',vel_gas(isink,3),&
-          ',',msmbh(isink),',',dmfsink(isink),',',sinkint_level,',',msink_actual(isink),&
+          ',',msmbh(isink),',',dmfsink(isink),',',sinkint_level,',',msink_zams(isink),&
           ',',evolution_flag(isink),',',main_sequence_time(isink)
      do i = 1, NMETALS
         write(123, '(A1,ES20.10E3)', advance='no') ',',sink_metallicity(isink, i)

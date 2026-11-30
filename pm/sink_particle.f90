@@ -237,12 +237,28 @@ subroutine create_cloud_from_sink
                        ! check if direct_force is turned on
                        if(mass_sink_direct_force .ge. 0.0)then
                           if(msink(isink)<mass_sink_direct_force*M_sun/(scale_d*scale_l**ndim))then
+#ifdef INDIVIDUAL_SINK_STARS
+                             if (use_zams_mass_for_pms_poisson .and. abs(evolution_flag(isink))==1) then
+                                mp(indp)=msink_zams(isink)/dble(ncloud_sink_massive)
+                             else
+                                mp(indp)=msink(isink)/dble(ncloud_sink_massive)
+                             end if
+#else
                              mp(indp)=msink(isink)/dble(ncloud_sink_massive)
+#endif
                           else
                              mp(indp)=0
                           endif
                        else
+#ifdef INDIVIDUAL_SINK_STARS
+                          if (use_zams_mass_for_pms_poisson .and. abs(evolution_flag(isink))==1) then
+                             mp(indp)=msink_zams(isink)/dble(ncloud_sink_massive)
+                          else
+                             mp(indp)=msink(isink)/dble(ncloud_sink_massive)
+                          end if
+#else
                           mp(indp)=msink(isink)/dble(ncloud_sink_massive)
+#endif
                        endif
                     else
                        mp(indp)        = 0
@@ -810,12 +826,12 @@ subroutine grow_sink(ilevel,on_creation)
            ! Pop III case
            if (star_met.lt.z_crit_pop3) then
               ! Get the main-sequence lifetime
-              ms_lifetime = get_pop3_lifetime_myr(msink_actual(isink))
+              ms_lifetime = get_pop3_lifetime_myr(msink_zams(isink))
 
               ! Check if the stellar age is older than the main-sequence lifetime
               if (star_age_Myr.gt.ms_lifetime) then
                  if (myid.eq.1) then
-                    write(*,*) "Sink ",isink," with mass ",msink_actual(isink)* scale_m/M_sun," exploded as a Pop III SN at an age of",star_age_Myr
+                    write(*,*) "Sink ",isink," with mass ",msink_zams(isink)* scale_m/M_sun," exploded as a Pop III SN at an age of",star_age_Myr
                  end if
 
                  evolution_flag(isink) = 2
@@ -827,7 +843,7 @@ subroutine grow_sink(ilevel,on_creation)
                  do iElement = 1,27
                     if (elements(iElement)%atomic_number .gt. 0) then
                        counter = counter + 1
-                       loc_metal_yield(counter) = get_popIII_ejecta(msink_actual(isink) * scale_m/M_sun, iElement, is_hn)
+                       loc_metal_yield(counter) = get_popIII_ejecta(msink_zams(isink) * scale_m/M_sun, iElement, is_hn)
                     end if
                  end do
                  msink(isink) = msink(isink) - (sum(loc_metal_yield) / (scale_m/M_sun))
@@ -840,17 +856,17 @@ subroutine grow_sink(ilevel,on_creation)
               ! get [alpha/Fe]
               ! hard-coded! should be modified to handle general cases
               star_alpha_over_Fe = log10(sum(sink_metallicity(isink,5:9)/(/15.999, 20.180, 24.305, 28.086, 32.065/))/(sink_metallicity(isink,10)/55.845)) - 1.32238560
-              ! ms_lifetime = interpolate_popII_age(msink_actual(isink) * scale_m/M_sun)
+              ! ms_lifetime = interpolate_popII_age(msink_zams(isink) * scale_m/M_sun)
               l_abs=(lsink(isink,1)**2+lsink(isink,2)**2+lsink(isink,3)**2)**0.5d0
               l_max=msink(isink)*sqrt(factG*msink(isink)*(dble(ir_cloud)*dx_min))
-              ms_lifetime = get_stellar_lifetime(real(star_met_fe, sp), real(star_alpha_over_fe, sp), real(l_abs/l_max, sp), real(msink_actual(isink)*scale_m/M_sun, sp))
+              ms_lifetime = get_stellar_lifetime(real(star_met_fe, sp), real(star_alpha_over_fe, sp), real(l_abs/l_max, sp), real(msink_zams(isink)*scale_m/M_sun, sp))
 
               ! Check if the stellar age is older than the main-sequence lifetime
               ! write(*,*)'Pop II case - star_age_Myr and ms_lifetime', star_age_Myr, ms_lifetime
               if (star_age_Myr.gt.ms_lifetime) then
                  if (myid.eq.1) then
                   write(*,*)'star_age_Myr:',star_age_Myr,'ms_lifetime:',ms_lifetime
-                    write(*,*) "Sink ",isink," with mass ",msink_actual(isink)* scale_m/M_sun," exploded as a CCSN at an age of",star_age_Myr
+                    write(*,*) "Sink ",isink," with mass ",msink_zams(isink)* scale_m/M_sun," exploded as a CCSN at an age of",star_age_Myr
                  end if
 
                  ! Update the evolution flag
@@ -860,12 +876,12 @@ subroutine grow_sink(ilevel,on_creation)
                  star_met = (10.d0**(star_met - 8.69d0)) * 0.02d0
 
                  ! Now get the mass loss for normal SN
-                 if (msink_actual(isink).ge.8.d0) then 
+                 if (msink_zams(isink)*scale_m/M_sun.ge.8.d0) then 
                     counter = 0
                     do iElement = 1,27
                        if (elements(iElement)%atomic_number .gt. 0) then
                           counter = counter + 1
-                          loc_metal_yield(counter) = get_portinari_ejecta_mass(star_met, msink_actual(isink) * scale_m/M_sun, iElement)
+                          loc_metal_yield(counter) = get_portinari_ejecta_mass(star_met, msink_zams(isink) * scale_m/M_sun, iElement)
                        end if
                     end do
                     msink(isink) = msink(isink) - (sum(loc_metal_yield) / (scale_m/M_sun))
@@ -877,10 +893,10 @@ subroutine grow_sink(ilevel,on_creation)
                  ! get [alpha/Fe]
                  ! hard-coded! should be modified to handle general cases
                  star_alpha_over_Fe = log10(sum(sink_metallicity(isink,5:9)/(/15.999, 20.180, 24.305, 28.086, 32.065/))/(sink_metallicity(isink,10)/55.845)) - 1.32238560
-                 ! msink_actual in code unit (not 100% sure...) ... is it the initial mass??
+                 ! msink_zams in code unit, the ZAMS mass
                  t_pre = real((t-dtnew(ilevel)-main_sequence_time(isink))*scale_t/(365.25*24*60*60), sp)
                  t_now = real((t-main_sequence_time(isink))*scale_t/(365.25*24*60*60), sp)
-                 mist_prop = get_stellar_properties(real(star_met_fe, sp), real(star_alpha_over_Fe, sp), real(l_abs/l_max, sp), real(msink_actual(isink)*scale_m/M_sun, sp), t_now, t_pre)
+                 mist_prop = get_stellar_properties(real(star_met_fe, sp), real(star_alpha_over_Fe, sp), real(l_abs/l_max, sp), real(msink_zams(isink)*scale_m/M_sun, sp), t_now, t_pre)
                  ! counter = 0
                  ! hard-coded: in the MIST sample, Ca is included but it is not handled in RTZ
                  ! loc_metal_yield(1:9) = -mist_prop(5:13) ! these do not need to be divided?
@@ -900,20 +916,20 @@ subroutine grow_sink(ilevel,on_creation)
 
         ! Check if there has been a SNIa
         ! ?? star_met could have been changed?
-        if (star_met.ge.z_crit_pop3 .and. msink_actual(isink).ge.MAX(group_mass,3.d0) .and. msink_actual(isink).lt.8.d0 .and. evolution_flag(isink).eq.2) then 
+        if (star_met.ge.z_crit_pop3 .and. msink_zams(isink)*scale_m/M_sun.ge.MAX(group_mass,3.d0) .and. msink_zams(isink)*scale_m/M_sun.lt.8.d0 .and. evolution_flag(isink).eq.2) then 
 
            ! Get the age of the star
            star_age_Myr = getStarAgeMyr(main_sequence_time(isink))
 
            ! Get the main-sequence lifetime
-           ms_lifetime = get_stellar_lifetime_low_mass(star_met,msink_actual(isink) * scale_m/M_sun)
+           ms_lifetime = get_stellar_lifetime_low_mass(star_met,msink_zams(isink) * scale_m/M_sun)
 
            ! Stochastically sample SNIa
            is_sn = get_SNIa_prob(imf_m0,imf_m1,imf_m2,imf_a1,imf_a2,group_mass,star_age_Myr,ms_lifetime,isink)   
 
            if (is_sn) then 
               if (myid.eq.1) then
-                 write(*,*) "Sink ",isink," with mass ",msink_actual(isink)* scale_m/M_sun," exploded as a SNIa at an age of",star_age_Myr
+                 write(*,*) "Sink ",isink," with mass ",msink_zams(isink)* scale_m/M_sun," exploded as a SNIa at an age of",star_age_Myr
               end if
 
               ! Get the mass loss
@@ -932,7 +948,7 @@ subroutine grow_sink(ilevel,on_creation)
         end if
 
         ! Check if we are on the main-sequence
-        if (msink(isink).ge.msink_actual(isink)) then
+        if (msink(isink).ge.msink_zams(isink)) then
 
            ! If the star is pre main-sequence put it on the main sequence
            if (ABS(evolution_flag(isink)).eq.1) then
@@ -947,16 +963,16 @@ subroutine grow_sink(ilevel,on_creation)
               ! If it's a group of low mass stars, set the flag to -2
               if (evolution_flag(isink).eq.1) then
                  if (myid.eq.1) then
-                    write(*,*) "Sink ",isink," with mass ",msink_actual(isink) * scale_m/M_sun," reached the main-sequence"
+                    write(*,*) "Sink ",isink," with mass ",msink_zams(isink) * scale_m/M_sun," reached the main-sequence"
                  end if
                  evolution_flag(isink) = 0
               else 
                  evolution_flag(isink) = -2
               end if
 
-              ! Now need to reset msink_actual because we probably overshot the mass by a small amount
+              ! Now need to reset msink_zams because we probably overshot the mass by a small amount
               ! This will allow us to compute stellar evolution more accurately
-              msink_actual(isink) = msink(isink)
+              msink_zams(isink) = msink(isink)
            end if
         end if
 
@@ -1382,7 +1398,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                  ! Pop III case
                  if (star_met.lt.z_crit_pop3) then
                     ! Get the main-sequence lifetime
-                    ms_lifetime = get_pop3_lifetime_myr(msink_actual(isink))
+                    ms_lifetime = get_pop3_lifetime_myr(msink_zams(isink))
 
                     ! Check if the stellar age is older than the main-sequence lifetime
                     if (star_age_Myr.gt.ms_lifetime) then
@@ -1390,7 +1406,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                        is_sn = .true.
 
                        ! Get the energy of the SN
-                       sn_e = get_popIII_sn_energy(msink_actual(isink),isink)
+                       sn_e = get_popIII_sn_energy(msink_zams(isink),isink)
 
                        ! Is this a hypernova
                        ! ?? inconsistent with the method in `grow_sink`?
@@ -1402,7 +1418,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                        do iElement = 1,27
                           if (elements(iElement)%atomic_number .gt. 0) then
                              counter = counter + 1
-                             loc_metal_yield(counter) = get_popIII_ejecta(msink_actual(isink) * scale_m/M_sun, iElement, is_hn)
+                             loc_metal_yield(counter) = get_popIII_ejecta(msink_zams(isink) * scale_m/M_sun, iElement, is_hn)
                           end if
                        end do
                     end if
@@ -1413,7 +1429,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                  ! Pop II case
                  else
                     ! Get the main-sequence lifetime
-                    ! ms_lifetime = get_portinari_stellar_lifetime(star_met,msink_actual(isink) * scale_m/M_sun)
+                    ! ms_lifetime = get_portinari_stellar_lifetime(star_met,msink_zams(isink) * scale_m/M_sun)
                     ! -> for consistency, replace with MIST lifetime
 
                     ! for v/v_crit, copying from the print part
@@ -1426,7 +1442,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                     ! hard-coded! should be modified to handle general cases
                     star_alpha_over_Fe = log10(sum(sink_metallicity(isink,5:9)/(/15.999, 20.180, 24.305, 28.086, 32.065/))/(sink_metallicity(isink,10)/55.845)) - 1.32238560
                     
-                    ms_lifetime = get_stellar_lifetime(real(star_met_fe, sp), real(star_alpha_over_fe, sp), real(l_abs/l_max, sp), real(msink_actual(isink)*scale_m/M_sun, sp))                     
+                    ms_lifetime = get_stellar_lifetime(real(star_met_fe, sp), real(star_alpha_over_fe, sp), real(l_abs/l_max, sp), real(msink_zams(isink)*scale_m/M_sun, sp))                     
                     
                     ! Check if the stellar age is older than the main-sequence lifetime
                     if (star_age_Myr.gt.ms_lifetime) then
@@ -1434,7 +1450,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                        star_met = (10.d0**(star_met - 8.69d0)) * 0.02d0
 
                        ! We only explode stars with mass > 8 Msol
-                       if (msink_actual(isink).ge.8.d0) then 
+                       if (msink_zams(isink)*scale_m/M_sun.ge.8.d0) then 
 
                           ! Trigger a SN
                           is_sn = .true.
@@ -1447,7 +1463,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                           do iElement = 1,27
                              if (elements(iElement)%atomic_number .gt. 0) then
                                 counter = counter + 1
-                                loc_metal_yield(counter) = get_portinari_ejecta_mass(star_met, msink_actual(isink) * scale_m/M_sun, iElement)
+                                loc_metal_yield(counter) = get_portinari_ejecta_mass(star_met, msink_zams(isink) * scale_m/M_sun, iElement)
                              end if
                           end do
                        end if
@@ -1469,7 +1485,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                        
                        ! get MIST properties
                        ! all arguments should be single precision
-                       mist_prop = get_stellar_properties(real(star_met_fe, sp), real(star_alpha_over_Fe, sp), real(l_abs/l_max, sp), real(msink_actual(isink)*scale_m/M_sun, sp), t_now, t_pre)
+                       mist_prop = get_stellar_properties(real(star_met_fe, sp), real(star_alpha_over_Fe, sp), real(l_abs/l_max, sp), real(msink_zams(isink)*scale_m/M_sun, sp), t_now, t_pre)
                        
                        ! set `loc_metal_yield` variable from MIST
                        loc_metal_yield(1:NMETALS) = mist_prop(i_chem:i_chem+NMETALS-1)
@@ -1485,13 +1501,13 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
 
               ! SNIa case (typically between 3.0 and 8.0 Msol but we don't let grouped particles explode)
               ! Only for Pop II stars, in a given mass range that have already evolved off the main sequence
-              if (star_met.ge.z_crit_pop3 .and. msink_actual(isink).ge.MAX(group_mass,3.d0) .and. msink_actual(isink).lt.8.d0 .and. evolution_flag(isink).eq.2) then 
+              if (star_met.ge.z_crit_pop3 .and. msink_zams(isink)*scale_m/M_sun.ge.MAX(group_mass,3.d0) .and. msink_zams(isink)*scale_m/M_sun.lt.8.d0 .and. evolution_flag(isink).eq.2) then 
 
                  ! Get the age of the star
                  star_age_Myr = getStarAgeMyr(main_sequence_time(isink))
 
                  ! Get the main-sequence lifetime
-                 ms_lifetime = get_stellar_lifetime_low_mass(star_met,msink_actual(isink) * scale_m/M_sun)
+                 ms_lifetime = get_stellar_lifetime_low_mass(star_met,msink_zams(isink) * scale_m/M_sun)
 
                  ! Stochastically sample SNIa
                  is_sn = get_SNIa_prob(imf_m0,imf_m1,imf_m2,imf_a1,imf_a2,group_mass,star_age_Myr,ms_lifetime,isink)
@@ -1843,9 +1859,9 @@ subroutine compute_accretion_rate(write_sinks)
 #ifdef INDIVIDUAL_SINK_STARS
      ! Limit accretion rate so what we don't overshoot the mass by too much
      ! This only matters in the case of strong accretion
-     if (msink(isink) + dMsink_overdt(isink) * dtnew(levelmax_current) .gt. msink_actual(isink)) then
+     if (msink(isink) + dMsink_overdt(isink) * dtnew(levelmax_current) .gt. msink_zams(isink)) then
         ! Small factor needed in the denominator so we overshoot by a little
-        dMsink_overdt(isink) = (msink_actual(isink) - msink(isink)) / (0.99d0 * dtnew(levelmax_current)) 
+        dMsink_overdt(isink) = (msink_zams(isink) - msink(isink)) / (0.99d0 * dtnew(levelmax_current)) 
      end if
 #endif
 
@@ -2063,7 +2079,7 @@ subroutine print_sink_properties(dMEDoverdt,dMEDoverdt_smbh,rho_inf,r2)
                 & idsink(isink),&
                 & evolution_flag(isink),&
                 & msink(isink)*scale_m/M_sun,&
-                & msink_actual(isink)*scale_m/M_sun, &
+                & msink_zams(isink)*scale_m/M_sun, &
                 & xsink(isink,1:ndim),&
                 & vsink(isink,1:ndim)*scale_v/1d5,&
                 & l_abs/l_max,&
@@ -2426,15 +2442,15 @@ subroutine make_sink_from_clump(ilevel)
 
         ! Use the metallicity to draw a final mass from the IMF
         if (star_met.lt.z_crit_pop3) then ! Pop III case
-           msink_actual(isink) = sample_IMF_pop3(isink) * M_sun / (scale_d*scale_l**ndim)
+           msink_zams(isink) = sample_IMF_pop3(isink) * M_sun / (scale_d*scale_l**ndim)
         else ! Pop II case
            ! If we return a negative number, than we set the sink mass to the group mass and the particle is degenerate
-           msink_actual(isink) = sample_IMF_pop2(imf_m0,imf_m1,imf_m2,imf_a1,imf_a2,group_mass,lp_mass,isink) * M_sun / (scale_d*scale_l**ndim)
-           if (msink_actual(isink).lt.0.d0) then
+           msink_zams(isink) = sample_IMF_pop2(imf_m0,imf_m1,imf_m2,imf_a1,imf_a2,group_mass,lp_mass,isink) * M_sun / (scale_d*scale_l**ndim)
+           if (msink_zams(isink).lt.0.d0) then
               ! Flag the particles as degenerate
               evolution_flag(isink) = -1
               ! Set the sink mass to the lp_mass
-              msink_actual(isink) = lp_mass * M_sun / (scale_d*scale_l**ndim)
+              msink_zams(isink) = lp_mass * M_sun / (scale_d*scale_l**ndim)
            end if
 
         end if
@@ -2947,7 +2963,15 @@ subroutine upd_cloud(ind_part,np)
   do j=1,np
      if ( is_cloud(typep(ind_part(j))) .and. mp(ind_part(j))>0.0d0 ) then
         isink = -idp(ind_part(j))
+#ifdef INDIVIDUAL_SINK_STARS
+        if (use_zams_mass_for_pms_poisson .and. abs(evolution_flag(isink))==1) then
+           mp(ind_part(j)) = msink_zams(isink)/dble(ncloud_sink_massive)
+        else
+           mp(ind_part(j)) = msink(isink)/dble(ncloud_sink_massive)
+        end if
+#else
         mp(ind_part(j)) = msink(isink)/dble(ncloud_sink_massive)
+#endif
      end if
   end do
 
@@ -3373,7 +3397,7 @@ subroutine read_sink_params()
        sink_constant_phys_radius,&
 #ifdef INDIVIDUAL_SINK_STARS
        p3_mchar,z_crit_pop3,uniform_rand_seed, &
-       resolve_jeans_by, &
+       resolve_jeans_by, use_zams_mass_for_pms_poisson, &
 #endif
        use_bondi_correction
   real(dp)::scale_nH,scale_T2,scale_l,scale_d,scale_t,scale_v

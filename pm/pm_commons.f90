@@ -46,7 +46,8 @@ module pm_commons
   integer::sinkint_level=0         ! maximum level currently active is where the global sink variables are updated
   real(dp)::ssoft                  ! sink softening lenght in code units
 #ifdef INDIVIDUAL_SINK_STARS
-  real(dp),allocatable,dimension(:)    ::msink_actual
+  real(dp),allocatable,dimension(:)    ::msink_zams
+  !! zero-age main-sequence mass
   real(dp),allocatable,dimension(:,:)  ::sink_metallicity
   integer,allocatable,dimension(:)     ::evolution_flag ! 1: pre main-sequence, 0: main-sequence
   real(dp),allocatable,dimension(:)    ::main_sequence_time

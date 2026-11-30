@@ -103,7 +103,10 @@ module pm_parameters
   integer :: uniform_rand_seed = 42 
 
   real(dp) :: resolve_jeans_by = 1.0d0
-  ! form sink particles if the jeans length is not resolved by a cell size times this factor
+  !! form sink particles if the jeans length is not resolved by a cell size times this factor
+
+  logical :: use_zams_mass_for_pms_poisson = .false.
+  !! for pre-MS stars, use ZAMS mass in gravity calculation
 #endif 
 
 end module pm_parameters

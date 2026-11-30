@@ -44,11 +44,11 @@ subroutine init_sink
   allocate(xsink(1:nsinkmax,1:ndim))
   msink=0d0; msmbh=0d0; dmfsink=0d0; xsink=boxlen/2
 #ifdef INDIVIDUAL_SINK_STARS
-  allocate(msink_actual(1:nsinkmax))
+  allocate(msink_zams(1:nsinkmax))
   allocate(sink_metallicity(1:nsinkmax,1:NMETALS))
   allocate(evolution_flag(1:nsinkmax))
   allocate(main_sequence_time(1:nsinkmax))
-  msink_actual=0.d0; sink_metallicity=0.d0; evolution_flag=1; main_sequence_time=0.d0
+  msink_zams=0.d0; sink_metallicity=0.d0; evolution_flag=1; main_sequence_time=0.d0
 #endif
 #ifdef RT
   allocate(sink_ioni_flux(1:nsinkmax,1:ngroups))
@@ -242,7 +242,7 @@ subroutine init_sink
      vsold(nsink,1:ndim,slevel)=vsink(nsink,1:ndim)
      vsnew(nsink,1:ndim,slevel)=vsink(nsink,1:ndim)
 #ifdef INDIVIDUAL_SINK_STARS
-     msink_actual(nsink)=sm1a
+     msink_zams(nsink)=sm1a
      evolution_flag(nsink)=sef
      main_sequence_time(nsink)=stms
      !TODO(code): hard coded for 10 metals, need to generalize

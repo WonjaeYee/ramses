@@ -219,7 +219,7 @@ SUBROUTINE gather_ioni_flux(dt,ilevel)
         if (star_met.lt.z_crit_pop3) then
            if (.not. popIII_table_ready) call init_popIII_table(groupL0, groupL1)
            do ig=1,ngroups
-              star_effective_temp = get_popIII_temp_from_mass(msink_actual(isink) * scale_msun)
+              star_effective_temp = get_popIII_temp_from_mass(msink_zams(isink) * scale_msun)
               sink_ioni_flux(isink,ig) = interpolate_popIII_table(star_effective_temp,ig)
            end do
         else
@@ -229,13 +229,13 @@ SUBROUTINE gather_ioni_flux(dt,ilevel)
            ! get [alpha/Fe]
            ! hard-coded! should be modified to handle general cases
            star_alpha_over_Fe = log10(sum(sink_metallicity(isink,5:9)/(/15.999, 20.180, 24.305, 28.086, 32.065/))/(sink_metallicity(isink,10)/55.845)) - 1.32238560
-           ! sink_ioni_flux(isink,ig) = interpolate_popII_table(star_met_fe,msink_actual(isink) * scale_msun,ig)
+           ! sink_ioni_flux(isink,ig) = interpolate_popII_table(star_met_fe,msink_zams(isink) * scale_msun,ig)
            l_abs=(lsink(isink,1)**2+lsink(isink,2)**2+lsink(isink,3)**2)**0.5d0
            l_max=msink(isink)*sqrt(factG*msink(isink)*(dble(ir_cloud)*dx_min))
            ! Wonjae's MIST module should be come here?
            t_pre = real((t-dt-main_sequence_time(isink))*scale_t/(365.25*24*60*60), sp)
            t_now = real((t-main_sequence_time(isink))*scale_t/(365.25*24*60*60), sp)
-           mist_prop = get_stellar_properties(real(star_met_fe, sp), real(star_alpha_over_Fe, sp), real(l_abs/l_max, sp), real(msink_actual(isink)*scale_msun, sp), t_now, t_pre)
+           mist_prop = get_stellar_properties(real(star_met_fe, sp), real(star_alpha_over_Fe, sp), real(l_abs/l_max, sp), real(msink_zams(isink)*scale_msun, sp), t_now, t_pre)
            ! mist_prop is purely counts -> divide with dt to get flux
            do ibin=1,ngroups
               sink_ioni_flux(isink,ibin) = mist_prop(i_phot-1+ibin) / dt * photon_scale
