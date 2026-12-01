@@ -788,7 +788,7 @@ contains
 #ifdef RTZ
         function rtg_last_out(ib) result(v)
             ! bin ib's charge at its area node in this call: <Z>, sigma, Gamma, Lambda + auto (per grain), and the
-            ! last solve's discrete flag (-1: no local photons)
+            ! last solve's discrete flag (-1: from the no-photon table, WDB06isrf or no local photons)
             integer, intent(in) :: ib
             real(dp) :: v(5)
             v = (/dinfo%Z_dust(ib), dinfo%Z_sigma(ib), co%Pinj(ib), co%Prec(ib), -1d0/)
@@ -827,6 +827,7 @@ contains
                                  rtgroups_lg_fits, compute_Coulomb_focusing_ions, ISRF_DCHARGE
 #if NGSD > 0
         use dust_charging, only: rtgroups_gsd_node
+        use dust_gsd_isrf, only: gsd_isrf_lookup, gsd_isrf_mat
 #ifdef RTZ
         use dust_charging, only: rtgroups_gsd_neff
 #endif
@@ -897,7 +898,18 @@ contains
             if (ic == nvector + 1) st%valid = .false.
             rr = RTGResult()
             ok = .false.
+#if NGSD > 0
+            if (no_local) then
+                ! NGSD=1 without local photons: the compact table at a* (dust_gsd_isrf; the effective ion), with its
+                ! Coulomb factors (absolute) and alpha; every call (no serving)
+                path = 1
+                call gsd_isrf_lookup(gsd_isrf_mat(ii), dinfo%gsd_astar(ii), dinfo%G0_background, Tk, ne, &
+                                     n_Hp, rr%Zmean, rr%Zsigma, rr%Gamma, rr%Lambda, co%D(:, ii), co%alpha(:, ii))
+                co%Dmode(ii) = 2
+            else if (no_local .and. .not. dust_ion_recombination .and. .not. gsd_bin) then
+#else
             if (no_local .and. .not. dust_ion_recombination .and. .not. gsd_bin) then
+#endif
                 ! only the uniform background: start-up table in (T, ne), which has no alpha
                 path = 1
                 call rtgroups_uniform_lookup(ii, dinfo%G0_background, Tk, ne, rr%Zmean, rr%Zsigma, rr%Gamma, rr%Lambda)
@@ -1066,6 +1078,9 @@ contains
         if (co%want_alpha) then
             ! alpha of the last full solve of each bin: this cell's (with the flag on there is no uniform path)
             do ii = 1, dinfo%ndust
+#if NGSD > 0
+                if (paths(ii) == 1) cycle         ! the no-photon table's (its lookup set it)
+#endif
                 if (paths(ii) >= 0 .and. rtg_last(ii)%valid) co%alpha(:, ii) = rtg_last(ii)%r%alpha
             end do
         end if
@@ -1141,7 +1156,14 @@ contains
         ! charging_model = 'WDB06isrf': the uniform-ISRF tables at the local G0: the charge, the PE heating
         ! and recombination cooling, the Coulomb factors of the low impactor charges over the exact P(Z)
         ! (Dmode 2), and the grain-assisted recombination (dust_ion_recombination). Np is not used.
+        ! NGSD=1: each GSD bin at its area node, from the compact table (dust_gsd_isrf) with the effective ion
         use dust_charging, only: isrf_lookup
+#if NGSD > 0
+        use dust_gsd_isrf, only: gsd_isrf_lookup, gsd_isrf_mat
+#ifdef RTZ
+        use dust_charging, only: rtgroups_gsd_neff
+#endif
+#endif
         implicit none
         class(DustChemistryInfo), intent(inout) :: dinfo
         real(dp), intent(in) :: G0_total, Tk, ne
@@ -1149,8 +1171,24 @@ contains
         real(dp), intent(in) :: Np(:)
         type(ChargeOut), intent(inout) :: co
         integer :: ii
+#if NGSD > 0
+        real(dp) :: n_eff
+#endif
         co%has_pe = .true.
         co%has_alpha = .true.
+#if NGSD > 0
+#ifdef RTZ
+        n_eff = rtgroups_gsd_neff(nElement, xelem_ions)
+#else
+        n_eff = nElement(1)*xelem_ions(1,2)
+#endif
+        do ii = 1, dinfo%ndust
+            call gsd_isrf_lookup(gsd_isrf_mat(ii), dinfo%gsd_astar(ii), G0_total, Tk, ne, n_eff, dinfo%Z_dust(ii), &
+                                 dinfo%Z_sigma(ii), co%Pinj(ii), co%Prec(ii), co%D(:, ii), co%alpha(:, ii))
+            co%Dmode(ii) = 2
+        end do
+        return
+#endif
         do ii = 1, dinfo%ndust
             if (co%want_alpha) then
                 call isrf_lookup(ii, G0_total, Tk, ne, dinfo%Z_dust(ii), dinfo%Z_sigma(ii), co%Pinj(ii), co%Prec(ii), &

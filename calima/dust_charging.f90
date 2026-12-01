@@ -299,6 +299,7 @@ module dust_charging
 #if NGSD > 0
     public :: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, rtgroups_gsd_radius, &
               rtgroups_gsd_as_bin
+    public :: rtgroups_gsd_material
 #ifdef RTZ
     public :: rtgroups_gsd_neff, rtgroups_gsd_ions
 #endif
@@ -5588,6 +5589,13 @@ module dust_charging
         t%sh(j) = t%gen
         end associate
     end subroutine gsd_hot
+
+    integer function rtgroups_gsd_material(ii)
+        ! GSD bin ii's material: its radius tables' code, 1 graphite or 2 silicate
+        implicit none
+        integer, intent(in) :: ii
+        rtgroups_gsd_material = rtr(rtg(ii)%r1)%material
+    end function rtgroups_gsd_material
 
     subroutine gsd_wide_gh3(cell, Zmean, Zsigma, gam, lam)
         ! gsd_charge_gh3 (the NGSD=1 default): Gamma and Lambda of a wide P(Z) as the 3-point Gauss-Hermite average over

@@ -26,6 +26,7 @@
 !                                         or the full solve on bins of fewer than 5 charges) and the full WDB06rt
 !                                         solve: <Z>, sigma, Gamma, Lambda + auto, Z*, discrete, D(-1, 1, 2, 3)
 !                                         as the solve gives them (LG5's or cratio), the D flag (1: absolute)
+!   23 nset; per line 'material a G0 T n_e n_eff'  -> the charge without local photons (dust_gsd_isrf_test_op)
 !################################################################
 module dust_gsd_charging
 #if NGSD > 0
@@ -51,9 +52,10 @@ contains
     ! one that does not fit its chain.
     !------------------------------------------------------------
     subroutine gsd_charge_init(myid, groupL0, groupL1, nGroups)
-        use dust_commons, only: gsd_tables_dir
+        use dust_commons, only: gsd_tables_dir, dust_ion_recombination
         use dust_gsd_update, only: gsd_nchain, gsd_chain_of
-        use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_radius
+        use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_radius, rtgroups_gsd_material
+        use dust_gsd_isrf, only: gsd_isrf_init
         integer, intent(in) :: myid, nGroups
         real(dp), intent(in) :: groupL0(nGroups), groupL1(nGroups)
         character(len=512), allocatable :: files(:)
@@ -64,6 +66,7 @@ contains
         real(dp) :: a
         logical :: ex
         real(dp), allocatable :: rad(:)
+        integer, dimension(1:max(ndust,1)) :: mats
 
         allocate(files(GSD_NRMAX))
         n = 0
@@ -118,6 +121,13 @@ contains
             deallocate(rad)
         end do
         call rtgroups_gsd_bins(k, ib(1:k), r1(1:k), nr(1:k))
+        ! the charge without local photons (dust_gsd_isrf): the tables of the chains' materials, with the alpha planes
+        ! for the grain-assisted recombination
+        mats = 0
+        do i = 1, k
+            mats(ib(i)) = rtgroups_gsd_material(ib(i))
+        end do
+        call gsd_isrf_init(myid, mats, merge(18, 8, dust_ion_recombination))
         if (myid == 1) then
             write(*,'(A,I3,A)') ' CALIMA GSD: area-node charging (WDB06rt on blended radius tables) of', k, ' bins'
             j = 0
@@ -181,6 +191,7 @@ contains
     !------------------------------------------------------------
     subroutine gsd_charge_test_op(op, u_in, u_out, ch, N, M)
         use dust_commons, only: gsd_tables_dir
+        use dust_gsd_isrf, only: gsd_isrf_init, gsd_isrf_test_op
         use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, &
             & rtgroups_solve_lg, rtgroups_solve_bin, rtgroups_lg_fits, RTGState, RTGResult, RTG_ALPHA_NONE, ISRF_ND
         use amr_commons, only: myid
@@ -259,6 +270,11 @@ contains
                         & rr%Zstar, merge(1d0, 0d0, rr%discrete), Dcl, merge(1d0, 0d0, da)
                 end do
             end do
+        case (23)
+            ! the charge without local photons (dust_gsd_isrf): both materials' tables in gsd_tables_dir, with alpha
+            call gsd_isrf_init(myid, (/1, 2/), 18)
+            write(u_out,'(A,I3)') 'op', op
+            call gsd_isrf_test_op(u_in, u_out)
         case default
             if (myid == 1) write(*,*) 'gsd_update_test: unknown operation ', op
             call clean_stop()

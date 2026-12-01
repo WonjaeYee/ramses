@@ -421,11 +421,12 @@ SUBROUTINE read_rt_groups()
 #endif
 #ifdef CALIMA
   use dust_optics
-  use dust_commons, only: charging_model
+  use dust_commons, only: charging_model, dust_ion_recombination
   use dust_charging, only: init_dust_charging_rtgroups
   use dust_init, only: report_calima_memory
 #if NGSD > 0
   use dust_gsd_charging, only: gsd_charge_init
+  use dust_gsd_isrf, only: gsd_isrf_init_bins
   use dust_gsd_optics, only: gsd_optics_init
 #endif
 #endif
@@ -622,6 +623,8 @@ SUBROUTINE read_rt_groups()
   ! NGSD=1 (RAMSES process 5): the chains' radius tables, the bins charged at their area nodes; the per-gram dust
   ! temperature tables of the pseudo-bins
   if (trim(charging_model) == 'WDB06rt') call gsd_charge_init(myid, groupL0, groupL1, nGroups)
+  ! WDB06isrf: every cell's charge from the compact no-photon table at the area nodes (dust_gsd_isrf)
+  if (trim(charging_model) == 'WDB06isrf') call gsd_isrf_init_bins(myid, merge(18, 8, dust_ion_recombination))
   call gsd_optics_init(myid)
 #else
   if (trim(charging_model) == 'WDB06rt') call init_dust_charging_rtgroups(groupL0, groupL1, nGroups)

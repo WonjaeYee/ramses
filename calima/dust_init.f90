@@ -245,18 +245,19 @@ module dust_init
             end if
         end if
 #ifdef RT
-        ! The precool with RT (RAMSES process 5): the area-node charge (WDB06rt on the chains' radius tables), the
-        ! pseudo-bin optics and the per-gram dust temperature, all in gsd_tables_dir. The uniform-ISRF charging has no
-        ! area-node counterpart (the no-RT path, on hold); the RT cooling without RTZ carries no GSD state
+        ! The precool with RT (RAMSES process 5): the area-node charge (WDB06rt on the chains' radius tables, the
+        ! compact no-photon table in the cells without local photons; WDB06isrf: that table in every cell), the
+        ! pseudo-bin optics and the per-gram dust temperature, all in gsd_tables_dir; the RT cooling without RTZ
+        ! carries no GSD state
         if (ndust > 0) then
-            if (trim(charging_model) /= 'WDB06rt') then
-                if(myid==1)write(*,*)'Error: NGSD=1 with RT needs charging_model = ''WDB06rt'' (the area-node charge); ', &
-                    & trim(charging_model), ' has no GSD counterpart yet'
+            if (trim(charging_model) /= 'WDB06rt' .and. trim(charging_model) /= 'WDB06isrf') then
+                if(myid==1)write(*,*)'Error: NGSD=1 with RT needs charging_model = ''WDB06rt'' or ''WDB06isrf'' ', &
+                    & '(the area-node charge); ', trim(charging_model), ' has no GSD counterpart'
                 check_params_dust=.false.
             end if
             if (len_trim(gsd_tables_dir) == 0) then
                 if(myid==1)write(*,*)'Error: NGSD=1 with RT needs gsd_tables_dir (gsd_charging_Chain_NN_Rjj.dat, ', &
-                    & 'gsd_optics_DustBin_NN_Pk.txt, gsd_tdust_Chain_NN.dat)'
+                    & 'gsd_isrf_<material>.dat, gsd_optics_DustBin_NN_Pk.txt, gsd_tdust_Chain_NN.dat)'
                 check_params_dust=.false.
             end if
             if (dust_ratd) then
