@@ -4548,13 +4548,14 @@ module dust_charging
     subroutine rtgroups_uniform_lookup(ii, G0, T, ne, Zmean, Zsigma, Gamma, Lambda)
         ! Cells without local RT photons: bilinear lookup in (log T, log ne) of
         ! the full solve at uniform background G0 (ions: H+ with n = ne); Lambda
-        ! includes autoionisation. The table is (re)built when G0 changes.
+        ! includes autoionisation, and is tabulated per ne sqrt(T) (as the WDB06isrf
+        ! tables' lambda_1). The table is (re)built when G0 changes.
         implicit none
         integer, intent(in) :: ii
         real(dp), intent(in) :: G0, T, ne
         real(dp), intent(out) :: Zmean, Zsigma, Gamma, Lambda
         real(dp), allocatable :: Np0(:), egy0(:)
-        real(dp) :: x, y, fx, fy, u, v, ne_n, dlt, dlne, c(4)
+        real(dp) :: x, y, fx, fy, u, v, ne_n, T_n, dlt, dlne, c(4)
         integer :: i, j
         type(RTGState) :: st0
         type(RTGResult) :: r0
@@ -4569,13 +4570,20 @@ module dust_charging
             allocate(Np0(rtg(ii)%nG), egy0(rtg(ii)%nG))
             Np0 = 0d0
             egy0 = rtg(ii)%egy_used
+            ! the bin's first solve on this rank (egy_used = -1: neither the group energies nor CH3's kernels at the
+            ! integer charges are set yet): the table's middle group shapes, which rtgroups_solve_bin then sets, as
+            ! pyCALIMA's GroupChargingTable default. Without photons the groups do not enter the table
+            if (any(egy0 < 0d0)) egy0 = rtg(ii)%egy(rtg(ii)%nTs/2 + 1, :)
             do i = 1, NUNI_T
+                T_n = 10d0**(UNI_LT0 + dble(i - 1)*dlt)
                 do j = 1, NUNI_NE
                     ne_n = 10d0**(UNI_LNE0 + dble(j - 1)*dlne)
                     st0%valid = .false.
-                    call rtgroups_solve_bin(ii, Np0, egy0, 0d0, 10d0**(UNI_LT0 + dble(i - 1)*dlt), ne_n, &
+                    call rtgroups_solve_bin(ii, Np0, egy0, 0d0, T_n, ne_n, &
                                             ne_n, 0d0, 0d0, G0, -huge(1d0), st0, 0d0, RTG_ALPHA_NONE, r0)
-                    rtg(ii)%uni(:,i,j) = (/ r0%Zmean, r0%Zsigma, r0%Gamma, r0%Lambda + r0%Lambda_auto /)
+                    ! Lambda per ne sqrt(T): Lambda is linear in ne at a fixed P(Z), so the table carries its
+                    ! P(Z) dependence only, and the lookup scales it by the cell's ne sqrt(T)
+                    rtg(ii)%uni(:,i,j) = (/ r0%Zmean, r0%Zsigma, r0%Gamma, (r0%Lambda + r0%Lambda_auto)/(ne_n*sqrt(T_n)) /)
                 end do
             end do
             deallocate(Np0, egy0)
@@ -4595,7 +4603,7 @@ module dust_charging
         Zmean = c(1)
         Zsigma = c(2)
         Gamma = c(3)
-        Lambda = c(4)
+        Lambda = ne*sqrt(T)*c(4)
     end subroutine rtgroups_uniform_lookup
 
     subroutine rtgroups_coulomb_ratio(ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, Zstar, Zsigma, Zmean, ratio)
