@@ -4569,6 +4569,10 @@ module dust_charging
             allocate(Np0(rtg(ii)%nG), egy0(rtg(ii)%nG))
             Np0 = 0d0
             egy0 = rtg(ii)%egy_used
+            ! the bin's first solve on this rank (egy_used = -1: neither the group energies nor CH3's kernels at the
+            ! integer charges are set yet): the table's middle group shapes, which rtgroups_solve_bin then sets, as
+            ! pyCALIMA's GroupChargingTable default. Without photons the groups do not enter the table
+            if (any(egy0 < 0d0)) egy0 = rtg(ii)%egy(rtg(ii)%nTs/2 + 1, :)
             do i = 1, NUNI_T
                 do j = 1, NUNI_NE
                     ne_n = 10d0**(UNI_LNE0 + dble(j - 1)*dlne)
