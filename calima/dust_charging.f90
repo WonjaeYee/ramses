@@ -299,7 +299,7 @@ module dust_charging
 #if NGSD > 0
     public :: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, rtgroups_gsd_radius, &
               rtgroups_gsd_as_bin
-    public :: rtgroups_gsd_material
+    public :: rtgroups_gsd_material, rtgroups_gsd_bin_radii, rtgroups_gsd_explosion
 #ifdef RTZ
     public :: rtgroups_gsd_neff, rtgroups_gsd_ions
 #endif
@@ -5589,6 +5589,94 @@ module dust_charging
         t%sh(j) = t%gen
         end associate
     end subroutine gsd_hot
+
+    subroutine rtgroups_gsd_bin_radii(ii, n, r)
+        ! GSD bin ii's radius tables' radii [cm], increasing, from its lower edge to its upper one (n of them)
+        implicit none
+        integer, intent(in) :: ii
+        integer, intent(out) :: n
+        real(dp), intent(out) :: r(:)
+        integer :: j
+        n = rtg(ii)%nr
+        do j = 1, n
+            r(j) = rtr(rtg(ii)%r1 + j - 1)%a
+        end do
+    end subroutine rtgroups_gsd_bin_radii
+
+    subroutine rtgroups_gsd_explosion(ii, a, Np, egy, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, S_max, solve, Zstar, &
+                                      Zsigma, k, diag, Z_guess)
+        ! NGSD=1: the Coulomb-explosion rate k [s^-1] per grain of GSD bin ii's grains of radius a [cm] in this cell
+        ! (the mirror: pyCALIMA gsd.charging.ChargeState.explosion_rate). A grain is disrupted when its electrostatic
+        ! stress reaches the tensile strength S_max [erg cm^-3] (Draine & Salpeter 1979; Waxman & Draine 2000; WDB06
+        ! eq. 30; Tazaki+20 eq. 5), at Z_c = ceiling(a^2 (4 pi S_max)^1/2 / e). The rate is the flux of the birth-death
+        ! chain into Z_c, Up(Z_c - 1) P(Z_c - 1), P the equilibrium distribution truncated at Z_c, its ln over the
+        ! charges from max(Zmin, Z_c - 1 - 20000, min(Z_c - 1, floor(Z* - 10 sigma - 10))). 0 where Z_c is above the
+        ! ion field-emission limit (E = 3e8 V/cm: WD00), Z_c - 1 outside the bin's charges, Z_c - 1 - Z* above
+        ! 40 max(sigma, 1/2) + 10, or ln P(Z_c - 1) below -700. solve: Z*, sigma (out) from a solve at a, cold, no
+        ! alpha (LG5, or the full solve where it does not fit: the mirror's AreaNodeCharging.solve_radii); else (in)
+        ! those of this cell's solve at a. Z_guess: the solve's start (e.g. the area node's Z* scaled to a at its
+        ! potential), else a cold search; the solve's mode does not depend on it. Bin ii is left at radius a
+        ! (rtgroups_gsd_node).
+        implicit none
+        integer, intent(in) :: ii
+        real(dp), intent(in) :: a, Np(:), egy(:), c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, S_max
+        logical, intent(in) :: solve
+        real(dp), intent(inout) :: Zstar, Zsigma
+        real(dp), intent(out) :: k
+        real(dp), intent(out), optional :: diag(5)   ! L2 op 19: Z_c, the window's lowest charge, ln P(Z_c - 1), Up(Z_c - 1), 1
+        real(dp), intent(in), optional :: Z_guess
+        real(dp), parameter :: E_IFE = 3d8, E_STATC = 4.8032047d-10, LN_MIN = -700d0
+        integer, parameter :: MAX_WINDOW = 20000
+        type(CellState) :: cell
+        type(RTGState) :: st
+        type(RTGResult) :: rr
+        real(dp) :: Dcl(ISRF_ND), zife, m, sm, lnP, up, dn, zg
+        real(dp), allocatable :: lnf(:)
+        integer :: izc, lo, n, j
+        logical :: dg
+        k = 0d0
+        call rtgroups_gsd_node(ii, a)
+        if (solve) then
+            zg = -huge(1d0)
+            if (present(Z_guess)) zg = Z_guess
+            if (rtg_lattice .and. rtgroups_lg_fits(ii)) then
+                call rtgroups_solve_lg(ii, Np, egy, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, zg, 0d0, &
+                                       RTG_ALPHA_NONE, rr, Dcl, dg)
+            else
+                st = RTGState()
+                call rtgroups_solve_bin(ii, Np, egy, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, zg, st, 0d0, &
+                                        RTG_ALPHA_NONE, rr)
+            end if
+            Zstar = rr%Zstar
+            Zsigma = rr%Zsigma
+        end if
+        izc = ceiling(a*a*sqrt(4d0*acos(-1d0)*S_max)/E_STATC)
+        zife = a*a*(E_IFE/299.792458d0)/E_STATC
+        if (present(diag)) diag = (/dble(izc), 0d0, 0d0, 0d0, 0d0/)
+        if (dble(izc) > zife .or. dble(izc - 1) > rtg(ii)%Zmax .or. dble(izc - 1) < rtg(ii)%Zmin) return
+        if (dble(izc - 1) - Zstar > 40d0*max(Zsigma, 0.5d0) + 10d0) return
+        lo = max(nint(rtg(ii)%Zmin), izc - 1 - MAX_WINDOW, min(izc - 1, floor(Zstar - 10d0*Zsigma - 10d0)))
+        if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG))) call rtgroups_set_group_energies(ii, egy)
+        call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
+        n = izc - 1 - lo
+        allocate(lnf(0:n))
+        lnf(0) = 0d0
+        do j = 1, n
+            lnf(j) = lnf(j - 1) + g_ud(cell, lo + j - 1)
+        end do
+        m = maxval(lnf)
+        sm = 0d0
+        do j = 0, n
+            sm = sm + exp(lnf(j) - m)
+        end do
+        lnP = lnf(n) - (m + log(sm))
+        deallocate(lnf)
+        if (present(diag)) diag(2:3) = (/dble(lo), lnP/)
+        if (lnP < LN_MIN) return
+        call ud_int(cell, izc - 1, up, dn)
+        k = up*exp(lnP)
+        if (present(diag)) diag(4:5) = (/up, 1d0/)
+    end subroutine rtgroups_gsd_explosion
 
     integer function rtgroups_gsd_material(ii)
         ! GSD bin ii's material: its radius tables' code, 1 graphite or 2 silicate

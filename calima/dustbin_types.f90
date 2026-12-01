@@ -9,6 +9,11 @@ module dustbin_types
 
     ! bytes of the DustTable tables of this rank, added as each one is initialised (report_calima_memory)
     integer(kind=8) :: dust_table_bytes = 0
+#if NGSD > 0
+    ! NGSD=1: the Coulomb-explosion samples per chain, at most GSD_XMAX per dust bin (its area node, its radius
+    ! tables, the chain's lower edge; 17 radii per bin at most)
+    integer, parameter :: GSD_XMAX = 19
+#endif
 
     ! ==== Dust table derived type ====
     type DustTable
@@ -93,6 +98,10 @@ module dustbin_types
         ! the upper one) and the in-bin state s (dust_gsd_optics)
         real(dp),dimension(:),allocatable :: gsd_astar, gsd_w, gsd_to, gsd_s
         integer,dimension(:),allocatable :: gsd_ko
+        ! NGSD=1 with the Coulomb explosion (gsd_precool -> gsd_cell_update): per chain ic, its gsd_xn(ic) rate
+        ! samples, radii gsd_xa(1:n, ic) [cm] increasing and rates gsd_xk(1:n, ic) [s^-1 per grain]
+        integer,dimension(:),allocatable :: gsd_xn
+        real(dp),dimension(:,:),allocatable :: gsd_xa, gsd_xk
 #endif
         real(dp),dimension(:),allocatable :: n_pah ! PAH number density
         real(dp),dimension(:),allocatable :: Z_dust ! Dust median charge
@@ -628,6 +637,10 @@ contains
         allocate(this%gsd_astar(1:this%ndust), this%gsd_w(1:this%ndust), this%gsd_to(1:this%ndust), &
                  this%gsd_s(1:this%ndust), this%gsd_ko(1:this%ndust))
         this%gsd_astar = 0d0; this%gsd_w = 0d0; this%gsd_to = 0d0; this%gsd_s = 0d0; this%gsd_ko = 1
+        if (allocated(this%gsd_xn)) deallocate(this%gsd_xn, this%gsd_xa, this%gsd_xk)
+        allocate(this%gsd_xn(1:max(this%ndust,1)), this%gsd_xa(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)), &
+                 this%gsd_xk(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)))
+        this%gsd_xn = 0; this%gsd_xa = 0d0; this%gsd_xk = 0d0
 #endif
 
         if (allocated(this%n_dust)) deallocate(this%n_dust)

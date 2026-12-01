@@ -678,6 +678,9 @@ contains
             end do
         end if
 
+        ! 2b. the Coulomb-explosion samples of every chain (not in the derivative calls)
+        if (gsd_coulomb_explosion .and. .not. dT_call) call explosion_samples()
+
         ! 3. the Coulomb factors at a* (not in the derivative calls)
         if (.not. dT_call) then
             dinfo%Coulomb_factor = 1d0
@@ -782,9 +785,111 @@ contains
                 write(*,'(A,I4,*(ES25.16E3))') 'GSD5 csa ', ii, dinfo%csa_dust(ii,:), sigca_dust(dinfo%gsd_ko(ii),:), &
                     sigca_dust(dinfo%gsd_ko(ii) + 1,:)
             end do
+            if (gsd_coulomb_explosion) then
+                do ic = 1, gsd_nchain
+                    write(*,'(A,2I4,*(ES25.16E3))') 'GSD5 expl ', ic, dinfo%gsd_xn(ic), &
+                        dinfo%gsd_xa(1:dinfo%gsd_xn(ic), ic), dinfo%gsd_xk(1:dinfo%gsd_xn(ic), ic)
+                end do
+            end if
         end if
 #endif
     contains
+        subroutine explosion_samples()
+            ! The mirror's gsd.cell._explosion_samples (explosion_refine, its default): per chain, the rate at every
+            ! bin's area node (from this cell's solve there, empty bins included; without local photons from the
+            ! table's <Z> and sigma, which only bound P(Z)'s window: the rate is P(Z)'s own), then at the radius
+            ! tables of each filled bin whose node explodes (k > K_EXPLODE_MIN) and of the bin above it, and at the
+            ! chain's lower edge (one solve) when its first bin is filled and not refined: the lowest bin is refined
+            ! then if the edge explodes. Sorted by radius, the first of equal radii kept (numpy's unique). The solves
+            ! at other radii start from the bin's area-node Z* at the same potential (Z* a / a*), a cold search
+            ! otherwise: their mode is the same. Every bin is left at its area node.
+            use dust_charging, only: rtgroups_gsd_explosion, rtgroups_gsd_bin_radii, rtgroups_gsd_node
+            real(dp), parameter :: K_EXPLODE_MIN = 1d-20
+            real(dp), dimension(1:GSD_XMAX*ndust) :: xa, xk
+            real(dp), dimension(1:GSD_NBMAX) :: kstar, zst
+            logical, dimension(1:GSD_NBMAX) :: filled, hot, refine
+            real(dp) :: rr(64), zs, sg, nHp, nHepp, sa, sk     ! (sa, sk: not ta, tk, which would hide Tk)
+            integer :: ns, nr, q, ib, jb, kb, p
+            logical :: no_photons
+            no_photons = all(Np .le. dinfo%smallNp)
+            ! the solve's ions (charge_rtgroups): every singly charged ion as one effective H+, and He++
+#ifdef RTZ
+            nHp = rtgroups_gsd_neff(nElement, xelem_ions)
+#else
+            nHp = nElement(1)*xelem_ions(1,2)
+#endif
+            nHepp = nElement(2)*xelem_ions(2,3)
+            do ic = 1, gsd_nchain
+                j = chain_d1(ic)
+                ns = 0
+                do i = 1, chains(ic)%nb
+                    ii = j + i - 1
+                    filled(i) = dinfo%gsd_nt(npah + ii) > 0d0
+                    if (no_photons) then
+                        zs = dinfo%Z_dust(ii) - 0.5d0
+                        sg = dinfo%Z_sigma(ii)
+                    else
+                        zs = rtg_last(ii)%r%Zstar
+                        sg = rtg_last(ii)%r%Zsigma
+                    end if
+                    zst(i) = zs
+                    call rtgroups_gsd_explosion(ii, dinfo%gsd_astar(ii), Np, dinfo%group_eV, dinfo%local_c, Tk, ne, &
+                        nHp, 0d0, nHepp, dinfo%G0_background, gsd_tensile_strength, .false., zs, sg, kstar(i))
+                    ns = ns + 1
+                    xa(ns) = dinfo%gsd_astar(ii)
+                    xk(ns) = kstar(i)
+                end do
+                hot(1:chains(ic)%nb) = filled(1:chains(ic)%nb) .and. kstar(1:chains(ic)%nb) > K_EXPLODE_MIN
+                refine(1:chains(ic)%nb) = hot(1:chains(ic)%nb)
+                refine(2:chains(ic)%nb) = refine(2:chains(ic)%nb) .or. hot(1:chains(ic)%nb - 1)
+                if (filled(1) .and. .not. refine(1)) then
+                    ! the lower edge: the first bin's lowest radius table (the edge, as the table has it)
+                    call rtgroups_gsd_bin_radii(j, nr, rr)
+                    ns = ns + 1
+                    xa(ns) = rr(1)
+                    call rtgroups_gsd_explosion(j, xa(ns), Np, dinfo%group_eV, dinfo%local_c, Tk, ne, nHp, 0d0, nHepp, &
+                        dinfo%G0_background, gsd_tensile_strength, .true., zs, sg, xk(ns), &
+                        Z_guess=zst(1)*xa(ns)/dinfo%gsd_astar(j))
+                    refine(1) = xk(ns) > K_EXPLODE_MIN
+                end if
+                do i = 1, chains(ic)%nb
+                    if (.not. (refine(i) .and. filled(i))) cycle
+                    ii = j + i - 1
+                    call rtgroups_gsd_bin_radii(ii, nr, rr)
+                    do q = 1, nr
+                        ns = ns + 1
+                        xa(ns) = rr(q)
+                        call rtgroups_gsd_explosion(ii, rr(q), Np, dinfo%group_eV, dinfo%local_c, Tk, ne, nHp, 0d0, &
+                            nHepp, dinfo%G0_background, gsd_tensile_strength, .true., zs, sg, xk(ns), &
+                            Z_guess=zst(i)*rr(q)/dinfo%gsd_astar(ii))
+                    end do
+                end do
+                do i = 1, chains(ic)%nb
+                    call rtgroups_gsd_node(j + i - 1, dinfo%gsd_astar(j + i - 1))
+                end do
+                ! sorted (stable insertion sort), the first of equal radii kept
+                do ib = 2, ns
+                    sa = xa(ib); sk = xk(ib)
+                    jb = ib - 1
+                    do while (jb >= 1)
+                        if (xa(jb) <= sa) exit
+                        xa(jb + 1) = xa(jb); xk(jb + 1) = xk(jb)
+                        jb = jb - 1
+                    end do
+                    xa(jb + 1) = sa; xk(jb + 1) = sk
+                end do
+                p = 0
+                do kb = 1, ns
+                    if (p > 0) then
+                        if (xa(kb) == dinfo%gsd_xa(p, ic)) cycle
+                    end if
+                    p = p + 1
+                    dinfo%gsd_xa(p, ic) = xa(kb)
+                    dinfo%gsd_xk(p, ic) = xk(kb)
+                end do
+                dinfo%gsd_xn(ic) = p
+            end do
+        end subroutine explosion_samples
 #ifdef RTZ
         function rtg_last_out(ib) result(v)
             ! bin ib's charge at its area node in this call: <Z>, sigma, Gamma, Lambda + auto (per grain), and the
@@ -886,8 +991,9 @@ contains
 #if NGSD > 0
             gsd_bin = .true.
 #endif
-            if (dinfo%rho_dust(ii) <= 0d0) then
-                ! empty bin: no charge or rates needed
+            if (dinfo%rho_dust(ii) <= 0d0 .and. .not. gsd_bin) then
+                ! empty bin: no charge or rates needed (a GSD bin's charge at its area node is: the mirror solves every
+                ! bin, and its charges enter the explosion samples and the collisions' charge interpolation)
                 dinfo%Z_dust(ii) = 0d0
                 dinfo%Z_sigma(ii) = 0d0
                 co%Pinj(ii) = 0d0
@@ -1373,7 +1479,7 @@ contains
             dinfo%rho_dust(1:ndust), dinfo%gsd_nt(npah+1:npah+ndust)
 #endif
         call gsd_cell_update(dinfo%rho_dust, dinfo%gsd_nt(npah+1:npah+ndust), nElement, dinfo%local_Tk, dt, gas, cok, &
-            & trace)
+            & trace, dinfo%gsd_xn, dinfo%gsd_xa, dinfo%gsd_xk)
         if (.not. cok) then
             step_ok = .false.
             return

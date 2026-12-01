@@ -709,6 +709,12 @@ module dust_init
         gsd_sputtering = dust_sputtering .and. ndust > 0
         ! and coagulation and shattering the two-moment collision operator (calima/dust_gsd_collide.f90)
         gsd_collisions = (dust_coagulation .or. dust_shattering) .and. ndust > 0
+        ! the Coulomb explosion needs the area-node charge (RT)
+#ifdef RT
+        gsd_coulomb_explosion = gsd_coulomb_explosion .and. ndust > 0 .and. trim(charging_model) == 'WDB06rt'
+#else
+        gsd_coulomb_explosion = .false.
+#endif
 #endif
         if (ndust > 0) then
             if (dust_accretion) then
@@ -1580,7 +1586,7 @@ module dust_init
                 ! Dust dynamics flags
                 dust_tva, dust_radpressure, dust_drift_collisions, use_w_drift_test, w_drift_test,drag_coefficient,&
                 tva_wmax_cs,drag_model,gsd_drift_law,gsd_kernel_test,gsd_w_test_a0,gsd_w_test_offset,&
-                gsd_closure,gsd_tables_dir,gsd_update_test,&
+                gsd_closure,gsd_tables_dir,gsd_update_test,gsd_coulomb_explosion,gsd_tensile_strength,&
                 ! Dust modelling options
                 sputtering_model,accretion_model,shattering_model,coagulation_model,dust_velocity_model,charging_model,charging_table_label,ice_model,&
                 dust_ion_recombination,&

@@ -7,7 +7,7 @@
 ! 1. the Coulomb explosion (gsd_explode): a sink per moment at the rate given at sample radii, the
 !    exploded mass laid down as dN/da ~ a^-GSD_ALPHA_FRAG fragments from the chain's lowest edge up to
 !    the radius of half the exploded grains' mean mass, what falls below the chain to the gas. The rate
-!    comes from the area-node charging (RAMSES process 5); until then only gsd_update_test drives it.
+!    samples come from the precool's area-node charge (dust_interface's gsd_precool; RAMSES process 5).
 ! 2. thermal sputtering (gsd_sputter): the bins carried along da/dt(a) < 0 by the remap
 !    (dust_gsd_remap), grains eroded below the chain lost; all the mass the grains lose goes back to the
 !    gas, every element of the chain's unit in its mass fraction (the mirror returns its key element
@@ -465,20 +465,26 @@ contains
     ! unchanged is not written. ok <- false if a chain's collisions did not reach dt in GSD_COLL_MAXSTEPS
     ! steps (RTZ then halves its substep). With trace (the single-cell replay), a line per chain's collisions.
     !------------------------------------------------------------
-    subroutine gsd_cell_update(rho_dust, nt_dust, nElement, T, dt, g, ok, trace)
-        use dust_commons, only: dustbins_props, gsd_sputtering, gsd_collisions, dust_coagulation, dust_shattering
+    subroutine gsd_cell_update(rho_dust, nt_dust, nElement, T, dt, g, ok, trace, xn, xa, xk)
+        ! xn, xa, xk: the Coulomb-explosion samples of the precool (gsd_coulomb_explosion: per chain ic, xn(ic)
+        ! radii xa(:, ic) [cm], increasing, and rates xk(:, ic) [s^-1])
+        use dust_commons, only: dustbins_props, gsd_sputtering, gsd_collisions, dust_coagulation, dust_shattering, &
+            & gsd_coulomb_explosion
         real(dp), dimension(:), intent(inout) :: rho_dust, nt_dust, nElement
         real(dp), intent(in) :: T, dt
         type(gsd_gas_t), intent(in) :: g
         logical, intent(out) :: ok
         logical, intent(in) :: trace
+        integer, dimension(:), intent(in), optional :: xn
+        real(dp), dimension(:,:), intent(in), optional :: xa, xk
         real(dp), dimension(1:GSD_NBMAX) :: N, M, N0c, M0c
         real(dp), dimension(1:n_elements) :: n0
         real(dp) :: dM, oN, oM, sinkM, worst, share
         integer :: ic, i, d, k, e, nb, nsteps, nforced
-        logical :: changed, cok
+        logical :: changed, cok, expl
         ok = .true.
-        if (.not. (gsd_sputtering .or. gsd_collisions)) return
+        expl = gsd_coulomb_explosion .and. present(xn)
+        if (.not. (gsd_sputtering .or. gsd_collisions .or. expl)) return
         n0 = nElement(1:n_elements)
         do ic = 1, gsd_nchain
             nb = chains(ic)%nb
@@ -506,6 +512,19 @@ contains
                 if (trace) write(*,'(A,I3,2I8,*(ES25.16E3))') 'GSD4 coll ', ic, nsteps, nforced, worst, oN, oM, sinkM
                 dM = sinkM
                 changed = any(N(1:nb) /= N0c(1:nb)) .or. any(M(1:nb) /= M0c(1:nb))
+            end if
+            if (expl) then
+                if (xn(ic) > 0) then
+                    ! (the mirror explodes wherever a rate is > 0; at max(k) dt <= 1e-20 the sink and its fragments
+                    ! change N and M by less than 1e-20 of themselves, below their round-off: skipped)
+                    if (maxval(xk(1:xn(ic), ic)) * dt > 1d-20) then
+                        call gsd_explode(chains(ic), N, M, xn(ic), xa(1:xn(ic), ic), xk(1:xn(ic), ic), dt, &
+                            & GSD_ALPHA_FRAG, sinkM)
+                        if (trace) write(*,'(A,I3,*(ES25.16E3))') 'GSD5 expl out ', ic, sinkM, N(1:nb), M(1:nb)
+                        dM = dM + sinkM
+                        changed = .true.
+                    end if
+                end if
             end if
             if (gsd_sputtering) then
                 call set_sputtering_law(ic, T, n0)

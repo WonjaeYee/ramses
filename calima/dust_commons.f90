@@ -98,6 +98,11 @@ module dust_commons
     logical ::gsd_update_test=.false.
     logical ::gsd_sputtering=.false.
     logical ::gsd_collisions=.false.
+    ! the grains' Coulomb explosion in the cell operator (NGSD=1 with RT: its rates come from the area-node charge;
+    ! the mirror's gsd.cell 'explosion'; off at init without RT or dust bins) and its tensile strength [erg cm^-3]
+    ! (the mirror's Composition.s_max)
+    logical ::gsd_coulomb_explosion=.true.
+    real(dp)::gsd_tensile_strength=1d10
     real(dp),dimension(1:ndust)::drag_coefficient=1d0 ! Constant drag coefficient for testing
     real(dp) ::epstein_coef=1d0                  ! sqrt(pi*gamma/8), set once in init_CALIMA_dust.
                                                  ! Epstein drag uses the MEAN thermal speed

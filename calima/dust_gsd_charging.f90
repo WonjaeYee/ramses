@@ -26,6 +26,10 @@
 !                                         or the full solve on bins of fewer than 5 charges) and the full WDB06rt
 !                                         solve: <Z>, sigma, Gamma, Lambda + auto, Z*, discrete, D(-1, 1, 2, 3)
 !                                         as the solve gives them (LG5's or cratio), the D flag (1: absolute)
+!   19 nset; op 17's cell sets              -> per set and bin, the Coulomb-explosion rate at a* (S_max 1e10, its own
+!                                         solve): k, Z*, sigma, Z_c, the window's lowest charge, ln P(Z_c - 1), Up, 1;
+!                                         then per bin, after its full solve at a*, at each of its radius tables: the
+!                                         radius, then as above
 !   23 nset; per line 'material a G0 T n_e n_eff'  -> the charge without local photons (dust_gsd_isrf_test_op)
 !################################################################
 module dust_gsd_charging
@@ -193,7 +197,8 @@ contains
         use dust_commons, only: gsd_tables_dir
         use dust_gsd_isrf, only: gsd_isrf_init, gsd_isrf_test_op
         use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, &
-            & rtgroups_solve_lg, rtgroups_solve_bin, rtgroups_lg_fits, RTGState, RTGResult, RTG_ALPHA_NONE, ISRF_ND
+            & rtgroups_solve_lg, rtgroups_solve_bin, rtgroups_lg_fits, RTGState, RTGResult, RTG_ALPHA_NONE, ISRF_ND, &
+            & rtgroups_gsd_explosion, rtgroups_gsd_bin_radii
         use amr_commons, only: myid
         integer, intent(in) :: op, u_in, u_out
         type(gsd_chain_t), intent(in) :: ch
@@ -204,7 +209,8 @@ contains
         integer :: nfile, i, j, nq, nb, nset, iset
         integer, dimension(1:GSD_NBMAX) :: nrad, ib, r1
         character(len=512), allocatable :: files(:)
-        real(dp) :: cin(7), Ng(8), egy(8), Dcl(ISRF_ND), fl
+        real(dp) :: cin(7), Ng(8), egy(8), Dcl(ISRF_ND), fl, zs, sg, kx, dx(5), rad19(64)
+        integer :: nrr
         type(RTGState) :: st
         type(RTGResult) :: rr
         logical :: dgs, da
@@ -268,6 +274,34 @@ contains
                         & -huge(1d0), st, 0d0, RTG_ALPHA_NONE, rr, cratio=Dcl, dabs=da)
                     write(u_out,'(*(ES26.17E3))') rr%Zmean, rr%Zsigma, rr%Gamma, rr%Lambda + rr%Lambda_auto, &
                         & rr%Zstar, merge(1d0, 0d0, rr%discrete), Dcl, merge(1d0, 0d0, da)
+                end do
+            end do
+        case (19)
+            ! the Coulomb-explosion rate at a* (rtgroups_gsd_explosion, its own solve; S_max 1e10), on the cell sets
+            ! of op 17's format, after an op 16 of the case's chain
+            read(u_in,*) i, nset
+            write(u_out,'(A,I3)') 'op', op
+            do iset = 1, nset
+                read(u_in,*) cin
+                read(u_in,*) Ng
+                read(u_in,*) egy
+                do i = 1, nb
+                    call rtgroups_gsd_explosion(i, astar(i), Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), &
+                        & cin(7), 1d10, .true., zs, sg, kx, dx)
+                    write(u_out,'(*(ES26.17E3))') kx, zs, sg, dx
+                end do
+                ! then at every radius table of each bin, after the bin's solve at a* (the precool's order)
+                do i = 1, nb
+                    st = RTGState()
+                    call rtgroups_gsd_node(i, astar(i))
+                    call rtgroups_solve_bin(i, Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), cin(7), &
+                        & -huge(1d0), st, 0d0, RTG_ALPHA_NONE, rr)
+                    call rtgroups_gsd_bin_radii(i, nrr, rad19)
+                    do j = 1, nrr
+                        call rtgroups_gsd_explosion(i, rad19(j), Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), &
+                            & cin(5), cin(7), 1d10, .true., zs, sg, kx, dx)
+                        write(u_out,'(*(ES26.17E3))') rad19(j), kx, zs, sg, dx
+                    end do
                 end do
             end do
         case (23)
