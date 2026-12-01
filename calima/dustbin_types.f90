@@ -88,6 +88,11 @@ module dustbin_types
         real(dp),dimension(:),allocatable :: rho_pah ! PAH mass density
 #if NGSD > 0
         real(dp),dimension(:),allocatable :: gsd_nt ! NGSD=1: every bin's number as Ntilde = N m_ref, PAH bins first [g cm-3]
+        ! NGSD=1, the precool's record of the substep (RAMSES process 5), per dust bin: the area node a* [cm], its weight
+        ! w = int a^2 dN / a*^2 [cm^-3]; the RT optics' pseudo-bin blend (the lower pseudo-bin's optical bin, the weight of
+        ! the upper one) and the in-bin state s (dust_gsd_optics)
+        real(dp),dimension(:),allocatable :: gsd_astar, gsd_w, gsd_to, gsd_s
+        integer,dimension(:),allocatable :: gsd_ko
 #endif
         real(dp),dimension(:),allocatable :: n_pah ! PAH number density
         real(dp),dimension(:),allocatable :: Z_dust ! Dust median charge
@@ -619,6 +624,10 @@ contains
         if (allocated(this%gsd_nt)) deallocate(this%gsd_nt)
         allocate(this%gsd_nt(1:this%ndust+this%npah))
         this%gsd_nt = 0d0
+        if (allocated(this%gsd_astar)) deallocate(this%gsd_astar, this%gsd_w, this%gsd_to, this%gsd_s, this%gsd_ko)
+        allocate(this%gsd_astar(1:this%ndust), this%gsd_w(1:this%ndust), this%gsd_to(1:this%ndust), &
+                 this%gsd_s(1:this%ndust), this%gsd_ko(1:this%ndust))
+        this%gsd_astar = 0d0; this%gsd_w = 0d0; this%gsd_to = 0d0; this%gsd_s = 0d0; this%gsd_ko = 1
 #endif
 
         if (allocated(this%n_dust)) deallocate(this%n_dust)

@@ -805,8 +805,11 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
                           tva_test_mode,TVA_TEST_IRTRAP,tva_wdrift,tva_wdrift_batch,ntva,pah_fion_vec
   use dust_optics, only: get_IR_mean_cross_sections
   use dust_interface, only: reset_cell_warm_starts
+  use hydro_parameters, only: ndust_opt
 #if NGSD > 0
   use dust_gsd, only: gsd_iN
+  use dust_gsd_optics, only: gsd_blend_inplace
+  use hydro_parameters, only: ingsd
 #endif
 #endif
   use mpi_mod
@@ -877,7 +880,7 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
   integer :: jbin, ileaf
   ! IR trapping from the actual CALIMA Rosseland extinction
   real(dp) :: chi_R_IR, E_IR_loc, T_rad_loc, f_ion_pah
-  real(dp),dimension(max(1,ndust))  :: sigR_IR_dust, sigP_IR_dust
+  real(dp),dimension(max(1,ndust_opt))  :: sigR_IR_dust, sigP_IR_dust   ! per optical bin
   real(dp),dimension(max(1,2*npah)) :: sigR_IR_pah,  sigP_IR_pah
 #endif
 
@@ -1087,6 +1090,10 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
            call get_IR_mean_cross_sections(E_IR_loc, rt_c_fraction(ilevel), &
                                            sigR_IR_dust, sigP_IR_dust,      &
                                            sigR_IR_pah,  sigP_IR_pah, T_rad_loc)
+#if NGSD > 0
+           ! NGSD=1: each dust bin's Rosseland mean, the blend of its pseudo-bins at its in-bin state
+           call gsd_blend_inplace(uold(il,ingsd+npah:ingsd+npah+ndust-1), uold(il,idust:idust+ndust-1), sigR_IR_dust)
+#endif
            chi_R_IR = 0d0
            do jbin = 1, ndust
               chi_R_IR = chi_R_IR + sigR_IR_dust(jbin)                      &
@@ -2053,6 +2060,10 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
            call get_IR_mean_cross_sections(E_IR_loc, rt_c_fraction(ilevel), &
                                            sigR_IR_dust, sigP_IR_dust,      &
                                            sigR_IR_pah,  sigP_IR_pah, T_rad_loc)
+#if NGSD > 0
+           ! NGSD=1: each dust bin's Rosseland mean, the blend of its pseudo-bins at its in-bin state
+           call gsd_blend_inplace(gsd_nt(i,npah+1:npah+ndust), rho_dust(i,1:ndust), sigR_IR_dust)
+#endif
            chi_R_IR = 0d0
            do jbin = 1, ndust
               chi_R_IR = chi_R_IR + sigR_IR_dust(jbin) * rho_dust(i,jbin) &

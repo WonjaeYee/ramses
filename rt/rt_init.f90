@@ -424,6 +424,10 @@ SUBROUTINE read_rt_groups()
   use dust_commons, only: charging_model
   use dust_charging, only: init_dust_charging_rtgroups
   use dust_init, only: report_calima_memory
+#if NGSD > 0
+  use dust_gsd_charging, only: gsd_charge_init
+  use dust_gsd_optics, only: gsd_optics_init
+#endif
 #endif
   use SED_module
   implicit none
@@ -614,7 +618,14 @@ SUBROUTINE read_rt_groups()
   call init_dust_mean_cross_sections(sed_dir)
   call init_dust_band_cross_sections()          ! the in-cell dust shielding of the FUV, LW and CO bands
   ! Local-field grain charging tables (charging_model='WDB06rt')
+#if NGSD > 0
+  ! NGSD=1 (RAMSES process 5): the chains' radius tables, the bins charged at their area nodes; the per-gram dust
+  ! temperature tables of the pseudo-bins
+  if (trim(charging_model) == 'WDB06rt') call gsd_charge_init(myid, groupL0, groupL1, nGroups)
+  call gsd_optics_init(myid)
+#else
   if (trim(charging_model) == 'WDB06rt') call init_dust_charging_rtgroups(groupL0, groupL1, nGroups)
+#endif
   ! all CALIMA tables are built: their memory per rank
   call report_calima_memory()
 #endif

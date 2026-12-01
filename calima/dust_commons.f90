@@ -7,7 +7,7 @@
 
 module dust_commons
     use amr_parameters, only:dp,metal,nvector
-    use hydro_parameters, only:n_elements,ndust,ndchemtype,npah,idust,ipah
+    use hydro_parameters, only:n_elements,ndust,ndchemtype,npah,idust,ipah,ngsd,ndust_opt
     use constants, only: amu2g
     use dust_utils
     use dustbin_types
@@ -173,7 +173,13 @@ module dust_commons
     real(dp) :: rtg_predict_tol=0.2d0                  ! WDB06rt: first-order prediction from the cell's last full solve while
     real(dp) :: rtg_predict_tol_shape=0.3d0            ! |d ln| of the inputs <= tol and of each group's spectrum shape <= tol_shape
                                                        ! (0: always a full solve)
+    logical  :: gsd_charge_gh3=.true.                  ! NGSD=1: Gamma, Lambda of a wide P(Z) as the 3-point Gauss-Hermite average
+                                                       ! (gsd_wide_gh3); .false.: at <Z>, WDB06rt's closure (unused with NGSD=0)
+#if NGSD > 0
+    logical  :: rtg_lattice=.true.                     ! WDB06rt: LG5 (rtgroups_solve_lg), the NGSD=1 default (the user, 2026-11-30: Q1)
+#else
     logical  :: rtg_lattice=.false.                    ! WDB06rt: the lattice closure LG5 of the charge (rtgroups_solve_lg) in place of the root and window
+#endif
 
     ! ==== PAH modelling options (read from nml) ====
     character(LEN=30)::photolysis_model='RM2026'         ! Model for UV sublimation of PAHs
@@ -280,6 +286,9 @@ module dust_commons
 
     ! ==== Global dust and PAH bin properties ====
     type(DustBin),dimension(1:ndust) ::dustbins_props
+    ! The optical bins (ndust_opt, hydro_parameters): their optics (cs_abs_tab .. Prp_isrf of DustBin; the other
+    ! fields unused); opt_bin, opt_k (below): an optical bin's dust bin and pseudo-bin index (NGSD=0: itself, 0)
+    type(DustBin),dimension(1:max(ndust_opt,1)) ::dustopt_props
     type(PAHBin),dimension(1:npah) ::pahbins_props
     real(dp),dimension(:,:),allocatable ::group_csa_dust,group_css_dust,group_csr_dust
     real(dp),dimension(:,:),allocatable ::group_csrat_dust
@@ -391,6 +400,18 @@ module dust_commons
     !! floor of the fractional changes, in units of the element mass (as RTZ's x_fm for the ion fractions)
 
     contains
+
+    elemental integer function opt_bin(io)
+        ! the dust bin of optical bin io
+        integer, intent(in) :: io
+        opt_bin = (io - 1)/(1 + 4*ngsd) + 1
+    end function opt_bin
+
+    elemental integer function opt_k(io)
+        ! the pseudo-bin index (0 .. 4) of optical bin io in its dust bin (0 with NGSD=0)
+        integer, intent(in) :: io
+        opt_k = mod(io - 1, 1 + 4*ngsd)
+    end function opt_k
 
     subroutine trace_reference_masses(npah_in, y_gas, y_dust, m_el, m_bin)
         ! Reference masses of the trace floors [g cm-3]: the total (gas + grains) mass of each element,

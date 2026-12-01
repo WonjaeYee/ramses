@@ -23,7 +23,7 @@ module dust_optics
         integer :: i,j,k,isize,ios
         character(len=7) :: i_str
         character(len=20) :: dustlabel
-        character(len=256),dimension(1:ndust) :: fDust
+        character(len=256),dimension(1:max(ndust_opt,1)) :: fDust
         character(len=256),dimension(1:npah ) :: fPAH
         character(len=512) :: line
         real(dp) :: wav_ref
@@ -36,16 +36,23 @@ module dust_optics
         ! Check first that all files are in the expected place.
         ok_dust_all = .true.
         ok_pah_all = .true.
-        do i=1,ndust
+        ! the optical bins (ndust_opt, dust_commons): the dust bins (NGSD=0), or each dust bin's 5 PL2M pseudo-bins
+        ! (NGSD=1, RAMSES process 5: gsd_optics_DustBin_NN_Pk.txt in gsd_tables_dir, pyCALIMA gsd.export_ramses)
+        do i=1,ndust_opt
+#if NGSD > 0
+            write(i_str, '(I2.2,A,I1)') opt_bin(i), '_P', opt_k(i)
+            write(fDust(i),'(a,a,a,a)')trim(gsd_tables_dir),'gsd_optics_DustBin_',trim(i_str),'.txt'
+#else
             write(i_str, '(I2.2)') i
             write(fDust(i),'(a,a,a,a)')trim(dust_tables_dir),'averaged_cross_section_DustBin_',trim(i_str),'.txt'
+#endif
             inquire(file=fDust(i),exist=ok_dust)
             ok_dust_all = ok_dust_all .and. ok_dust
         end do
         if (.not. ok_dust_all) then
             if(myid.eq.1) then
                 write(*,*)'ERROR in READ CROSS SECTION TABLES'
-                do i = 1,ndust
+                do i = 1,ndust_opt
                     write(*,*)fDust(i)
                 end do
                 write(*,*)'Cannot access dust directory ',TRIM(dust_tables_dir)
@@ -78,8 +85,8 @@ module dust_optics
             end if
         end if
 
-        ! Read dust optical properties.
-        do i = 1, ndust
+        ! Read dust optical properties (per optical bin; the per-gram tables to cm^2 per grain of its dust bin)
+        do i = 1, ndust_opt
             write(dustlabel, '(A,I2.2)') 'DustBin_', i
             open(unit=20,file=fDust(i),status='old',form='formatted',action='read',iostat=ios)
             if (ios /= 0) then
@@ -96,7 +103,7 @@ module dust_optics
             ! are multiplied by the grain mass of the bin.
             call dust_table_units_per_gram(20, fDust(i), per_gram)
             cs_to_grain = 1d0
-            if (per_gram) cs_to_grain = dustbins_props(i)%mgrain
+            if (per_gram) cs_to_grain = dustbins_props(opt_bin(i))%mgrain
 
             call read_next_data_line(20,line,ios)
             if (ios /= 0) then
@@ -109,29 +116,29 @@ module dust_optics
                 call clean_stop
             end if
 
-            if (allocated(dustbins_props(i)%cs_abs_tab%npts)) deallocate(dustbins_props(i)%cs_abs_tab%npts)
-            allocate(dustbins_props(i)%cs_abs_tab%npts(1:1))
-            dustbins_props(i)%cs_abs_tab%name = 'dust_crosssections_abs_'//trim(dustlabel)
-            dustbins_props(i)%cs_abs_tab%ndim = 1
-            dustbins_props(i)%cs_abs_tab%npts(1) = nwav
-            if (allocated(dustbins_props(i)%cs_abs_tab%tab1d)) deallocate(dustbins_props(i)%cs_abs_tab%tab1d)
-            allocate(dustbins_props(i)%cs_abs_tab%tab1d(1:nwav,1:2))
+            if (allocated(dustopt_props(i)%cs_abs_tab%npts)) deallocate(dustopt_props(i)%cs_abs_tab%npts)
+            allocate(dustopt_props(i)%cs_abs_tab%npts(1:1))
+            dustopt_props(i)%cs_abs_tab%name = 'dust_crosssections_abs_'//trim(dustlabel)
+            dustopt_props(i)%cs_abs_tab%ndim = 1
+            dustopt_props(i)%cs_abs_tab%npts(1) = nwav
+            if (allocated(dustopt_props(i)%cs_abs_tab%tab1d)) deallocate(dustopt_props(i)%cs_abs_tab%tab1d)
+            allocate(dustopt_props(i)%cs_abs_tab%tab1d(1:nwav,1:2))
 
-            if (allocated(dustbins_props(i)%cs_scat_tab%npts)) deallocate(dustbins_props(i)%cs_scat_tab%npts)
-            allocate(dustbins_props(i)%cs_scat_tab%npts(1:1))
-            dustbins_props(i)%cs_scat_tab%name = 'dust_crosssections_scat_'//trim(dustlabel)
-            dustbins_props(i)%cs_scat_tab%ndim = 1
-            dustbins_props(i)%cs_scat_tab%npts(1) = nwav
-            if (allocated(dustbins_props(i)%cs_scat_tab%tab1d)) deallocate(dustbins_props(i)%cs_scat_tab%tab1d)
-            allocate(dustbins_props(i)%cs_scat_tab%tab1d(1:nwav,1:2))
+            if (allocated(dustopt_props(i)%cs_scat_tab%npts)) deallocate(dustopt_props(i)%cs_scat_tab%npts)
+            allocate(dustopt_props(i)%cs_scat_tab%npts(1:1))
+            dustopt_props(i)%cs_scat_tab%name = 'dust_crosssections_scat_'//trim(dustlabel)
+            dustopt_props(i)%cs_scat_tab%ndim = 1
+            dustopt_props(i)%cs_scat_tab%npts(1) = nwav
+            if (allocated(dustopt_props(i)%cs_scat_tab%tab1d)) deallocate(dustopt_props(i)%cs_scat_tab%tab1d)
+            allocate(dustopt_props(i)%cs_scat_tab%tab1d(1:nwav,1:2))
 
-            if (allocated(dustbins_props(i)%cs_ext_tab%npts)) deallocate(dustbins_props(i)%cs_ext_tab%npts)
-            allocate(dustbins_props(i)%cs_ext_tab%npts(1:1))
-            dustbins_props(i)%cs_ext_tab%name = 'dust_crosssections_ext_'//trim(dustlabel)
-            dustbins_props(i)%cs_ext_tab%ndim = 1
-            dustbins_props(i)%cs_ext_tab%npts(1) = nwav
-            if (allocated(dustbins_props(i)%cs_ext_tab%tab1d)) deallocate(dustbins_props(i)%cs_ext_tab%tab1d)
-            allocate(dustbins_props(i)%cs_ext_tab%tab1d(1:nwav,1:2))
+            if (allocated(dustopt_props(i)%cs_ext_tab%npts)) deallocate(dustopt_props(i)%cs_ext_tab%npts)
+            allocate(dustopt_props(i)%cs_ext_tab%npts(1:1))
+            dustopt_props(i)%cs_ext_tab%name = 'dust_crosssections_ext_'//trim(dustlabel)
+            dustopt_props(i)%cs_ext_tab%ndim = 1
+            dustopt_props(i)%cs_ext_tab%npts(1) = nwav
+            if (allocated(dustopt_props(i)%cs_ext_tab%tab1d)) deallocate(dustopt_props(i)%cs_ext_tab%tab1d)
+            allocate(dustopt_props(i)%cs_ext_tab%tab1d(1:nwav,1:2))
 
             ! ISRF-averaged cross sections: C_abs_ISRF C_sca_ISRF C_rp_ISRF.
             call read_next_data_line(20,line,ios)
@@ -139,15 +146,15 @@ module dust_optics
                 if (myid.eq.1) write(*,*) 'ERROR reading ISRF averages in file ', trim(fDust(i))
                 call clean_stop
             end if
-            read(line,*,iostat=ios) dustbins_props(i)%Pabs_isrf, dustbins_props(i)%Psc_isrf, dustbins_props(i)%Prp_isrf
+            read(line,*,iostat=ios) dustopt_props(i)%Pabs_isrf, dustopt_props(i)%Psc_isrf, dustopt_props(i)%Prp_isrf
             if (ios /= 0) then
                 if (myid.eq.1) write(*,*) 'ERROR parsing ISRF averages in file ', trim(fDust(i))
                 call clean_stop
             end if
 
-            dustbins_props(i)%Pabs_isrf = dustbins_props(i)%Pabs_isrf * cs_to_grain * c_cgs * u_Mathis1983
-            dustbins_props(i)%Psc_isrf  = dustbins_props(i)%Psc_isrf  * cs_to_grain * c_cgs * u_Mathis1983
-            dustbins_props(i)%Prp_isrf  = dustbins_props(i)%Prp_isrf  * cs_to_grain * c_cgs * u_Mathis1983
+            dustopt_props(i)%Pabs_isrf = dustopt_props(i)%Pabs_isrf * cs_to_grain * c_cgs * u_Mathis1983
+            dustopt_props(i)%Psc_isrf  = dustopt_props(i)%Psc_isrf  * cs_to_grain * c_cgs * u_Mathis1983
+            dustopt_props(i)%Prp_isrf  = dustopt_props(i)%Prp_isrf  * cs_to_grain * c_cgs * u_Mathis1983
 
             do k = 1, nwav
                 call read_next_data_line(20,line,ios)
@@ -160,24 +167,24 @@ module dust_optics
                     if (myid.eq.1) write(*,*) 'ERROR parsing wavelength row ', k, ' in file ', trim(fDust(i))
                     call clean_stop
                 end if
-                dustbins_props(i)%cs_abs_tab%tab1d(k,1) = log10(wav_read)
-                dustbins_props(i)%cs_scat_tab%tab1d(k,1) = log10(wav_read)
-                dustbins_props(i)%cs_ext_tab%tab1d(k,1) = log10(wav_read)
+                dustopt_props(i)%cs_abs_tab%tab1d(k,1) = log10(wav_read)
+                dustopt_props(i)%cs_scat_tab%tab1d(k,1) = log10(wav_read)
+                dustopt_props(i)%cs_ext_tab%tab1d(k,1) = log10(wav_read)
 
-                dustbins_props(i)%cs_abs_tab%tab1d(k,2) = log10(cabs_read * cs_to_grain)
-                dustbins_props(i)%cs_scat_tab%tab1d(k,2) = log10(csca_read * cs_to_grain)
-                dustbins_props(i)%cs_ext_tab%tab1d(k,2) = log10(crp_read * cs_to_grain)
+                dustopt_props(i)%cs_abs_tab%tab1d(k,2) = log10(cabs_read * cs_to_grain)
+                dustopt_props(i)%cs_scat_tab%tab1d(k,2) = log10(csca_read * cs_to_grain)
+                dustopt_props(i)%cs_ext_tab%tab1d(k,2) = log10(crp_read * cs_to_grain)
             end do
             close(20)
-            call dustbins_props(i)%cs_abs_tab%init()
-            call dustbins_props(i)%cs_scat_tab%init()
-            call dustbins_props(i)%cs_ext_tab%init()
+            call dustopt_props(i)%cs_abs_tab%init()
+            call dustopt_props(i)%cs_scat_tab%init()
+            call dustopt_props(i)%cs_ext_tab%init()
         end do
 
         if (ndust>0) then
-            allocate(group_csa_dust(1:ndust,1:nGroups),&
-                     group_css_dust(1:ndust,1:nGroups),&
-                     group_csr_dust(1:ndust,1:nGroups))
+            allocate(group_csa_dust(1:ndust_opt,1:nGroups),&
+                     group_css_dust(1:ndust_opt,1:nGroups),&
+                     group_csr_dust(1:ndust_opt,1:nGroups))
             
             if (dust_pe_heating) then
                 allocate(att_len_dust(1:ndust,1:nGroups))
@@ -189,9 +196,9 @@ module dust_optics
                 group_csrat_dust = 0.d0
             end if
 
-            allocate(sigca_dust(1:ndust,1:nGroups),&
-                     sigcs_dust(1:ndust,1:nGroups),&
-                     sigcr_dust(1:ndust,1:nGroups))
+            allocate(sigca_dust(1:ndust_opt,1:nGroups),&
+                     sigcs_dust(1:ndust_opt,1:nGroups),&
+                     sigcr_dust(1:ndust_opt,1:nGroups))
 
             if (dust_ratd) then
                 allocate(sigcrat_dust(1:ndust,1:nGroups))
@@ -747,113 +754,113 @@ module dust_optics
         nbins = 1000
         log_step = (log_Tmax - log_Tmin) / (dble(nbins) - 1.d0)
 
-        ! 2. Loop over grain bins and compute mean cross-sections directly
-        do i = 1, ndust
-            k = dustbins_props(i)%cs_abs_tab%npts(1)
+        ! 2. Loop over the optical bins and compute mean cross-sections directly
+        do i = 1, ndust_opt
+            k = dustopt_props(i)%cs_abs_tab%npts(1)
             write(dustlabel, '(A,I2.2)') 'DustBin_', i
 
             ! Convert tables momentarily back to linear space and transform wavelength to cm
             allocate(wav_tmp(1:k), cabs_tmp(1:k), csca_tmp(1:k), cext_tmp(1:k))
             do kk = 1, k
-                wav_tmp(kk) = exp(dustbins_props(i)%cs_abs_tab%tab1d(kk,1) * ln10) * 1.0d-8 ! cm
-                cabs_tmp(kk) = exp(dustbins_props(i)%cs_abs_tab%tab1d(kk,2) * ln10)
+                wav_tmp(kk) = exp(dustopt_props(i)%cs_abs_tab%tab1d(kk,1) * ln10) * 1.0d-8 ! cm
+                cabs_tmp(kk) = exp(dustopt_props(i)%cs_abs_tab%tab1d(kk,2) * ln10)
             end do
 
             ! 2.a Allocate and initialize Rosseland mean table
-            if (allocated(dustbins_props(i)%Rosseland_tab%npts)) deallocate(dustbins_props(i)%Rosseland_tab%npts)
-            allocate(dustbins_props(i)%Rosseland_tab%npts(1:1))
-            dustbins_props(i)%Rosseland_tab%name = 'rosseland_mean_'//trim(dustlabel)
-            dustbins_props(i)%Rosseland_tab%ndim = 1
-            dustbins_props(i)%Rosseland_tab%npts(1) = nbins
-            if (allocated(dustbins_props(i)%Rosseland_tab%tab1d)) deallocate(dustbins_props(i)%Rosseland_tab%tab1d)
-            allocate(dustbins_props(i)%Rosseland_tab%tab1d(1:nbins,1:2))
+            if (allocated(dustopt_props(i)%Rosseland_tab%npts)) deallocate(dustopt_props(i)%Rosseland_tab%npts)
+            allocate(dustopt_props(i)%Rosseland_tab%npts(1:1))
+            dustopt_props(i)%Rosseland_tab%name = 'rosseland_mean_'//trim(dustlabel)
+            dustopt_props(i)%Rosseland_tab%ndim = 1
+            dustopt_props(i)%Rosseland_tab%npts(1) = nbins
+            if (allocated(dustopt_props(i)%Rosseland_tab%tab1d)) deallocate(dustopt_props(i)%Rosseland_tab%tab1d)
+            allocate(dustopt_props(i)%Rosseland_tab%tab1d(1:nbins,1:2))
 
             ! 2.b Allocate and initialize Planck mean table
-            if (allocated(dustbins_props(i)%Planck_tab%npts)) deallocate(dustbins_props(i)%Planck_tab%npts)
-            allocate(dustbins_props(i)%Planck_tab%npts(1:1))
-            dustbins_props(i)%Planck_tab%name = 'planck_mean_'//trim(dustlabel)
-            dustbins_props(i)%Planck_tab%ndim = 1
-            dustbins_props(i)%Planck_tab%npts(1) = nbins
-            if (allocated(dustbins_props(i)%Planck_tab%tab1d)) deallocate(dustbins_props(i)%Planck_tab%tab1d)
-            allocate(dustbins_props(i)%Planck_tab%tab1d(1:nbins,1:2))
+            if (allocated(dustopt_props(i)%Planck_tab%npts)) deallocate(dustopt_props(i)%Planck_tab%npts)
+            allocate(dustopt_props(i)%Planck_tab%npts(1:1))
+            dustopt_props(i)%Planck_tab%name = 'planck_mean_'//trim(dustlabel)
+            dustopt_props(i)%Planck_tab%ndim = 1
+            dustopt_props(i)%Planck_tab%npts(1) = nbins
+            if (allocated(dustopt_props(i)%Planck_tab%tab1d)) deallocate(dustopt_props(i)%Planck_tab%tab1d)
+            allocate(dustopt_props(i)%Planck_tab%tab1d(1:nbins,1:2))
 
             ! 2.c Allocate and initialize Planck power table (for temperature equilibrium in log-log space)
-            if (allocated(dustbins_props(i)%Planck_power_tab%npts)) deallocate(dustbins_props(i)%Planck_power_tab%npts)
-            allocate(dustbins_props(i)%Planck_power_tab%npts(1:1))
-            dustbins_props(i)%Planck_power_tab%name = 'planck_power_'//trim(dustlabel)
-            dustbins_props(i)%Planck_power_tab%ndim = 1
-            dustbins_props(i)%Planck_power_tab%npts(1) = nbins
-            if (allocated(dustbins_props(i)%Planck_power_tab%tab1d)) deallocate(dustbins_props(i)%Planck_power_tab%tab1d)
-            allocate(dustbins_props(i)%Planck_power_tab%tab1d(1:nbins,1:2))
+            if (allocated(dustopt_props(i)%Planck_power_tab%npts)) deallocate(dustopt_props(i)%Planck_power_tab%npts)
+            allocate(dustopt_props(i)%Planck_power_tab%npts(1:1))
+            dustopt_props(i)%Planck_power_tab%name = 'planck_power_'//trim(dustlabel)
+            dustopt_props(i)%Planck_power_tab%ndim = 1
+            dustopt_props(i)%Planck_power_tab%npts(1) = nbins
+            if (allocated(dustopt_props(i)%Planck_power_tab%tab1d)) deallocate(dustopt_props(i)%Planck_power_tab%tab1d)
+            allocate(dustopt_props(i)%Planck_power_tab%tab1d(1:nbins,1:2))
 
             ! 2.c.2 Allocate and initialize Tdust_tab table (for inverse lookup of temperature in log-log space)
-            if (allocated(dustbins_props(i)%Tdust_tab%npts)) deallocate(dustbins_props(i)%Tdust_tab%npts)
-            allocate(dustbins_props(i)%Tdust_tab%npts(1:1))
-            dustbins_props(i)%Tdust_tab%name = 'tdust_tab_'//trim(dustlabel)
-            dustbins_props(i)%Tdust_tab%ndim = 1
-            dustbins_props(i)%Tdust_tab%npts(1) = nbins
-            if (allocated(dustbins_props(i)%Tdust_tab%tab1d)) deallocate(dustbins_props(i)%Tdust_tab%tab1d)
-            allocate(dustbins_props(i)%Tdust_tab%tab1d(1:nbins,1:2))
+            if (allocated(dustopt_props(i)%Tdust_tab%npts)) deallocate(dustopt_props(i)%Tdust_tab%npts)
+            allocate(dustopt_props(i)%Tdust_tab%npts(1:1))
+            dustopt_props(i)%Tdust_tab%name = 'tdust_tab_'//trim(dustlabel)
+            dustopt_props(i)%Tdust_tab%ndim = 1
+            dustopt_props(i)%Tdust_tab%npts(1) = nbins
+            if (allocated(dustopt_props(i)%Tdust_tab%tab1d)) deallocate(dustopt_props(i)%Tdust_tab%tab1d)
+            allocate(dustopt_props(i)%Tdust_tab%tab1d(1:nbins,1:2))
 
             ! 2.d Allocate and initialize Planck derivative table (dP_emit/dT)
-            if (allocated(dustbins_props(i)%Planckderiv_tab%npts)) deallocate(dustbins_props(i)%Planckderiv_tab%npts)
-            allocate(dustbins_props(i)%Planckderiv_tab%npts(1:1))
-            dustbins_props(i)%Planckderiv_tab%name = 'planck_deriv_'//trim(dustlabel)
-            dustbins_props(i)%Planckderiv_tab%ndim = 1
-            dustbins_props(i)%Planckderiv_tab%npts(1) = nbins
-            if (allocated(dustbins_props(i)%Planckderiv_tab%tab1d)) deallocate(dustbins_props(i)%Planckderiv_tab%tab1d)
-            allocate(dustbins_props(i)%Planckderiv_tab%tab1d(1:nbins,1:2))
+            if (allocated(dustopt_props(i)%Planckderiv_tab%npts)) deallocate(dustopt_props(i)%Planckderiv_tab%npts)
+            allocate(dustopt_props(i)%Planckderiv_tab%npts(1:1))
+            dustopt_props(i)%Planckderiv_tab%name = 'planck_deriv_'//trim(dustlabel)
+            dustopt_props(i)%Planckderiv_tab%ndim = 1
+            dustopt_props(i)%Planckderiv_tab%npts(1) = nbins
+            if (allocated(dustopt_props(i)%Planckderiv_tab%tab1d)) deallocate(dustopt_props(i)%Planckderiv_tab%tab1d)
+            allocate(dustopt_props(i)%Planckderiv_tab%tab1d(1:nbins,1:2))
 
             ! 2.e Compute all mean cross-sections and store directly in dustbin tables
             do j = 1, nbins
                 T_val = 10**(log_Tmin + log_step * (j - 1))
 
                 ! Store temperature in linear space (for Rosseland and Planck tables)
-                dustbins_props(i)%Rosseland_tab%tab1d(j,1) = log10(T_val)
-                dustbins_props(i)%Planck_tab%tab1d(j,1) = log10(T_val)
+                dustopt_props(i)%Rosseland_tab%tab1d(j,1) = log10(T_val)
+                dustopt_props(i)%Planck_tab%tab1d(j,1) = log10(T_val)
 
                 ! Compute and store Rosseland means
                 call rosseland_mean(wav_tmp, cabs_tmp, &
-                                    T_val, dustbins_props(i)%Rosseland_tab%tab1d(j,2))
+                                    T_val, dustopt_props(i)%Rosseland_tab%tab1d(j,2))
 
                 ! Compute and store Planck means
                 call planck_mean(wav_tmp, cabs_tmp, &
-                                 T_val, dustbins_props(i)%Planck_tab%tab1d(j,2))
+                                 T_val, dustopt_props(i)%Planck_tab%tab1d(j,2))
 
                 ! Store temperature in log-space (for Planck power table)
-                dustbins_props(i)%Planck_power_tab%tab1d(j,1) = log10(max(T_val, tiny(1d0)))
-                dustbins_props(i)%Planckderiv_tab%tab1d(j,1) = dustbins_props(i)%Planck_power_tab%tab1d(j,1)
+                dustopt_props(i)%Planck_power_tab%tab1d(j,1) = log10(max(T_val, tiny(1d0)))
+                dustopt_props(i)%Planckderiv_tab%tab1d(j,1) = dustopt_props(i)%Planck_power_tab%tab1d(j,1)
 
                 ! Compute and store Planck power for temperature equilibrium
                 ! P_emit(T) = 4*sb*<Cabs>_Planck(T)*T^4, stored in log-space
-                P_emit = 4d0 * sb * dustbins_props(i)%Planck_tab%tab1d(j,2) * T_val**4d0
-                dustbins_props(i)%Planck_power_tab%tab1d(j,2) = log10(max(P_emit, tiny(1d0)))
+                P_emit = 4d0 * sb * dustopt_props(i)%Planck_tab%tab1d(j,2) * T_val**4d0
+                dustopt_props(i)%Planck_power_tab%tab1d(j,2) = log10(max(P_emit, tiny(1d0)))
 
                 ! Analytic derivative of P_emit(T) using dB/dT in planck_function_derivative
                 call planck_mean_derivative(wav_tmp, cabs_tmp, &
                                             T_val, dplanck_abs_dT)
-                dP_emit_dT = 4d0 * sb * (dplanck_abs_dT * T_val**4d0 + 4d0 * dustbins_props(i)%Planck_tab%tab1d(j,2) * T_val**3d0)
-                dustbins_props(i)%Planckderiv_tab%tab1d(j,2) = log10(max(dP_emit_dT, tiny(1d0)))
+                dP_emit_dT = 4d0 * sb * (dplanck_abs_dT * T_val**4d0 + 4d0 * dustopt_props(i)%Planck_tab%tab1d(j,2) * T_val**3d0)
+                dustopt_props(i)%Planckderiv_tab%tab1d(j,2) = log10(max(dP_emit_dT, tiny(1d0)))
             end do
             deallocate(wav_tmp, cabs_tmp, csca_tmp, cext_tmp)
 
             ! Resample Tdust_tab to make it equally spaced in log10(P_emit)
-            logP_min = dustbins_props(i)%Planck_power_tab%tab1d(1, 2)
-            logP_max = dustbins_props(i)%Planck_power_tab%tab1d(nbins, 2)
+            logP_min = dustopt_props(i)%Planck_power_tab%tab1d(1, 2)
+            logP_max = dustopt_props(i)%Planck_power_tab%tab1d(nbins, 2)
             logP_step = (logP_max - logP_min) / dble(nbins - 1)
             
             idx = 1
             do k = 1, nbins
                 logP_k = logP_min + logP_step * (k - 1)
                 ! Find the interval in the original Planck_power_tab
-                do while (idx < nbins - 1 .and. dustbins_props(i)%Planck_power_tab%tab1d(idx+1, 2) < logP_k)
+                do while (idx < nbins - 1 .and. dustopt_props(i)%Planck_power_tab%tab1d(idx+1, 2) < logP_k)
                     idx = idx + 1
                 end do
                 ! Linear interpolation
-                x0 = dustbins_props(i)%Planck_power_tab%tab1d(idx, 2)
-                x1 = dustbins_props(i)%Planck_power_tab%tab1d(idx+1, 2)
-                y0 = dustbins_props(i)%Planck_power_tab%tab1d(idx, 1)
-                y1 = dustbins_props(i)%Planck_power_tab%tab1d(idx+1, 1)
+                x0 = dustopt_props(i)%Planck_power_tab%tab1d(idx, 2)
+                x1 = dustopt_props(i)%Planck_power_tab%tab1d(idx+1, 2)
+                y0 = dustopt_props(i)%Planck_power_tab%tab1d(idx, 1)
+                y1 = dustopt_props(i)%Planck_power_tab%tab1d(idx+1, 1)
                 
                 if (x1 > x0) then
                     weight = (logP_k - x0) / (x1 - x0)
@@ -862,19 +869,19 @@ module dust_optics
                     logT_k = y0
                 end if
                 
-                dustbins_props(i)%Tdust_tab%tab1d(k, 1) = logP_k
-                dustbins_props(i)%Tdust_tab%tab1d(k, 2) = logT_k
+                dustopt_props(i)%Tdust_tab%tab1d(k, 1) = logP_k
+                dustopt_props(i)%Tdust_tab%tab1d(k, 2) = logT_k
             end do
 
-            call dustbins_props(i)%Rosseland_tab%init()
-            call dustbins_props(i)%Planck_tab%init()
-            call dustbins_props(i)%Planck_power_tab%init()
-            call dustbins_props(i)%Planckderiv_tab%init()
-            call dustbins_props(i)%Tdust_tab%init()
+            call dustopt_props(i)%Rosseland_tab%init()
+            call dustopt_props(i)%Planck_tab%init()
+            call dustopt_props(i)%Planck_power_tab%init()
+            call dustopt_props(i)%Planckderiv_tab%init()
+            call dustopt_props(i)%Tdust_tab%init()
             ! dust_emission_with_deriv takes both Planck tables in one cell of their common axis
-            if (any(dustbins_props(i)%Planckderiv_tab%tab1d(:,1) /= dustbins_props(i)%Planck_power_tab%tab1d(:,1)) .or. &
-                (dustbins_props(i)%Planckderiv_tab%inv_dx(1) /= dustbins_props(i)%Planck_power_tab%inv_dx(1)) .or. &
-                (dustbins_props(i)%Planckderiv_tab%eqw .neqv. dustbins_props(i)%Planck_power_tab%eqw)) then
+            if (any(dustopt_props(i)%Planckderiv_tab%tab1d(:,1) /= dustopt_props(i)%Planck_power_tab%tab1d(:,1)) .or. &
+                (dustopt_props(i)%Planckderiv_tab%inv_dx(1) /= dustopt_props(i)%Planck_power_tab%inv_dx(1)) .or. &
+                (dustopt_props(i)%Planckderiv_tab%eqw .neqv. dustopt_props(i)%Planck_power_tab%eqw)) then
                 write(*,*) 'ERROR: the Planck power and derivative tables are not on one axis, bin ', i
                 call clean_stop
             end if
@@ -911,8 +918,8 @@ module dust_optics
                 sed_dir_loc = './SEDtables'
             end if
 
-            ! Create subdirectory for dust tables
-            do i = 1, ndust
+            ! Create subdirectory for dust tables (per optical bin)
+            do i = 1, ndust_opt
                 write(i_str, '(I2.2)') i  ! convert i to string without leading spaces
                 open(unit=20+i,file=trim(sed_dir_loc)//'/rosseland_mean_DustBin_'//trim(i_str)//'.list',status='unknown')
                 open(unit=30+i,file=trim(sed_dir_loc)//'/planck_mean_DustBin_'// trim(i_str)//'.list',status='unknown')
@@ -920,11 +927,11 @@ module dust_optics
                 open(unit=50+i,file=trim(sed_dir_loc)//'/planck_deriv_DustBin_'// trim(i_str)//'.list',status='unknown')
                 open(unit=60+i,file=trim(sed_dir_loc)//'/tdust_tab_DustBin_'// trim(i_str)//'.list',status='unknown')
                 do j = 1, nbins
-                    write(20+i,'(2e14.6)') dustbins_props(i)%Rosseland_tab%tab1d(j,1), dustbins_props(i)%Rosseland_tab%tab1d(j,2)
-                    write(30+i,'(2e14.6)') dustbins_props(i)%Planck_tab%tab1d(j,1), dustbins_props(i)%Planck_tab%tab1d(j,2)
-                    write(40+i,'(2e14.6)') dustbins_props(i)%Planck_power_tab%tab1d(j,1), dustbins_props(i)%Planck_power_tab%tab1d(j,2)
-                    write(50+i,'(2e14.6)') dustbins_props(i)%Planckderiv_tab%tab1d(j,1), dustbins_props(i)%Planckderiv_tab%tab1d(j,2)
-                    write(60+i,'(2e14.6)') dustbins_props(i)%Tdust_tab%tab1d(j,1), dustbins_props(i)%Tdust_tab%tab1d(j,2)
+                    write(20+i,'(2e14.6)') dustopt_props(i)%Rosseland_tab%tab1d(j,1), dustopt_props(i)%Rosseland_tab%tab1d(j,2)
+                    write(30+i,'(2e14.6)') dustopt_props(i)%Planck_tab%tab1d(j,1), dustopt_props(i)%Planck_tab%tab1d(j,2)
+                    write(40+i,'(2e14.6)') dustopt_props(i)%Planck_power_tab%tab1d(j,1), dustopt_props(i)%Planck_power_tab%tab1d(j,2)
+                    write(50+i,'(2e14.6)') dustopt_props(i)%Planckderiv_tab%tab1d(j,1), dustopt_props(i)%Planckderiv_tab%tab1d(j,2)
+                    write(60+i,'(2e14.6)') dustopt_props(i)%Tdust_tab%tab1d(j,1), dustopt_props(i)%Tdust_tab%tab1d(j,2)
                 end do
                 close(20+i)
                 close(30+i)
@@ -957,9 +964,9 @@ module dust_optics
         subroutine check_mean_tab_axes()
             integer :: k
             if (ndust == 0 .and. npah == 0) return
-            do k = 1, ndust
-                call check_one(dustbins_props(k)%Rosseland_tab)
-                call check_one(dustbins_props(k)%Planck_tab)
+            do k = 1, ndust_opt
+                call check_one(dustopt_props(k)%Rosseland_tab)
+                call check_one(dustopt_props(k)%Planck_tab)
             end do
             do k = 1, npah
                 call check_one(pahbins_props(k)%Rosseland_tab_n)
@@ -974,7 +981,7 @@ module dust_optics
             ! else PAH bin 1's neutral Planck mean)
             type(DustTable), intent(in) :: tab
             if (ndust > 0) then
-                call check_pair(tab, dustbins_props(1)%Planck_tab)
+                call check_pair(tab, dustopt_props(1)%Planck_tab)
             else
                 call check_pair(tab, pahbins_props(1)%Planck_tab_n)
             end if
@@ -1055,7 +1062,7 @@ module dust_optics
         ! explicitly and the dust density itself already drops.
         implicit none
         real(dp), intent(in)  :: E_IR_code_cgs, f_c
-        real(dp), dimension(:), intent(out) :: sig_R_dust, sig_P_dust ! (1:ndust)
+        real(dp), dimension(:), intent(out) :: sig_R_dust, sig_P_dust ! (1:ndust_opt), per optical bin
         real(dp), dimension(:), intent(out) :: sig_R_pah,  sig_P_pah  ! (1:2*npah)
         real(dp), intent(out) :: T_rad
 
@@ -1072,16 +1079,16 @@ module dust_optics
         ! one cell of the tables' common axis (checked at init), as each interpolation finds it
         one_cell = .false.
         if (ndust > 0) then
-            one_cell = dustbins_props(1)%Planck_tab%eqw
-            if (one_cell) call ir_eqw_cell(dustbins_props(1)%Planck_tab, logT, ic, w, side)
+            one_cell = dustopt_props(1)%Planck_tab%eqw
+            if (one_cell) call ir_eqw_cell(dustopt_props(1)%Planck_tab, logT, ic, w, side)
         else if (npah > 0) then
             one_cell = pahbins_props(1)%Planck_tab_n%eqw
             if (one_cell) call ir_eqw_cell(pahbins_props(1)%Planck_tab_n, logT, ic, w, side)
         end if
         if (one_cell) then
-            do k = 1, ndust
-                sig_R_dust(k) = ir_eqw_val(dustbins_props(k)%Rosseland_tab, ic, w, side)
-                sig_P_dust(k) = ir_eqw_val(dustbins_props(k)%Planck_tab, ic, w, side)
+            do k = 1, ndust_opt
+                sig_R_dust(k) = ir_eqw_val(dustopt_props(k)%Rosseland_tab, ic, w, side)
+                sig_P_dust(k) = ir_eqw_val(dustopt_props(k)%Planck_tab, ic, w, side)
             end do
             do k = 1, npah
                 idx_n = 2*(k-1) + 1
@@ -1094,9 +1101,9 @@ module dust_optics
             return
         end if
 
-        do k = 1, ndust
-            call dustbins_props(k)%Rosseland_tab%interpolate(logT, sig_R_dust(k))
-            call dustbins_props(k)%Planck_tab%interpolate(logT, sig_P_dust(k))
+        do k = 1, ndust_opt
+            call dustopt_props(k)%Rosseland_tab%interpolate(logT, sig_R_dust(k))
+            call dustopt_props(k)%Planck_tab%interpolate(logT, sig_P_dust(k))
         end do
 
         ! PAHs are returned per charge state, interlaced exactly as
@@ -1210,9 +1217,9 @@ module dust_optics
         integer :: ip, ii, isize, idx_n, idx_i
 
         ! Allocate group arrays if not already done
-        if (.not. allocated(group_csa_dust)) allocate(group_csa_dust(ndust, nGroups))
-        if (.not. allocated(group_css_dust)) allocate(group_css_dust(ndust, nGroups))
-        if (.not. allocated(group_csr_dust)) allocate(group_csr_dust(ndust, nGroups))
+        if (.not. allocated(group_csa_dust)) allocate(group_csa_dust(ndust_opt, nGroups))
+        if (.not. allocated(group_css_dust)) allocate(group_css_dust(ndust_opt, nGroups))
+        if (.not. allocated(group_csr_dust)) allocate(group_csr_dust(ndust_opt, nGroups))
         if (dust_pe_heating) then
             if (.not. allocated(att_len_dust)) allocate(att_len_dust(ndust, nGroups))
         end if
@@ -1261,19 +1268,24 @@ module dust_optics
             ! consistent with getSEDcsn / initialize_cross_sections_from_blackbody
             norm = integrate_spectrum_lambda(lambda, f, 1000)
 
-            ! Process each dust bin
-            do isize = 1, ndust
+            ! Process each optical bin
+            do isize = 1, ndust_opt
                 ! Absorption cross-section: integral of f*lambda*sigma_abs over wavelength
-                result = integrate_dust_absorption(lambda, f, 1000, dustbins_props(isize)%cs_abs_tab)
+                result = integrate_dust_absorption(lambda, f, 1000, dustopt_props(isize)%cs_abs_tab)
                 group_csa_dust(isize, ip) = result / norm
                 
                 ! Scattering cross-section: integral of f*lambda*sigma_scat over wavelength
-                result = integrate_dust_scattering(lambda, f, 1000, dustbins_props(isize)%cs_scat_tab)
+                result = integrate_dust_scattering(lambda, f, 1000, dustopt_props(isize)%cs_scat_tab)
                 group_css_dust(isize, ip) = result / norm
                 
                 ! Radiation pressure cross-section: integral of f*lambda*sigma_rp over wavelength
-                result = integrate_dust_radpressure(lambda, f, 1000, dustbins_props(isize)%cs_ext_tab)
+                result = integrate_dust_radpressure(lambda, f, 1000, dustopt_props(isize)%cs_ext_tab)
                 group_csr_dust(isize, ip) = result / norm
+#if NGSD > 0
+            end do
+            ! ... and each dust bin (the attenuation length and RAT: per dust bin)
+            do isize = 1, ndust
+#endif
 
                 ! Attenuation length: integral of f*lambda*la over wavelength
                 if (dust_pe_heating) then
@@ -1583,7 +1595,7 @@ module dust_optics
         integer  :: isize
         real(dp) :: cs
 
-        call dustbins_props(isize)%cs_abs_tab%interpolate(log10(lambda), cs)
+        call dustopt_props(isize)%cs_abs_tab%interpolate(log10(lambda), cs)
         getAbsCrosssection = 10**cs
     end function getAbsCrosssection
 
@@ -1594,7 +1606,7 @@ module dust_optics
         integer  :: isize
         real(dp) :: cs
 
-        call dustbins_props(isize)%cs_scat_tab%interpolate(log10(lambda), cs)
+        call dustopt_props(isize)%cs_scat_tab%interpolate(log10(lambda), cs)
         getScCrosssection = 10**cs
     end function getScCrosssection
 
@@ -1605,7 +1617,7 @@ module dust_optics
         integer  :: isize
         real(dp) :: cs
 
-        call dustbins_props(isize)%cs_ext_tab%interpolate(log10(lambda), cs)
+        call dustopt_props(isize)%cs_ext_tab%interpolate(log10(lambda), cs)
         getRpCrosssection = 10**cs
     end function getRpCrosssection
 
@@ -1803,7 +1815,7 @@ module dust_optics
         real(kind=8) :: lambda(nl), f(nl), lmin, lmax, E, norm
         integer :: ib, ii, isize
 
-        if (.not. allocated(band_csr_dust)) allocate(band_csr_dust(ndust, nshield_band))
+        if (.not. allocated(band_csr_dust)) allocate(band_csr_dust(ndust_opt, nshield_band))
         band_csr_dust = 0d0
         if (npah > 0) then
             if (.not. allocated(band_csr_pah)) allocate(band_csr_pah(2*npah, nshield_band))
@@ -1819,9 +1831,9 @@ module dust_optics
                 f(ii) = (1.658d6*E - 2.152d5*E**2 + 6.919d3*E**3) / lambda(ii)**3
             end do
             norm = integrate_spectrum_lambda(lambda, f, nl)
-            do isize = 1, ndust
+            do isize = 1, ndust_opt
                 band_csr_dust(isize, ib) = integrate_dust_radpressure(lambda, f, nl, &
-                                               dustbins_props(isize)%cs_ext_tab) / norm
+                                               dustopt_props(isize)%cs_ext_tab) / norm
             end do
             do isize = 1, npah
                 band_csr_pah(2*isize-1, ib) = integrate_pah_radpressure(lambda, f, nl, &
@@ -1833,8 +1845,8 @@ module dust_optics
         if (myid == 1) then
             write(*,'(A)') ' CALIMA in-cell shielding: band attenuation cross-sections per gram of grains '// &
                            '[cm^2/g] (FUV 5.6-13.6, LW 11.2-13.6, CO 11.09-13.6 eV)'
-            do isize = 1, ndust
-                write(*,'(A,I3,3ES11.3)') '   dust bin', isize, band_csr_dust(isize,:) / dustbins_props(isize)%mgrain
+            do isize = 1, ndust_opt
+                write(*,'(A,I3,3ES11.3)') '   dust bin', isize, band_csr_dust(isize,:) / dustbins_props(opt_bin(isize))%mgrain
             end do
             do isize = 1, npah
                 write(*,'(A,I3,3ES11.3,A,3ES11.3)') '   PAH bin ', isize, &
@@ -1888,7 +1900,11 @@ module dust_radiation
         end do
     end function rad_dust_rate
 
-    subroutine dust_band_tau(rho_dust, rho_pah, f_ion_pah, dx, tau)
+    subroutine dust_band_tau(rho_dust, rho_pah, f_ion_pah, dx, tau &
+#if NGSD > 0
+                             ,ko, to &
+#endif
+                             )
         ! The dust and PAH optical depths over dx in the bands of the in-cell shielding (nshield_band:
         ! SHB_FUV, SHB_LW, SHB_CO), from the local grains: sum over the bins of n sigma_band dx, the PAHs
         ! weighted by their ion fraction. Needs init_dust_band_cross_sections (the optical tables, read
@@ -1899,15 +1915,31 @@ module dust_radiation
         implicit none
         real(dp), intent(in)  :: rho_dust(:), rho_pah(:), f_ion_pah(:), dx
         real(dp), intent(out) :: tau(nshield_band)
+#if NGSD > 0
+        ! NGSD=1: the dust bins' pseudo-bin blends (dust_gsd_optics_state: the lower pseudo-bin's optical bin, the weight)
+        integer, intent(in), optional :: ko(:)
+        real(dp), intent(in), optional :: to(:)
+#endif
         integer :: ib, i
 
         tau = -1d0
         if (.not. allocated(band_csr_dust)) return
         tau = 0d0
         do ib = 1, nshield_band
+#if NGSD > 0
+            if (present(ko) .and. present(to)) then
+                do i = 1, ndust
+                    tau(ib) = tau(ib) + ((1d0 - to(i)) * band_csr_dust(ko(i), ib) + to(i) * band_csr_dust(ko(i) + 1, ib)) &
+                                        * rho_dust(i) / dustbins_props(i)%mgrain
+                end do
+            else
+#endif
             do i = 1, ndust
                 tau(ib) = tau(ib) + band_csr_dust(i, ib) * rho_dust(i) / dustbins_props(i)%mgrain
             end do
+#if NGSD > 0
+            end if
+#endif
             do i = 1, npah
                 tau(ib) = tau(ib) + ((1d0 - f_ion_pah(i)) * band_csr_pah(2*i-1, ib) &
                                     + f_ion_pah(i) * band_csr_pah(2*i, ib)) * rho_pah(i) / pahbins_props(i)%mpah
@@ -2015,11 +2047,11 @@ module dust_radiation
 
         logP = log10(P_rad)
 
-        if (dustbins_props(j)%Tdust_tab%eqw .and. dustbins_props(j)%Tdust_tab%ndim == 1) then
-            call eqw_cell(dustbins_props(j)%Tdust_tab, logP, ic, w, side)
-            logT = eqw_val(dustbins_props(j)%Tdust_tab, ic, w, side)
+        if (dustopt_props(j)%Tdust_tab%eqw .and. dustopt_props(j)%Tdust_tab%ndim == 1) then
+            call eqw_cell(dustopt_props(j)%Tdust_tab, logP, ic, w, side)
+            logT = eqw_val(dustopt_props(j)%Tdust_tab, ic, w, side)
         else
-            call dustbins_props(j)%Tdust_tab%interpolate(logP, logT)
+            call dustopt_props(j)%Tdust_tab%interpolate(logP, logT)
         end if
 
         T0 = exp(logT * ln10)
@@ -2181,18 +2213,18 @@ module dust_radiation
 
         logT = log10(T)
 
-        if (dustbins_props(j)%Planck_power_tab%eqw .and. dustbins_props(j)%Planck_power_tab%ndim == 1 .and. &
-            dustbins_props(j)%Planckderiv_tab%ndim == 1) then
+        if (dustopt_props(j)%Planck_power_tab%eqw .and. dustopt_props(j)%Planck_power_tab%ndim == 1 .and. &
+            dustopt_props(j)%Planckderiv_tab%ndim == 1) then
             ! logP and log dP/dT in the one cell of their common axis (checked at init)
-            call eqw_cell(dustbins_props(j)%Planck_power_tab, logT, ic, w, side)
-            logP = eqw_val(dustbins_props(j)%Planck_power_tab, ic, w, side)
-            logdP_dT = eqw_val(dustbins_props(j)%Planckderiv_tab, ic, w, side)
+            call eqw_cell(dustopt_props(j)%Planck_power_tab, logT, ic, w, side)
+            logP = eqw_val(dustopt_props(j)%Planck_power_tab, ic, w, side)
+            logdP_dT = eqw_val(dustopt_props(j)%Planckderiv_tab, ic, w, side)
         else
             ! logP
-            call dustbins_props(j)%Planck_power_tab%interpolate(logT, logP)
+            call dustopt_props(j)%Planck_power_tab%interpolate(logT, logP)
 
             ! dP/dT
-            call dustbins_props(j)%Planckderiv_tab%interpolate(logT, logdP_dT)
+            call dustopt_props(j)%Planckderiv_tab%interpolate(logT, logdP_dT)
         end if
 
         P = exp(logP * ln10)
@@ -2216,11 +2248,11 @@ module dust_radiation
 
         logT = log10(max(T, tiny(1d0)))
 
-        if (dustbins_props(j)%Planck_power_tab%eqw .and. dustbins_props(j)%Planck_power_tab%ndim == 1) then
-            call eqw_cell(dustbins_props(j)%Planck_power_tab, logT, ic, w, side)
-            logP = eqw_val(dustbins_props(j)%Planck_power_tab, ic, w, side)
+        if (dustopt_props(j)%Planck_power_tab%eqw .and. dustopt_props(j)%Planck_power_tab%ndim == 1) then
+            call eqw_cell(dustopt_props(j)%Planck_power_tab, logT, ic, w, side)
+            logP = eqw_val(dustopt_props(j)%Planck_power_tab, ic, w, side)
         else
-            call dustbins_props(j)%Planck_power_tab%interpolate(logT, logP)
+            call dustopt_props(j)%Planck_power_tab%interpolate(logT, logP)
         end if
 
         P = exp(logP * ln10)
@@ -2241,7 +2273,7 @@ module dust_radiation
             return
         end if
         logP = log10(P_rad)
-        call dustbins_props(j)%Tdust_tab%interpolate(logP, logT)
+        call dustopt_props(j)%Tdust_tab%interpolate(logP, logT)
         T0 = exp(logT * ln10)
         if (T0 < Tmin) then
             T0 = Tmin
@@ -2269,7 +2301,7 @@ module dust_radiation
 
         sl = .false.
         if (present(slope)) sl = slope
-        associate(tp => dustbins_props(j)%Planck_power_tab, td => dustbins_props(j)%Planckderiv_tab)
+        associate(tp => dustopt_props(j)%Planck_power_tab, td => dustopt_props(j)%Planckderiv_tab)
         if (.not. (tp%eqw .and. tp%ndim == 1 .and. td%ndim == 1)) then
             call dust_emission_with_deriv(j, T, P, d)
             if (present(dP_dT)) dP_dT = d
@@ -2436,7 +2468,7 @@ module dust_radiation
             have_dP = .false.
             h0_known = .false.
             ! --- Radiative absorbed power ---
-            P_abs = dustbins_props(j)%Pabs_isrf * (G0_background / 1.13d0) ! [erg/s]
+            P_abs = dustopt_props(j)%Pabs_isrf * (G0_background / 1.13d0) ! [erg/s]
             
             if (rt_field) then
                 do i = 1, size(Erad)

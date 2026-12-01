@@ -56,8 +56,8 @@ module dust_gsd_update
     ! (rates(radius, T, element): log10 y, node-shared with shared_tables), with the table elements' RTZ
     ! indices (0: not in the run)
     integer, public :: gsd_nchain = 0
-    type(gsd_chain_t), dimension(1:GSD_NCHAIN_MAX) :: chains
-    integer, dimension(1:GSD_NCHAIN_MAX) :: chain_d1 = 0
+    type(gsd_chain_t), dimension(1:GSD_NCHAIN_MAX), public :: chains
+    integer, dimension(1:GSD_NCHAIN_MAX), public :: chain_d1 = 0
     type(gsd_vtable_t), dimension(1:GSD_NCHAIN_MAX) :: vtabs
     type sput_table_t
         integer :: nel = 0, nT = 0, na = 0
@@ -90,7 +90,19 @@ module dust_gsd_update
         & tk_aref = 0d0
 
     public :: gsd_update_init, gsd_cell_update, gsd_explode, gsd_sputter, gsd_run_update_test, gsd_chain_duu, &
-        & gsd_top_deposit
+        & gsd_top_deposit, gsd_chain_of
+
+    ! gsd_update_test's operations from 15 on (process 5's: the charge, dust_gsd_charging, which comes after this
+    ! module in the build): set by dust_init before the test runs
+    abstract interface
+        subroutine gsd_test_op_i(op, u_in, u_out, ch, N, M)
+            import :: gsd_chain_t, dp
+            integer, intent(in) :: op, u_in, u_out
+            type(gsd_chain_t), intent(in) :: ch
+            real(dp), dimension(:), intent(inout) :: N, M
+        end subroutine gsd_test_op_i
+    end interface
+    procedure(gsd_test_op_i), pointer, public :: gsd_test_op => null()
 
 contains
 
@@ -201,6 +213,17 @@ contains
             call gsd_vtable_init(vtabs(gsd_nchain), chains(gsd_nchain))
         end subroutine close_chain
     end subroutine gsd_update_init
+
+    !------------------------------------------------------------
+    ! chain ic's descriptor and its first dust bin
+    !------------------------------------------------------------
+    subroutine gsd_chain_of(ic, ch, d1)
+        integer, intent(in) :: ic
+        type(gsd_chain_t), intent(out) :: ch
+        integer, intent(out) :: d1
+        ch = chains(ic)
+        d1 = chain_d1(ic)
+    end subroutine gsd_chain_of
 
     !------------------------------------------------------------
     ! gsd_sputtering_Chain_NN.dat of every chain: header lines (#), then nel nT na, rho, the elements'
@@ -871,8 +894,11 @@ contains
                     write(u_out,'(*(ES26.17E3))') 1d6 * dble(c1 - c0) / dble(crate) / dble(nrep), dble(nsteps), &
                         & dble(gsd_coll_nskip)
                 case default
-                    write(*,*) 'gsd_update_test: unknown operation ', op
-                    call clean_stop()
+                    if (op < 15 .or. .not. associated(gsd_test_op)) then
+                        write(*,*) 'gsd_update_test: unknown operation ', op
+                        call clean_stop()
+                    end if
+                    call gsd_test_op(op, u_in, u_out, ch, N(1:nb), M(1:nb))
                 end select
             end do
         end do

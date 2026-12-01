@@ -10,7 +10,8 @@ module dust_init
 #if NGSD > 0
     use dust_gsd, only: gsd_init, gsd_nbin, gsd_rlo
     use dust_gsd_closure, only: gsd_closure_init, gsd_run_kernel_test, gsd_unode, gsd_nnode
-    use dust_gsd_update, only: gsd_update_init, gsd_run_update_test
+    use dust_gsd_update, only: gsd_update_init, gsd_run_update_test, gsd_test_op
+    use dust_gsd_charging, only: gsd_charge_test_op
 #endif
 #ifdef RTZ
     use rtz_module, only:elements
@@ -243,6 +244,31 @@ module dust_init
                 check_params_dust=.false.
             end if
         end if
+#ifdef RT
+        ! The precool with RT (RAMSES process 5): the area-node charge (WDB06rt on the chains' radius tables), the
+        ! pseudo-bin optics and the per-gram dust temperature, all in gsd_tables_dir. The uniform-ISRF charging has no
+        ! area-node counterpart (the no-RT path, on hold); the RT cooling without RTZ carries no GSD state
+        if (ndust > 0) then
+            if (trim(charging_model) /= 'WDB06rt') then
+                if(myid==1)write(*,*)'Error: NGSD=1 with RT needs charging_model = ''WDB06rt'' (the area-node charge); ', &
+                    & trim(charging_model), ' has no GSD counterpart yet'
+                check_params_dust=.false.
+            end if
+            if (len_trim(gsd_tables_dir) == 0) then
+                if(myid==1)write(*,*)'Error: NGSD=1 with RT needs gsd_tables_dir (gsd_charging_Chain_NN_Rjj.dat, ', &
+                    & 'gsd_optics_DustBin_NN_Pk.txt, gsd_tdust_Chain_NN.dat)'
+                check_params_dust=.false.
+            end if
+            if (dust_ratd) then
+                if(myid==1)write(*,*)'Error: dust_ratd is not available with NGSD=1 (the mirror has no radiative torques)'
+                check_params_dust=.false.
+            end if
+#ifndef RTZ
+            if(myid==1)write(*,*)'Error: NGSD=1 with RT needs RTZ (the RT cooling without RTZ carries no GSD state)'
+            check_params_dust=.false.
+#endif
+        end if
+#endif
 #endif
         ! The drag law, decoded once: the TVA kernels test draine_on and draine_pz
         select case (trim(drag_model))
@@ -1493,6 +1519,7 @@ module dust_init
         if (gsd_kernel_test) call gsd_run_kernel_test()
         ! the cell operator's chains, closure and tables (calima/dust_gsd_update.f90)
         call gsd_update_init(myid)
+        gsd_test_op => gsd_charge_test_op        ! the test's process-5 operations (dust_gsd_charging)
         if (gsd_update_test) call gsd_run_update_test()
 #endif
 
@@ -1556,7 +1583,7 @@ module dust_init
                 ! Dust modelling options
                 sputtering_model,accretion_model,shattering_model,coagulation_model,dust_velocity_model,charging_model,charging_table_label,ice_model,&
                 dust_ion_recombination,&
-                rtg_predict_tol,rtg_predict_tol_shape,rtg_lattice,&
+                rtg_predict_tol,rtg_predict_tol_shape,rtg_lattice,gsd_charge_gh3,&
                 dust_sput_T_min,pah_photo_G0_min,&
                 dust_shat_phi_min,&
                 ! PAH modelling options

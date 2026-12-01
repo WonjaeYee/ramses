@@ -26,6 +26,7 @@ module dust_interface
     type RTGLast
         logical :: valid = .false.
         real(dp) :: T = 0d0, ne = 0d0, n_Hp = 0d0, n_Hep = 0d0, n_Hepp = 0d0, G0 = 0d0, c_red = 0d0
+        real(dp) :: a = 0d0          ! NGSD=1: the area node of the solve
         real(dp), allocatable :: Np(:), egy(:)
         type(RTGResult) :: r
     end type RTGLast
@@ -77,6 +78,10 @@ module dust_interface
     ! .true. during the cooling solver's T(1 + 1e-5) call of an RTZ sub-step, and its T(1 - 1e-5) call
     ! with rtz_dCdT_central (rtgroups_derivative_calls)
     logical, save :: rtg_dT_calls = .false.
+#if NGSD > 0
+    ! NGSD=1: the GSD bins' emission per gram at the substep's dust temperature (gsd_precool's derivative calls)
+    real(dp), dimension(1:max(ndust,1)), save :: gsd_pe = 0d0
+#endif
 
 contains
     pure elemental logical function finite_dp(x)
@@ -328,7 +333,18 @@ contains
         ! the photon energy density of each group [erg/cm3], for the absorbed powers (T_dust, PAH PEH)
         if (present(Np)) dinfo%Erad = Np * dinfo%group_eV * eV2erg
 
+#if NGSD > 0 && defined(RT)
+        ! NGSD=1 with RT: the GSD bins' precool (gsd_precool); a call without the photons has no GSD counterpart yet
+        ! (the no-RT path is on hold, DESIGN.md section 10)
+        if (dinfo%ndust > 0 .and. .not. present(Np)) then
+            write(*,*) 'CALIMA GSD: compute_dust_precool without the RT photons is not available with NGSD=1 and RT'
+            call clean_stop()
+        end if
+        if (dinfo%ndust > 0) call gsd_precool(dinfo, G0_total, Tk, ne, nElement, xelem_ions, nH2, nCO, Np, rec)
+        if (.false.) then
+#else
         if (dinfo%ndust > 0) then
+#endif
             do ii = 1, dinfo%ndust
                 dinfo%n_dust(ii) = dinfo%rho_dust(ii) / dustbins_props(ii)%mgrain   ! grains per cm^3
             end do
@@ -570,6 +586,227 @@ contains
 
     end subroutine compute_dust_precool
 
+#if NGSD > 0 && defined(RT)
+    subroutine gsd_precool(dinfo, G0_total, Tk, ne, nElement, xelem_ions, nH2, nCO, Np, rec)
+        ! compute_dust_precool's dust bins with NGSD=1 and the RT photons (RAMSES process 5; the mirror: pyCALIMA
+        ! gsd.cell.precool with grain_energy=True; CALIMA_GSD_dev studies/ramses_p5_20261130, DESIGN.md section 2.3):
+        !  1. each chain's area nodes a* and weights w (dust_gsd_charging, from the closure's pieces) into the record;
+        !  2. the charge at a* (charge_rtgroups, its GSD bins), per grain; the grain-assisted recombination w alpha;
+        !  3. the Coulomb factors of the ODE's consumers at a* (WD99 over a*'s charge; staging's law, labelled);
+        !  4. the dust temperature per gram (dust_gsd_optics): the absorbed power, the RT optics' blend (dinfo%csa_dust,
+        !     rtz_cool_step) times the groups' energy, plus the background's per gram; with the grains' energy terms,
+        !     (Lambda - Gamma) w / M and the collisional heating (staging's BH80 and hot-gas law of the bin at a*'s
+        !     potential, times (a* / asize)^2: labelled) w / M;
+        !  5. per volume: Gamma, Lambda and the collisional heating times w, the emission per gram times M;
+        !  6. H2 formation on the area pi w a*^2.
+        ! The cooling solver's T(1 +- 1e-5) calls (rtg_dT_calls) keep the substep's a*, w, T_d and emission; the charge
+        ! is served (charge_rtgroups) and the collisional heating taken at their T_gas.
+        use dust_gsd_update, only: gsd_nchain, chains, chain_d1
+        use dust_gsd_pieces, only: gsd_pieces_t, gsd_pieces, GSD_NBMAX
+        use dust_gsd_charging, only: gsd_area_nodes
+        use dust_gsd_optics, only: gsd_tdust, gsd_bg_power
+        use dust_cooling, only: CollHeatPre, coll_heating_prepare, coll_heating_eval, bh80_unit_flux
+        use dust_charging, only: compute_Coulomb_focusing_ions, ISRF_DCHARGE
+        use dust_surface_chemistry, only: grain_h2_formation_rate
+        use rt_parameters, only: rt_isIR
+        use dust_commons, only: sigca_dust
+#ifdef RTZ
+        use rt_parameters, only: rtz_equilibrium_test, rtz_single_cell_test
+        use dust_charging, only: rtgroups_gsd_neff, rtgroups_gsd_ions
+#endif
+        implicit none
+        class(DustChemistryInfo), intent(inout) :: dinfo
+        real(dp), intent(in) :: G0_total, Tk, ne
+        real(dp), intent(in) :: nElement(:), xelem_ions(:,:)
+        real(dp), intent(in) :: nH2, nCO
+        real(dp), dimension(1:dinfo%nGroups), intent(in) :: Np
+        logical, intent(in) :: rec
+        type(ChargeOut) :: co
+        type(gsd_pieces_t) :: P
+        type(CollHeatPre) :: pre
+        real(dp), dimension(1:GSD_NBMAX) :: Nb, as, ws
+        real(dp), dimension(1:ndust) :: area
+        real(dp) :: power, pbg, ubg, Td, Pe, flux_bh80, sc, extra, Zeff, nHI
+        real(dp), dimension(1:size(nElement)) :: n_z1, m_z1
+        integer :: ic, i, j, g, jc, jd, ii
+        logical :: need_T, need_Z, dT_call
+
+        dT_call = rtg_dT_calls
+        do ii = 1, ndust
+            dinfo%n_dust(ii) = dinfo%rho_dust(ii) / dustbins_props(ii)%mgrain
+        end do
+        need_T = dust_coll_cooling .or. H2ondust .or. ndust_processes > 0 .or. npah_processes > 0 .or. rt_isIR
+#ifdef RTZ
+        need_T = need_T .or. rtz_equilibrium_test > 0 .or. rtz_single_cell_test
+#endif
+        need_Z = need_T .or. dust_pe_heating .or. Coulomb_precompute .or. dust_ion_recombination
+
+        ! 1. the area nodes (the substep's: kept in its derivative calls)
+        if (.not. dT_call) then
+            do ic = 1, gsd_nchain
+                j = chain_d1(ic)
+                do i = 1, chains(ic)%nb
+                    Nb(i) = dinfo%gsd_nt(npah + j + i - 1) / dustbins_props(j + i - 1)%mgrain
+                end do
+                call gsd_pieces(chains(ic), Nb(1:chains(ic)%nb), dinfo%rho_dust(j:j + chains(ic)%nb - 1), P)
+                call gsd_area_nodes(chains(ic), Nb(1:chains(ic)%nb), P, as, ws)
+                dinfo%gsd_astar(j:j + chains(ic)%nb - 1) = as(1:chains(ic)%nb)
+                dinfo%gsd_w(j:j + chains(ic)%nb - 1) = ws(1:chains(ic)%nb)
+            end do
+        end if
+        area = pi * dinfo%gsd_w * dinfo%gsd_astar**2
+
+        ! 2. the charge at the area nodes, per grain
+        co%has_pe = .false.
+        co%has_alpha = .false.
+        co%want_alpha = rec
+        co%Dmode = 0
+        co%alpha = 0d0
+        co%Pinj = 0d0
+        co%Prec = 0d0
+        if (need_Z) then
+            if (.not. associated(charge_with_Np)) call charge_select()
+            call charge_with_Np(dinfo, G0_total, Tk, ne, nElement, xelem_ions, Np, co)
+        end if
+        if (rec .and. co%has_alpha) then
+            dinfo%rec_ion_rate = 0d0
+            do ii = 1, ndust
+                if (dinfo%rho_dust(ii) <= 0d0) cycle
+                do j = 1, RTG_NRI
+                    dinfo%rec_ion_rate(RI_ATOMIC(j)) = dinfo%rec_ion_rate(RI_ATOMIC(j)) + dinfo%gsd_w(ii)*co%alpha(j, ii)
+                end do
+            end do
+        end if
+
+        ! 3. the Coulomb factors at a* (not in the derivative calls)
+        if (.not. dT_call) then
+            dinfo%Coulomb_factor = 1d0
+            if (Coulomb_precompute) then
+                jc = max(-1, min(dinfo%nion_charges, coulomb_jmax))
+                do ii = 1, ndust
+                    if (.not. dustbins_props(ii)%need_coulomb) cycle
+                    call compute_Coulomb_focusing_ions(ii, Tk, dinfo%Z_dust(ii), dinfo%Z_sigma(ii), jc, &
+                                                       dinfo%Coulomb_factor(ii,-1:jc), a_cm=dinfo%gsd_astar(ii))
+                    do jd = 1, ISRF_ND
+                        if (ISRF_DCHARGE(jd) > jc) cycle
+                        if (co%Dmode(ii) == 1) then
+                            dinfo%Coulomb_factor(ii, ISRF_DCHARGE(jd)) = &
+                                max(dinfo%Coulomb_factor(ii, ISRF_DCHARGE(jd)) * co%D(jd, ii), 1d-10)
+                        else if (co%Dmode(ii) == 2) then
+                            dinfo%Coulomb_factor(ii, ISRF_DCHARGE(jd)) = max(co%D(jd, ii), 1d-10)
+                        end if
+                    end do
+                end do
+            end if
+        end if
+
+        ! 4.-5. the dust temperature per gram, and the rates per volume
+        if (dust_coll_cooling) flux_bh80 = bh80_unit_flux(nElement, xelem_ions)
+        do ii = 1, ndust
+            dinfo%Pinj_dust(ii) = 0d0
+            dinfo%Prec_dust(ii) = 0d0
+            dinfo%Pcoll_dust(ii) = 0d0
+            dinfo%Prad_dust(ii) = 0d0
+            if (dinfo%rho_dust(ii) <= 0d0) cycle
+            if (dust_pe_heating) then
+                dinfo%Pinj_dust(ii) = dinfo%gsd_w(ii) * co%Pinj(ii)
+                dinfo%Prec_dust(ii) = dinfo%gsd_w(ii) * co%Prec(ii)
+            end if
+            if (.not. need_T) cycle
+            ! the collisional heating of a grain at a*: the bin's law at a*'s potential (charge Z a* -> Z asize / a*),
+            ! times (a* / asize)^2
+            sc = (dinfo%gsd_astar(ii) / dustbins_props(ii)%asize_cm)**2
+            if (dust_coll_cooling) then
+                Zeff = dinfo%Z_dust(ii) * dustbins_props(ii)%asize_cm / dinfo%gsd_astar(ii)
+                call coll_heating_prepare(ii, ne, nElement, xelem_ions, nH2, nCO, flux_bh80, Tk, Zeff, pre)
+            end if
+            if (dT_call) then
+                Td = dinfo%T_dust(ii)
+                Pe = gsd_pe(ii)
+            else
+                power = 0d0
+                do g = 1, dinfo%nGroups
+                    power = power + dinfo%Erad(g) * dinfo%csa_dust(ii, g)
+                end do
+                call gsd_bg_power(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), pbg, ubg)
+                power = power / dustbins_props(ii)%mgrain + dinfo%G0_background * pbg
+                extra = (dinfo%Prec_dust(ii) - dinfo%Pinj_dust(ii)) / dinfo%rho_dust(ii)
+                if (dust_coll_cooling .or. dust_pe_heating) then
+                    call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, Td, Pe, heat=grain_heat)
+                else
+                    call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, Td, Pe)
+                end if
+                dinfo%T_dust(ii) = Td
+                gsd_pe(ii) = Pe
+            end if
+            dinfo%Prad_dust(ii) = Pe * dinfo%rho_dust(ii)
+            if (dust_coll_cooling) dinfo%Pcoll_dust(ii) = dinfo%gsd_w(ii) * sc * coll_heating_eval(pre, Td)
+        end do
+
+        ! 6. H2 formation on the grains' area
+        if (H2ondust) then
+            nHI = nElement(1) * xelem_ions(1,1)
+            dinfo%H2_formation_rate = grain_h2_formation_rate(nHI, nElement(1), Tk, dinfo%rho_dust(:), dinfo%T_dust(:), &
+                                                              area=area)
+        end if
+#ifdef RTZ
+        ! the single-cell replay's trace (tests gsd_p5_onecell): per main call the cell ('GSD5 cell': T, n_e, the
+        ! solve's ions n_eff, 0 and n(He++), c_red, G0_bg, G0_total, N_g, egy, E_rad, then per element the z = 1 ion
+        ! density and mass that n_eff sums: rtgroups_gsd_ions) and per bin ('GSD5 bin': i, N, M, a*, w, the
+        ! solve's <Z>, sigma, Gamma, Lambda + auto, discrete, s, the blend's optical bin and weight, the absorbed power,
+        ! the energy terms per gram at T_d, T_d, the emission per gram, the collisional heating and emission per
+        ! volume; 'GSD5 csa': i, the blended csa and the two pseudo-bins' rows)
+        if (rtz_single_cell_test .and. .not. dT_call) then
+            call rtgroups_gsd_ions(nElement, xelem_ions, n_z1, m_z1)
+            write(*,'(A,*(ES25.16E3))') 'GSD5 cell ', Tk, ne, rtgroups_gsd_neff(nElement, xelem_ions), 0d0, &
+                nElement(2)*xelem_ions(2,3), dinfo%local_c, dinfo%G0_background, G0_total, Np, dinfo%group_eV, dinfo%Erad, &
+                n_z1, m_z1
+            do ii = 1, ndust
+                if (dinfo%rho_dust(ii) <= 0d0) cycle
+                extra = (dinfo%Prec_dust(ii) - dinfo%Pinj_dust(ii)) / dinfo%rho_dust(ii)
+                sc = (dinfo%gsd_astar(ii) / dustbins_props(ii)%asize_cm)**2
+                if (dust_coll_cooling) then
+                    Zeff = dinfo%Z_dust(ii) * dustbins_props(ii)%asize_cm / dinfo%gsd_astar(ii)
+                    call coll_heating_prepare(ii, ne, nElement, xelem_ions, nH2, nCO, flux_bh80, Tk, Zeff, pre)
+                end if
+                power = 0d0
+                do g = 1, dinfo%nGroups
+                    power = power + dinfo%Erad(g) * dinfo%csa_dust(ii, g)
+                end do
+                call gsd_bg_power(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), pbg, ubg)
+                power = power / dustbins_props(ii)%mgrain + dinfo%G0_background * pbg
+                write(*,'(A,I4,*(ES25.16E3))') 'GSD5 bin ', ii, dinfo%gsd_nt(npah + ii) / dustbins_props(ii)%mgrain, &
+                    dinfo%rho_dust(ii), dinfo%gsd_astar(ii), dinfo%gsd_w(ii), rtg_last_out(ii), dinfo%gsd_s(ii), &
+                    dble(dinfo%gsd_ko(ii)), dinfo%gsd_to(ii), power, grain_heat(dinfo%T_dust(ii)), dinfo%T_dust(ii), &
+                    gsd_pe(ii), dinfo%Pcoll_dust(ii), dinfo%Prad_dust(ii)
+                write(*,'(A,I4,*(ES25.16E3))') 'GSD5 csa ', ii, dinfo%csa_dust(ii,:), sigca_dust(dinfo%gsd_ko(ii),:), &
+                    sigca_dust(dinfo%gsd_ko(ii) + 1,:)
+            end do
+        end if
+#endif
+    contains
+#ifdef RTZ
+        function rtg_last_out(ib) result(v)
+            ! bin ib's charge at its area node in this call: <Z>, sigma, Gamma, Lambda + auto (per grain), and the
+            ! last solve's discrete flag (-1: no local photons)
+            integer, intent(in) :: ib
+            real(dp) :: v(5)
+            v = (/dinfo%Z_dust(ib), dinfo%Z_sigma(ib), co%Pinj(ib), co%Prec(ib), -1d0/)
+            if (trim(charging_model) == 'WDB06rt' .and. .not. all(Np .le. dinfo%smallNp)) &
+                v(5) = merge(1d0, 0d0, rtg_last(ib)%r%discrete)
+        end function rtg_last_out
+#endif
+        real(dp) function grain_heat(T)
+            ! the grains' energy terms per gram at dust temperature T (bin ii): (Lambda - Gamma) w / M and the
+            ! collisional heating w H(a*, T) / M
+            real(dp), intent(in) :: T
+            grain_heat = extra
+            if (dust_coll_cooling) grain_heat = grain_heat + &
+                dinfo%gsd_w(ii) * sc * coll_heating_eval(pre, T) / dinfo%rho_dust(ii)
+        end function grain_heat
+    end subroutine gsd_precool
+#endif
+
     subroutine charge_select()
         ! The charging routines of the run's charging_model (checked in dust_init): WDB06rt on the RT
         ! photon groups, and its (gamma, T) charge fits for a call without them; WDB06isrf in both cases
@@ -588,6 +825,12 @@ contains
         use dust_charging, only: rtgroups_solve_bin, rtgroups_refine_alpha, rtgroups_uniform_lookup, &
                                  rtgroups_predict, rtgroups_coulomb_ratio, isrf_lookup, isrf_have, rtgroups_solve_lg, &
                                  rtgroups_lg_fits, compute_Coulomb_focusing_ions, ISRF_DCHARGE
+#if NGSD > 0
+        use dust_charging, only: rtgroups_gsd_node
+#ifdef RTZ
+        use dust_charging, only: rtgroups_gsd_neff
+#endif
+#endif
         implicit none
         class(DustChemistryInfo), intent(inout) :: dinfo
         real(dp), intent(in) :: G0_total, Tk, ne
@@ -606,6 +849,13 @@ contains
         real(dp) :: lg_D(ISRF_ND), lg_zg
         real(dp) :: dgau(-1:3)                  ! the Gaussian Coulomb factors of impactor charges -1 .. 3 (ISRF_DCHARGE)
         integer :: jd
+        ! NGSD=1 (RAMSES process 5): every dust bin is a GSD bin, charged at its area node dinfo%gsd_astar (the precool's
+        ! record): solved every substep (no prediction, no uniform-background table: the mirror has neither), from the
+        ! last root as the guess but no warm window (its charges are another a*'s); served in the T(1 +- 1e-5) calls of
+        ! the same substep (the same a*)
+        logical :: gsd_bin
+        type(RTGState) :: stc
+        real(dp) :: zg
 
         co%has_pe = .true.
         co%has_alpha = .true.
@@ -615,14 +865,26 @@ contains
         n_Hp = nElement(1)*xelem_ions(1,2)
         n_Hep = nElement(2)*xelem_ions(2,2)
         n_Hepp = nElement(2)*xelem_ions(2,3)
+#if NGSD > 0 && defined(RTZ)
+        ! NGSD=1: every singly charged ion RTZ tracks, as one effective H+ (rtgroups_gsd_neff; He+ in it)
+        n_Hp = rtgroups_gsd_neff(nElement, xelem_ions)
+        n_Hep = 0d0
+#endif
         no_local = all(Np .le. dinfo%smallNp)
         if (.not. allocated(rtg_warm)) call rtg_allocate()
         ic = dinfo%icell
         if (ic < 1 .or. ic > nvector) ic = nvector + 1
         predict = rtg_predict_tol > 0d0 .and. ic <= nvector
+#if NGSD > 0
+        predict = .false.          ! NGSD=1: rtgroups_predict has no area-node sensitivity (DESIGN Q2: measure first)
+#endif
         do ii = 1, dinfo%ndust
             paths(ii) = -1
             co%Dmode(ii) = 0
+            gsd_bin = .false.
+#if NGSD > 0
+            gsd_bin = .true.
+#endif
             if (dinfo%rho_dust(ii) <= 0d0) then
                 ! empty bin: no charge or rates needed
                 dinfo%Z_dust(ii) = 0d0
@@ -635,7 +897,7 @@ contains
             if (ic == nvector + 1) st%valid = .false.
             rr = RTGResult()
             ok = .false.
-            if (no_local .and. .not. dust_ion_recombination) then
+            if (no_local .and. .not. dust_ion_recombination .and. .not. gsd_bin) then
                 ! only the uniform background: start-up table in (T, ne), which has no alpha
                 path = 1
                 call rtgroups_uniform_lookup(ii, dinfo%G0_background, Tk, ne, rr%Zmean, rr%Zsigma, rr%Gamma, rr%Lambda)
@@ -654,8 +916,8 @@ contains
                 rr%Zstar = h
             else
                 ! first order from this cell's last full solve where the inputs changed little
-                if (predict) call rtgroups_predict(ii, st, Np, dinfo%local_c, Tk, ne, n_Hp, n_Hep, n_Hepp, &
-                                                   dinfo%G0_background, rtg_predict_tol, rtg_predict_tol_shape, rr, ok)
+                if (predict .and. .not. gsd_bin) call rtgroups_predict(ii, st, Np, dinfo%local_c, Tk, ne, n_Hp, n_Hep, &
+                                                   n_Hepp, dinfo%G0_background, rtg_predict_tol, rtg_predict_tol_shape, rr, ok)
                 if (ok) then
                     path = 4
                     if (Coulomb_precompute) then
@@ -671,6 +933,12 @@ contains
                         call isrf_lookup(ii, G0_total, Tk, ne, zz, ss, gg, ll, Dj_guess)
                         rtg_Zguess(ii) = zz
                     end if
+#if NGSD > 0
+                    ! the bin at its area node; the full solve from the last root, cold (stc)
+                    call rtgroups_gsd_node(ii, dinfo%gsd_astar(ii))
+                    zg = rtg_Zguess(ii)
+                    if (st%valid) zg = st%Zstar
+#endif
                     if (rtg_lattice .and. rtgroups_lg_fits(ii)) then
                         ! the lattice closure LG5 (no warm window; predictions from its anchor): its Coulomb factors
                         ! (absolute: kept as a ratio below), or the Gaussian ones for a wide P(Z) whose tail does not
@@ -697,15 +965,33 @@ contains
                         ! narrow P(Z): its exact Coulomb factors over the Gaussian ones (kept for the
                         ! predictions from this solve), from the solve's window; a wide one is close to its
                         ! Gaussian (1). Only for the bins whose Coulomb factors a process reads (need_coulomb)
+#if NGSD > 0
+                        stc = RTGState()
+                        call rtgroups_solve_bin(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, &
+                                                n_Hp, n_Hep, n_Hepp, dinfo%G0_background, zg, &
+                                                stc, RTG_DLNT, merge(RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, dust_ion_recombination), &
+                                                rr, cratio=st%Dratio, dabs=st%Dabs)
+                        call keep_root()
+#else
                         call rtgroups_solve_bin(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, &
                                                 n_Hp, n_Hep, n_Hepp, dinfo%G0_background, rtg_Zguess(ii), &
                                                 st, RTG_DLNT, merge(RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, dust_ion_recombination), &
                                                 rr, sens=predict, cratio=st%Dratio, dabs=st%Dabs)
+#endif
                     else
+#if NGSD > 0
+                        stc = RTGState()
+                        call rtgroups_solve_bin(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, &
+                                                n_Hp, n_Hep, n_Hepp, dinfo%G0_background, zg, &
+                                                stc, RTG_DLNT, merge(RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, dust_ion_recombination), &
+                                                rr)
+                        call keep_root()
+#else
                         call rtgroups_solve_bin(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, &
                                                 n_Hp, n_Hep, n_Hepp, dinfo%G0_background, rtg_Zguess(ii), &
                                                 st, RTG_DLNT, merge(RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, dust_ion_recombination), &
                                                 rr, sens=predict)
+#endif
                         st%Dratio = 1d0
                         st%Dabs = .false.
                     end if
@@ -713,7 +999,12 @@ contains
                         ! the solve's own factors (LG5, or the tail of a wide P(Z)) as a ratio over the Gaussian
                         ! ones at its <Z>, sigma and T (Dmode 1): predictions from this solve then follow the drift
                         ! of <Z>, sigma and T, as those of a narrow WDB06rt P(Z) do
+#if NGSD > 0
+                        call compute_Coulomb_focusing_ions(ii, Tk, rr%Zmean, rr%Zsigma, maxval(ISRF_DCHARGE), dgau, &
+                                                           a_cm=dinfo%gsd_astar(ii))
+#else
                         call compute_Coulomb_focusing_ions(ii, Tk, rr%Zmean, rr%Zsigma, maxval(ISRF_DCHARGE), dgau)
+#endif
                         do jd = 1, size(ISRF_DCHARGE)
                             st%Dratio(jd) = st%Dratio(jd)/max(dgau(ISRF_DCHARGE(jd)), tiny(1d0))
                         end do
@@ -735,6 +1026,9 @@ contains
                 rtg_last(ii)%Np = Np
                 rtg_last(ii)%egy = dinfo%group_eV
                 rtg_last(ii)%r = rr
+#if NGSD > 0
+                rtg_last(ii)%a = dinfo%gsd_astar(ii)
+#endif
                 rr%Lambda = rr%Lambda + rr%Lambda_auto
                 rtg_Zguess(ii) = rr%Zstar
             end if
@@ -753,6 +1047,10 @@ contains
             do ii = 1, dinfo%ndust
                 if (paths(ii) == 0 .or. paths(ii) == 4) &
                     rate(:, ii) = (dinfo%rho_dust(ii)/dustbins_props(ii)%mgrain)*rtg_last(ii)%r%alpha
+#if NGSD > 0
+                ! a GSD bin's grains: w alpha at its area node (the mirror's _refine_important)
+                if (paths(ii) == 0) rate(:, ii) = dinfo%gsd_w(ii)*rtg_last(ii)%r%alpha
+#endif
             end do
             tot = sum(rate, dim=2)
             do ii = 1, dinfo%ndust
@@ -814,8 +1112,21 @@ contains
                 n_Hepp /= rtg_last(ib)%n_Hepp .or. dinfo%G0_background /= rtg_last(ib)%G0 .or. &
                 dinfo%local_c /= rtg_last(ib)%c_red) return
             if (any(Np /= rtg_last(ib)%Np) .or. any(dinfo%group_eV /= rtg_last(ib)%egy)) return
+#if NGSD > 0
+            if (dinfo%gsd_astar(ib) /= rtg_last(ib)%a) return
+#endif
             rtg_served = .true.
         end function rtg_served
+#if NGSD > 0
+        subroutine keep_root()
+            ! a GSD bin's full solve from the cold state stc: its root, the next substep's guess
+            st%valid = .true.
+            st%discrete = rr%discrete
+            st%Zstar = rr%Zstar
+            st%Zsigma = rr%Zsigma
+            st%anchored = .false.
+        end subroutine keep_root
+#endif
         subroutine rtg_allocate()
             integer :: ib
             allocate(rtg_warm(1:nvector + 1, 1:dinfo%ndust), rtg_last(1:dinfo%ndust), rtg_Zguess(1:dinfo%ndust))

@@ -113,7 +113,11 @@ module dust_surface_chemistry
         recombination_efficiency = a1 * a2
     end function recombination_efficiency
 
-    function grain_h2_formation_rate(nHI,nH,Tgas,rho_dust,T_dust)
+    function grain_h2_formation_rate(nHI,nH,Tgas,rho_dust,T_dust &
+#if NGSD > 0
+                                     ,area &
+#endif
+                                     )
         ! H2 formation rate on dust grains following the formalism of
         ! Cazaux & Spaans (2004) and Cazaux & Tielens (2002).
         ! nHI --> neutral hydrogen density [cm-3]
@@ -127,6 +131,10 @@ module dust_surface_chemistry
         ! ---- Input parameters ----
         real(dp) :: nHI,nH,Tgas
         real(dp),dimension(1:ndust) :: rho_dust,T_dust
+#if NGSD > 0
+        ! NGSD=1: each bin's grain area per volume [cm^-1], pi w a*^2 (the GSD precool), for n_d pi asize^2
+        real(dp),dimension(1:ndust),optional :: area
+#endif
 
         ! ---- Local variables ----
         integer :: j,ilow,ihigh
@@ -150,6 +158,9 @@ module dust_surface_chemistry
         do j = 1, ndust
             ! n_d * sigma_d with the geometric cross section pi a^2 (Cazaux & Spaans 2004, eqs. 2 and 4)
             sdust = (rho_dust(j)/dustbins_props(j)%mgrain) * pi * (dustbins_props(j)%asize_cm)**2D0 ! in cm-1
+#if NGSD > 0
+            if (present(area)) sdust = area(j)
+#endif
             R_H2 = sdust * recombination_efficiency(Tgas,T_dust(j),vH,F,dustbins_props(j)%interact_group) ! in cm-1
             grain_h2_formation_rate = grain_h2_formation_rate + R_H2 * h2_sticking_coef(Tgas,T_dust(j)) ! in cm-1
         end do

@@ -579,7 +579,7 @@ SUBROUTINE init_SED_table()
 #endif
 #ifdef CALIMA
    if (ndust > 0) then
-      nv = nv + 3 * ndust
+      nv = nv + 3 * ndust_opt                  ! the optical bins' csa, css, csr (dust_commons)
       if (dust_ratd) nv = nv + ndust
       if (dust_pe_heating) nv = nv + ndust
    end if
@@ -727,12 +727,12 @@ SUBROUTINE init_SED_table()
 #ifdef CALIMA
          counter = counter + 3
          if (ndust > 0) then
-            do ii = 1, ndust
+            do ii = 1, ndust_opt
                tbl(ia,iz,counter+3*(ii-1)) = getSEDcsa_dust(Ls,SEDs(:,ia,iz),nLs,pL0,pL1,ii,1)
                tbl(ia,iz,counter+3*(ii-1)+1) = getSEDcss_dust(Ls,SEDs(:,ia,iz),nLs,pL0,pL1,ii,1)
                tbl(ia,iz,counter+3*(ii-1)+2) = getSEDcsr_dust(Ls,SEDs(:,ia,iz),nLs,pL0,pL1,ii,1)
             end do
-            counter = counter + 3*ndust
+            counter = counter + 3*ndust_opt
          end if
          if (dust_ratd .and. ndust > 0) then
             do ii = 1, ndust
@@ -872,7 +872,7 @@ SUBROUTINE update_SED_group_props()
   use rtz_module, only: elements, n_elements
 #endif
 #ifdef CALIMA
-  use dust_commons, only: ndust, npah, dust_ratd, dust_pe_heating
+  use dust_commons, only: ndust, npah, dust_ratd, dust_pe_heating, ndust_opt
 #endif
 #ifndef WITHOUTMPI
   integer::info
@@ -936,15 +936,15 @@ SUBROUTINE update_SED_group_props()
 #endif
 #ifdef CALIMA
      if (ndust > 0) then
-        allocate(dust_csa_star(nSEDgroups,ndust))
-        allocate(dust_css_star(nSEDgroups,ndust))
-        allocate(dust_csr_star(nSEDgroups,ndust))
-        allocate(sum_dust_csa_cpu(nSEDgroups,ndust))
-        allocate(sum_dust_csa_all(nSEDgroups,ndust))
-        allocate(sum_dust_css_cpu(nSEDgroups,ndust))
-        allocate(sum_dust_css_all(nSEDgroups,ndust))
-        allocate(sum_dust_csr_cpu(nSEDgroups,ndust))
-        allocate(sum_dust_csr_all(nSEDgroups,ndust))
+        allocate(dust_csa_star(nSEDgroups,ndust_opt))
+        allocate(dust_css_star(nSEDgroups,ndust_opt))
+        allocate(dust_csr_star(nSEDgroups,ndust_opt))
+        allocate(sum_dust_csa_cpu(nSEDgroups,ndust_opt))
+        allocate(sum_dust_csa_all(nSEDgroups,ndust_opt))
+        allocate(sum_dust_css_cpu(nSEDgroups,ndust_opt))
+        allocate(sum_dust_css_all(nSEDgroups,ndust_opt))
+        allocate(sum_dust_csr_cpu(nSEDgroups,ndust_opt))
+        allocate(sum_dust_csr_all(nSEDgroups,ndust_opt))
         if (dust_ratd) then
            allocate(dust_csrat_star(nSEDgroups,ndust))
            allocate(sum_dust_csrat_cpu(nSEDgroups,ndust))
@@ -1056,12 +1056,12 @@ SUBROUTINE update_SED_group_props()
 
 #ifdef CALIMA
      if (ndust > 0) then
-        do ii=1,ndust
+        do ii=1,ndust_opt
            call inp_SED_table(age, Z, counter+3*(ii-1)+1, .true., dust_csa_star(:,ii))
            call inp_SED_table(age, Z, counter+3*(ii-1)+2, .true., dust_css_star(:,ii))
            call inp_SED_table(age, Z, counter+3*(ii-1)+3, .true., dust_csr_star(:,ii))
         end do
-        counter = counter + 3*ndust
+        counter = counter + 3*ndust_opt
         if (dust_ratd) then
            do ii=1,ndust
               call inp_SED_table(age, Z, counter+ii, .true., dust_csrat_star(:,ii))
@@ -1160,11 +1160,11 @@ SUBROUTINE update_SED_group_props()
 #endif
 #ifdef CALIMA
   if (ndust > 0) then
-     call MPI_ALLREDUCE(sum_dust_csa_cpu, sum_dust_csa_all, nSEDgroups*ndust, &
+     call MPI_ALLREDUCE(sum_dust_csa_cpu, sum_dust_csa_all, nSEDgroups*ndust_opt, &
                         MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, info)
-     call MPI_ALLREDUCE(sum_dust_css_cpu, sum_dust_css_all, nSEDgroups*ndust, &
+     call MPI_ALLREDUCE(sum_dust_css_cpu, sum_dust_css_all, nSEDgroups*ndust_opt, &
                         MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, info)
-     call MPI_ALLREDUCE(sum_dust_csr_cpu, sum_dust_csr_all, nSEDgroups*ndust, &
+     call MPI_ALLREDUCE(sum_dust_csr_cpu, sum_dust_csr_all, nSEDgroups*ndust_opt, &
                         MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, info)
      if (dust_ratd) then
         call MPI_ALLREDUCE(sum_dust_csrat_cpu, sum_dust_csrat_all, nSEDgroups*ndust, &
@@ -1261,12 +1261,12 @@ SUBROUTINE update_SED_group_props()
 
 #ifdef CALIMA
      if (ndust > 0) then
-        do ii=1,ndust
+        do ii=1,ndust_opt
            group_csa_dust(ii,ip) = SED_table(1,1,ip,counter+3*(ii-1)+1)
            group_css_dust(ii,ip) = SED_table(1,1,ip,counter+3*(ii-1)+2)
            group_csr_dust(ii,ip) = SED_table(1,1,ip,counter+3*(ii-1)+3)
         end do
-        counter = counter + 3*ndust
+        counter = counter + 3*ndust_opt
         if (dust_ratd) then
            do ii=1,ndust
               group_csrat_dust(ii,ip) = SED_table(1,1,ip,counter+ii)
@@ -1300,12 +1300,12 @@ SUBROUTINE update_SED_group_props()
 
 #ifdef CALIMA
      if (ndust > 0) then
-        do ii=1,ndust
+        do ii=1,ndust_opt
            group_csa_dust(ii,ip) = SED_table(1,1,ip,counter+3*(ii-1)+1)
            group_css_dust(ii,ip) = SED_table(1,1,ip,counter+3*(ii-1)+2)
            group_csr_dust(ii,ip) = SED_table(1,1,ip,counter+3*(ii-1)+3)
         end do
-        counter = counter + 3*ndust
+        counter = counter + 3*ndust_opt
         if (dust_ratd) then
            do ii=1,ndust
               group_csrat_dust(ii,ip) = SED_table(1,1,ip,counter+ii)
@@ -1854,7 +1854,7 @@ SUBROUTINE write_SEDtable()
   use rtz_module, only: n_elements, elements
 #endif
 #ifdef CALIMA
-  use hydro_parameters, only: ndust, npah
+  use hydro_parameters, only: ndust, npah, ndust_opt
   use dust_commons, only: dust_ratd, dust_pe_heating
 #endif
   character(len=128)::filename
@@ -1903,13 +1903,13 @@ SUBROUTINE write_SEDtable()
 #ifdef CALIMA
            ! Export dust and PAH properties using counter calculated above
            if (ndust > 0) then
-             do k=1,ndust
+             do k=1,ndust_opt
                  write(10,901,advance='no')                              &
                        SED_table(i,j,ip,counter+3*(k-1)+1), &
                        SED_table(i,j,ip,counter+3*(k-1)+2), &
                        SED_table(i,j,ip,counter+3*(k-1)+3)
              end do
-             counter = counter + 3*ndust
+             counter = counter + 3*ndust_opt
              if (dust_ratd) then
                  write(10,901) SED_table(i,j,ip,counter+1)
                  counter = counter + ndust

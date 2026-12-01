@@ -77,6 +77,9 @@ module hydro_parameters
 #error NGSD must be 0 or 1
 #endif
   integer, parameter :: ngsd = NGSD
+  ! the bins of the RT optics: a dust bin's own (NGSD=0), or its 5 PL2M pseudo-bins (NGSD=1, RAMSES process 5:
+  ! optical bin (i - 1) * 5 + k + 1 is dust bin i's pseudo-bin k = 0 .. 4, s_k = (1 - cos(pi k / 4)) / 2)
+  integer, parameter :: ndust_opt = ndust*(1 + 4*ngsd)
 #endif
 
   ! Where the tables for RTZ and CALIMA are stored

@@ -13,7 +13,7 @@ module rt_cooling_module
   ! CALIMA dust coupling for an RT build without RTZ. The dust objects are
   ! linked before this one (see MODOBJ), and nothing in calima/ uses
   ! rt_cooling_module, so there is no circular dependency.
-  use hydro_parameters, only: ndust, npah, n_elements
+  use hydro_parameters, only: ndust, npah, n_elements, ndust_opt
   use dust_commons,  only: dust_helper, sigca_dust, sigcs_dust, sigcr_dust,   &
                            sigca_pah, sigcs_pah, sigcr_pah,                   &
                            group_csa_dust, group_css_dust, group_csr_dust,    &
@@ -379,7 +379,7 @@ contains
     logical::newAtomicCons=.true.
 #ifdef CALIMA
     real(dp),dimension(nGroups),save:: dustRp, dustAbs_den, dustSc_den
-    real(dp),dimension(max(1,ndust)),save  :: sigR_IR_dust, sigP_IR_dust
+    real(dp),dimension(max(1,ndust_opt)),save  :: sigR_IR_dust, sigP_IR_dust   ! per optical bin (NGSD=1 refused here)
     real(dp),dimension(max(1,2*npah)),save :: sigR_IR_pah,  sigP_IR_pah
     real(dp),dimension(nGroups),save:: pahAbs, pahSc, pahRp
     real(dp),dimension(1:n_elements),save:: nElement_ad

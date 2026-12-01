@@ -136,6 +136,23 @@ module dust_charging
         integer :: iZmin = 0                                                 ! CH4: nint(Zmin)
         real(dp), allocatable :: wuz(:)
         integer :: jpos = 1                                                  ! first U node > 0
+#if NGSD > 0
+        ! NGSD=1: a bin of a GSD chain, charged at its area node a* (rtgroups_gsd_node; the GSD section at the end of
+        ! the module). a and the analytic parts (Zmin, Zmax, nZ, iZmin, the sticking, Zth, the edges) are a*'s; the
+        ! kernels (KgT, HgT, Kbg, Hbg and their slopes) and the hot-gas tables (delta, Ptr, fcool, Ebar: the log T
+        ! columns khb .. khb + 2 only) are the blend of the radius tables rtr(jr), rtr(jr + 1) bracketing a*, formed
+        ! node by node on first use (gsd_fill); sv, ss, sh: the generation that formed each node's values, slopes, hot
+        ! (svh, ssh: the heating kernels', formed only where a heating is asked, kernels); lit: the groups with photons
+        ! and bglit the background in this generation (the others are not formed: their weight c_red N_g is 0); zth_ok,
+        ! edges_ok: Zth (for alpha) and the edges (for the recombination fit's breaks) are a*'s
+        logical :: gsd = .false., bglit = .false., zth_ok = .false., edges_ok = .false.
+        integer :: r1 = 0, nr = 0, jr = 0, gen = 0, khb = 1
+        real(dp) :: cl = 0d0, ch = 0d0, wl = 0d0
+        integer, allocatable :: sv(:), ss(:), sh(:), svh(:), ssh(:)
+        logical, allocatable :: lit(:)
+        ! a radius table's hot-gas tables, (delta, Ptr, fcool, Ebar; log T; U), node-shared: a U node's columns adjacent
+        real(dp), pointer, contiguous :: hT(:,:,:) => null()
+#endif
     end type RTGroupTable
 
     type RTGResult
@@ -175,6 +192,10 @@ module dust_charging
     integer, parameter :: RI_ATOMIC(RTG_NRI) = (/1, 2, 6, 7, 8, 10, 12, 14, 16, 26/)   ! atomic numbers of the RI_* ions
 
     type(RTGroupTable), allocatable, save :: rtg(:)
+#if NGSD > 0
+    type(RTGroupTable), allocatable, save :: rtr(:)   ! NGSD=1: the radius tables of the GSD chains (rtgroups_gsd_read)
+    integer, save :: gsd_gen = 0                      ! ... and the fills' generation counter (one per set_cell)
+#endif
     real(dp), save :: exp_m745 = -1d0                 ! exp(-745d0) (run time, first use), the clamp of the repulsive Coulomb terms (P8)
     real(dp), save :: ri_hlnm(RTG_NRI) = 0d0          ! 0.5 ln(RI_MASS), set at init
 
@@ -275,6 +296,13 @@ module dust_charging
               rtgroups_refine_alpha, rtgroups_uniform_lookup, rtgroups_predict, rtgroups_solve_lg, &
               rtgroups_coulomb_ratio, rtgroups_lg_fits, rtgroups_record_result
     public :: dust_charge_moments, coul_term, rtgroups_table_bytes
+#if NGSD > 0
+    public :: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, rtgroups_gsd_radius, &
+              rtgroups_gsd_as_bin
+#ifdef RTZ
+    public :: rtgroups_gsd_neff, rtgroups_gsd_ions
+#endif
+#endif
     public :: RTGState, RTGResult, RTG_NRI, RTG_ALPHA_NONE, RTG_ALPHA_GAUSS, RI_ATOMIC, &
               RTG_RECOMB_IMPORTANT, CHK_NR
 
@@ -414,7 +442,11 @@ module dust_charging
         end if
     end subroutine isrf_lookup
 
-    subroutine compute_Coulomb_focusing_ions(i_dust,Tgas,Zmean,Zsigma,jmax,D_coulomb)
+    subroutine compute_Coulomb_focusing_ions(i_dust,Tgas,Zmean,Zsigma,jmax,D_coulomb &
+#if NGSD > 0
+                                             ,a_cm &
+#endif
+                                             )
         ! Coulomb focusing factors (Weingartner & Draine 1999, eqs. 6-7) of bin i_dust for the
         ! impactor charges -1..jmax, over a Gaussian charge distribution of mean Zmean and width
         ! Zsigma on the integer charges. For Zsigma < COUL_SIG_HI, the sum over every charge
@@ -429,6 +461,9 @@ module dust_charging
         integer, intent(in) :: i_dust, jmax
         real(dp), intent(in) :: Tgas,Zmean,Zsigma
         real(dp), dimension(-1:jmax), intent(inout) :: D_coulomb
+#if NGSD > 0
+        real(dp), intent(in), optional :: a_cm   ! NGSD=1: the grain radius [cm] (a GSD bin's area node), else asize
+#endif
 
         real(dp), parameter :: COUL_SIG_LO = 3.5d0, COUL_SIG_HI = 4.5d0, COUL_KWIN = 6d0, COUL_FLOOR = 1d-10
         real(dp), parameter :: SQRT2 = 1.4142135623730951d0, SQRT2PI = 2.5066282746310002d0
@@ -442,6 +477,9 @@ module dust_charging
 
         sig = max(Zsigma, 1d-3)
         C1 = e2instatC / (kB * Tgas * dustbins_props(i_dust)%asize_cm)
+#if NGSD > 0
+        if (present(a_cm)) C1 = e2instatC / (kB * Tgas * a_cm)
+#endif
         x = min(max((sig - COUL_SIG_LO) / (COUL_SIG_HI - COUL_SIG_LO), 0d0), 1d0)
         w = x * x * (3d0 - 2d0 * x)
 
@@ -888,6 +926,12 @@ module dust_charging
         real(dp) :: eg, w
         real(dp), allocatable :: col(:), m(:)
 
+#if NGSD > 0
+        if (rtg(ii)%gsd) then
+            call gsd_collapse(ii, egy)
+            return
+        end if
+#endif
         n = rtg(ii)%nTs
         allocate(col(rtg(ii)%nU), m(rtg(ii)%nU))
         do g = 1, rtg(ii)%nG
@@ -962,6 +1006,9 @@ module dust_charging
         i = min(int(f), rtg(cell%bin)%nU - 2)
         w = f - dble(i)
         i = i + 1        ! 1-based
+#if NGSD > 0
+        if (rtg(cell%bin)%gsd) call gsd_fill(cell%bin, i)
+#endif
     end subroutine u_index
 
     subroutine anchor_kernels(cell, Z, st)
@@ -1135,6 +1182,12 @@ module dust_charging
         integer, intent(out) :: i
         real(dp), intent(out) :: w
         integer :: k
+#if NGSD > 0
+        if (rtg(cell%bin)%gsd) then
+            call u_index(cell, Z*RTG_E2EVCM/rtg(cell%bin)%a, i, w)
+            return
+        end if
+#endif
         if (Z == aint(Z) .and. Z >= rtg(cell%bin)%Zmin .and. Z <= rtg(cell%bin)%Zmax) then
             k = nint(Z - rtg(cell%bin)%Zmin) + 1
             i = rtg(cell%bin)%iuz(k)
@@ -1161,6 +1214,9 @@ module dust_charging
         cell%kh = cell%kh + 1
         cell%dhot = 0d0
         if (rtg(cell%bin)%lTh(1) < lT .and. lT < rtg(cell%bin)%lTh(n)) cell%dhot = dl
+#if NGSD > 0
+        if (rtg(cell%bin)%gsd) call gsd_hot_column(cell%bin, cell%kh)
+#endif
     end subroutine hot_index
 
     real(dp) function hot(cell, tab, i, w, dv)
@@ -1220,6 +1276,9 @@ module dust_charging
         logical, intent(in) :: want_heat
         real(dp) :: h(4), s
         integer :: g
+#if NGSD > 0
+        if (want_heat .and. rtg(cell%bin)%gsd) call gsd_fill_heat(cell%bin, i)
+#endif
         call hermite4(w, h)
         s = 0d0
         do g = 1, rtg(cell%bin)%nG
@@ -1280,11 +1339,19 @@ module dust_charging
             if (present(dlnJ)) dlnJ = (nu/tau)/A - 0.5d0*s*tau/d/(1d0 + s)
         else
             nup = max(nu, RTG_TINY)
+#if NGSD > 0
+            if (rtg(cell%bin)%gsd) then
+                th = nup / (1d0 + 1d0/sqrt(nup))
+            else
+#endif
             if (q == 2d0) then
                 th = rtg(cell%bin)%thZ2(n)
             else
                 th = rtg(cell%bin)%thZ(n)
             end if
+#if NGSD > 0
+            end if
+#endif
             s = 1d0/sqrt(4d0*tau + 3d0*nup)
             ds87_J_int = (1d0 + s)**2 * exp(-th/tau)
             if (present(dlnJ)) dlnJ = -4d0*tau*s**3/(1d0 + s) + th/tau
@@ -1320,7 +1387,15 @@ module dust_charging
             if (present(dld)) dld = (nu/tau)/A - 0.5d0*tau*s**3/(1d0 + s)
         else
             nup = max(nu, RTG_TINY)
+#if NGSD > 0
+            if (rtg(cell%bin)%gsd) then
+                th = nup / (1d0 + 1d0/sqrt(nup))
+            else
+#endif
             th = rtg(cell%bin)%thZ(n)
+#if NGSD > 0
+            end if
+#endif
             e = exp(-th/tau)
             s = 1d0/sqrt(4d0*tau + 3d0*nup)
             je = (1d0 + s)**2 * e
@@ -1553,6 +1628,9 @@ module dust_charging
         integer, intent(in) :: ii
         real(dp), intent(in) :: Np(:), c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg
         cell%bin = ii
+#if NGSD > 0
+        if (rtg(ii)%gsd) call gsd_generation(ii, T, c_red, Np, G0_bg)
+#endif
         cell%cN(1:rtg(ii)%nG) = c_red*Np(1:rtg(ii)%nG)
         gm_used = 0
         gm_next = 1
@@ -1805,10 +1883,19 @@ module dust_charging
         k = kq - b_base
         b_oku(k) = .false.
         b_okd(k) = .false.
+#if NGSD > 0
+        if (rtg(cell%bin)%gsd) then
+            call u_of(cell, Z, i, w)
+            call kernels(cell, i, w, photo, heat, full)
+        else
+#endif
         kz = kq - rtg(cell%bin)%iZmin + 1
         i = rtg(cell%bin)%iuz(kz)
         w = rtg(cell%bin)%wuz(kz)
         call kernels_int(cell, kz, photo, heat, full)
+#if NGSD > 0
+        end if
+#endif
         j3 = 0d0
         dj3 = 0d0
         if (want_d) then
@@ -2179,6 +2266,9 @@ module dust_charging
         integer :: g, k, j, key, nU, j0
         real(dp) :: rmax, zc, frac, x
         nbrk = 0
+#if NGSD > 0
+        if (rtg(cell%bin)%gsd .and. .not. rtg(cell%bin)%edges_ok) call gsd_edges(cell%bin)
+#endif
         do g = 1, rtg(cell%bin)%nG
             if (cell%cN(g) > 0d0) then
                 if (rtg(cell%bin)%edge0(g) /= NONE) call add_brk(rtg(cell%bin)%edge0(g))
@@ -2192,6 +2282,9 @@ module dust_charging
         end if
         nU = rtg(cell%bin)%nU
         j0 = rtg(cell%bin)%jpos
+#if NGSD > 0
+        if (rtg(cell%bin)%gsd) call gsd_fill_hot(cell%bin, j0, nU)
+#endif
         do key = 1, 2
             if (key == 1) then
                 f_row(j0:nU) = (1d0 - cell%vh)*rtg(cell%bin)%delta(j0:nU,cell%kh) + cell%vh*rtg(cell%bin)%delta(j0:nU,cell%kh+1)
@@ -2319,10 +2412,19 @@ module dust_charging
         integer :: i, kz, na
         Z = dble(kq)
         na = abs(kq)
+#if NGSD > 0
+        if (rtg(cell%bin)%gsd) then
+            call u_of(cell, Z, i, w)
+            call kernels(cell, i, w, photo, heat, .false.)
+        else
+#endif
         kz = kq - rtg(cell%bin)%iZmin + 1
         i = rtg(cell%bin)%iuz(kz)
         w = rtg(cell%bin)%wuz(kz)
         call kernels_int(cell, kz, photo, heat, .false.)
+#if NGSD > 0
+        end if
+#endif
         je = ds87_J_int(cell, Z, na, -1d0, cell%tau_e)
         j1 = ds87_J_int(cell, Z, na, 1d0, cell%tau_ion(1))
         j3 = 0d0
@@ -3067,6 +3169,9 @@ module dust_charging
         real(dp) :: lp(1:NBUF), pm, C1, gk(1:NBUF), fk(ISRF_ND, 1:NBUF), ps, px(ISRF_ND), sq
 
         if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG))) call rtgroups_set_group_energies(ii, egy)
+#if NGSD > 0
+        if (rtg(ii)%gsd .and. alpha_mode /= RTG_ALPHA_NONE .and. .not. rtg(ii)%zth_ok) call gsd_zth(ii)
+#endif
         call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
         want_d = dlnT > 0d0
         r%alpha = 0d0
@@ -3590,6 +3695,9 @@ module dust_charging
                 r%dGamma = (gam1 - r%Gamma)/h
                 r%dLambda = (lam1 - r%Lambda)/h
             end if
+#if NGSD > 0
+            if (rtg(ii)%gsd .and. gsd_charge_gh3) call gsd_wide_gh3(cell, r%Zmean, r%Zsigma, r%Gamma, r%Lambda)
+#endif
         end subroutine wide_closure
         subroutine wide_window()
             ! g at k_wide = m_wide - 2 .. m_wide + 1 around the lattice mode m_wide = ceiling(Z*) of the wide P(Z)
@@ -3799,6 +3907,9 @@ module dust_charging
         integer :: j
 
         if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG))) call rtgroups_set_group_energies(ii, egy)
+#if NGSD > 0
+        if (rtg(ii)%gsd .and. alpha_mode /= RTG_ALPHA_NONE .and. .not. rtg(ii)%zth_ok) call gsd_zth(ii)
+#endif
         call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
         w%want_dT = dlnT > 0d0
         w%want_alpha = alpha_mode /= RTG_ALPHA_NONE
@@ -4409,6 +4520,9 @@ module dust_charging
             r%dLambda_S = (b_lam(kb + 1) - b_lam(kb))*r%dZmean_S
             r%dLambda_N = (b_lam(kb + 1) - b_lam(kb))*r%dZmean_N + r%Lambda
         end if
+#if NGSD > 0
+        if (rtg(cell%bin)%gsd .and. gsd_charge_gh3) call gsd_wide_gh3(cell, r%Zmean, r%Zsigma, r%Gamma, r%Lambda)
+#endif
     end subroutine lg_wide
 
     ! ------------------------------------------------ dust_debug: the check of each charge solve
@@ -4540,6 +4654,9 @@ module dust_charging
         real(dp), intent(in) :: Np(:), egy(:), c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg
         type(RTGResult), intent(inout) :: r
         if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG))) call rtgroups_set_group_energies(ii, egy)
+#if NGSD > 0
+        if (rtg(ii)%gsd .and. .not. rtg(ii)%zth_ok) call gsd_zth(ii)
+#endif
         call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
         call recomb_fit(cell, r%Zstar, r%Zsigma, r%alpha)
     end subroutine rtgroups_refine_alpha
@@ -4797,5 +4914,752 @@ module dust_charging
         end do
         coul_gauss = coul_gauss/sqrt(RTG_PI)
     end function coul_gauss
+
+#if NGSD > 0
+    ! ======================================================== NGSD=1: the area-node charge (RAMSES process 5)
+    ! (CALIMA_GSD_dev studies/ramses_p5_20261130, DESIGN.md section 2.3.) The radius tables of the GSD chains,
+    ! gsd_charging_Chain_NN_Rjj.dat in gsd_tables_dir (pyCALIMA gsd.export_ramses), are WDB06rt tables of this
+    ! module's format at radii from edge to edge of every bin of a chain (neighbouring bins share their edge radius);
+    ! rtgroups_gsd_read keeps them in rtr. A chain's bin is a rtg entry with gsd set (rtgroups_gsd_bins), over the
+    ! radius tables of its radii. Before each solve, rtgroups_gsd_node puts the bin's area node a* in it:
+    !  - the two radius tables bracketing a* (pyCALIMA gsd.charging.AreaNodeCharging.table_at), w = ln(a*/a_lo) /
+    !    ln(a_hi/a_lo) and the area factors cl = a*^2 (1 - w)/a_lo^2, ch = a*^2 w/a_hi^2;
+    !  - the analytic parts at a*: Zmin and Zmax (rt_group_charging._charge_bounds), the WD01 sticking, the case-A
+    !    recombination thresholds and the charges where IP(a*, Z) crosses the group edges and the Mathis breaks
+    !    (recombination_thresholds, GroupChargingTable's edges): the largest integer Z with IP(a*, Z) <= E, from
+    !    IP's inversion (linear in Z on either side of Z = 0) checked on the integers, where pyCALIMA bisects.
+    ! The kernels at a* are then the radius tables' blend per unit area at fixed potential, and the hot-gas tables
+    ! their blend in ln a (gsd.charging.blend_table). gsd_fill (from u_index) forms a U node on first use in a solve:
+    ! the group-collapsed K_g, H_g (both radius tables collapsed at the run's group energies, gsd_collapse) and
+    ! K_bg, H_bg as cl y_lo + ch y_hi, their PCHIP slopes from the blended values (pchip_slopes' rule), and delta,
+    ! Ptr, fcool, Ebar as (1 - w) y_lo + w y_hi at the log T columns khb .. khb + 2 (the cell's two and the next,
+    ! for the solve's T(1 + dlnT)); a solve visits tens of the 401 nodes. The mirror, GroupChargingTable(
+    ! blend_table(lo, hi, a*), egy), collapses and forms its slopes after the blend: the same to round-off, the
+    ! collapse being linear. A GSD bin keeps no CH3 caches (U(Z) moves with a*): its kernels at an integer charge are
+    ! those at its U (kernels), its theta(nu) computed (ds87_J_int, ds87_JL_e_int).
+
+    subroutine rtgroups_gsd_read(nfile, fname, groupL0, groupL1, nGroups)
+        ! Read the nfile radius tables fname(1:nfile) into rtr(1:nfile) (node-shared K, H and hot-gas tables with
+        ! shared_tables, as init_dust_charging_rtgroups) and check them against the run's photon groups. The
+        ! material must be graphite (1) or silicate (2): the materials of this module's IP and electron affinity.
+        use amr_commons, only: myid
+        use node_shared, only: node_reader, node_bcast_i, node_bcast_r8, node_alloc_r8_3
+        implicit none
+        integer, intent(in) :: nfile, nGroups
+        character(len=*), intent(in) :: fname(nfile)
+        real(dp), intent(in) :: groupL0(nGroups), groupL1(nGroups)
+        integer :: ir, g, it, istat, ver, iu, q
+        integer :: ibuf(6)
+        real(dp) :: rbuf(4)
+        real(dp), allocatable :: col(:)
+        character(len=512) :: line
+
+        if (allocated(rtr)) deallocate(rtr)
+        allocate(rtr(1:nfile))
+        do ir = 1, nfile
+            associate (t => rtr(ir))
+            iu = 27
+            if (node_reader()) then
+                open(iu, file=trim(fname(ir)), status='old', action='read', iostat=istat)
+                if (istat /= 0) then
+                    if (myid == 1) write(*,*) 'CALIMA GSD: cannot open the radius table ', trim(fname(ir)), &
+                        ' (pyCALIMA gsd.export_ramses)'
+                    call clean_stop
+                end if
+                do
+                    read(iu, '(A)') line
+                    if (line(1:1) /= '#') exit
+                end do
+                read(line, *) ver, t%material, t%a, t%W, t%Zmin, t%Zmax
+                read(iu, *) t%nG, t%nU, t%nTs, t%nTh
+            end if
+            ibuf = (/ver, t%material, t%nG, t%nU, t%nTs, t%nTh/)
+            rbuf = (/t%a, t%W, t%Zmin, t%Zmax/)
+            call node_bcast_i(ibuf, 6)
+            call node_bcast_r8(rbuf, 4)
+            ver = ibuf(1) ; t%material = ibuf(2) ; t%nG = ibuf(3) ; t%nU = ibuf(4) ; t%nTs = ibuf(5) ; t%nTh = ibuf(6)
+            t%a = rbuf(1) ; t%W = rbuf(2) ; t%Zmin = rbuf(3) ; t%Zmax = rbuf(4)
+            if (t%nG /= nGroups .or. ver < 3 .or. (t%material /= 1 .and. t%material /= 2) .or. t%nTh < 3) then
+                if (myid == 1) write(*,'(A,A,A,4I6)') ' CALIMA GSD: ', trim(fname(ir)), &
+                    ' must be format >= 3, graphite or silicate, the run''s groups, >= 3 hot-gas temperatures '// &
+                    '(format, material, groups, nTh):', ver, t%material, t%nG, t%nTh
+                call clean_stop
+            end if
+            allocate(t%L0(t%nG), t%L1(t%nG), t%U(t%nU), t%lTs(t%nTs), t%egy(t%nTs,t%nG), t%lTh(t%nTh))
+            call node_alloc_r8_3(t%K, t%nU, t%nTs, t%nG)
+            call node_alloc_r8_3(t%H, t%nU, t%nTs, t%nG)
+            call node_alloc_r8_3(t%hT, 4, t%nTh, t%nU)
+            allocate(t%KgT(t%nG,t%nU), t%HgT(t%nG,t%nU), t%egy_used(t%nG), t%Kbg(t%nU), t%Hbg(t%nU), col(t%nU))
+            if (node_reader()) then
+                read(iu, *) t%L0
+                read(iu, *) t%L1
+                read(iu, *) t%U
+                read(iu, *) t%lTs
+                do g = 1, t%nG
+                    read(iu, *) t%egy(:,g)
+                end do
+                do g = 1, t%nG
+                    do it = 1, t%nTs
+                        read(iu, *) t%K(:,it,g)
+                    end do
+                end do
+                do g = 1, t%nG
+                    do it = 1, t%nTs
+                        read(iu, *) t%H(:,it,g)
+                    end do
+                end do
+                read(iu, *) t%lTh
+                do q = 1, 4
+                    do it = 1, t%nTh
+                        read(iu, *) col
+                        t%hT(q,it,:) = col
+                    end do
+                end do
+                read(iu, *) t%Kbg
+                read(iu, *) t%Hbg
+                read(iu, *) t%Zth
+                close(iu)
+            end if
+            deallocate(col)
+            call node_bcast_r8(t%L0, t%nG)
+            call node_bcast_r8(t%L1, t%nG)
+            call node_bcast_r8(t%U, t%nU)
+            call node_bcast_r8(t%lTs, t%nTs)
+            call node_bcast_r8(t%egy, t%nTs*t%nG)
+            call node_bcast_r8(t%lTh, t%nTh)
+            call node_bcast_r8(t%Kbg, t%nU)
+            call node_bcast_r8(t%Hbg, t%nU)
+            call node_bcast_r8(t%Zth, RTG_NRI)
+            do g = 1, nGroups
+                if (abs(t%L0(g) - groupL0(g)) > 1d-6*max(1d0,groupL0(g)) .or. &
+                    abs(t%L1(g) - groupL1(g)) > 1d-6*max(1d0,groupL1(g))) then
+                    if (myid == 1) write(*,*) 'CALIMA GSD: group ', g, ' edges in ', trim(fname(ir)), &
+                        ' (', t%L0(g), t%L1(g), ') differ from groupL0/L1 (', groupL0(g), groupL1(g), ')'
+                    call clean_stop
+                end if
+            end do
+            t%x0 = asinh(t%U(1)/U_SCALE)
+            t%dx = (asinh(t%U(t%nU)/U_SCALE) - t%x0) / dble(t%nU - 1)
+            t%egy_used = -1d0
+            t%nZ = nint(t%Zmax - t%Zmin) + 1
+            end associate
+        end do
+    end subroutine rtgroups_gsd_read
+
+    real(dp) function rtgroups_gsd_radius(ir)
+        ! the radius [cm] of radius table ir
+        implicit none
+        integer, intent(in) :: ir
+        rtgroups_gsd_radius = rtr(ir)%a
+    end function rtgroups_gsd_radius
+
+    subroutine rtgroups_gsd_bins(nb, ib, r1, nr)
+        ! Bins ib(1:nb) are GSD bins: bin ib(k) over the radius tables rtr(r1(k) .. r1(k) + nr(k) - 1), of one
+        ! material and grid, in increasing radius (the bin's edges first and last). rtg is allocated to ndust if it is
+        ! not; the recombination fit's work arrays are sized for the largest charge range (each bin's top radius).
+        ! Called after rtgroups_gsd_read, before any solve; the solves need rtgroups_gsd_node first.
+        use amr_commons, only: myid
+        use node_shared, only: node_publish
+        implicit none
+        integer, intent(in) :: nb, ib(nb), r1(nb), nr(nb)
+        integer :: k, ii, j, nzmax, nUmax, nal
+        type(RTGroupTable), allocatable :: tmp(:)
+        ! rtg for the bins (gsd_update_test's chains may have more than ndust)
+        nal = max(ndust, maxval(ib(1:nb)))
+        if (.not. allocated(rtg)) then
+            allocate(rtg(1:nal))
+        else if (size(rtg) < nal) then
+            allocate(tmp(1:nal))
+            tmp(1:size(rtg)) = rtg
+            call move_alloc(tmp, rtg)
+        end if
+        do k = 1, nb
+            ii = ib(k)
+            if (nr(k) < 2) then
+                if (myid == 1) write(*,*) 'CALIMA GSD: bin ', ii, ' needs at least 2 radius tables (its edges)'
+                call clean_stop
+            end if
+            do j = r1(k) + 1, r1(k) + nr(k) - 1
+                if (rtr(j)%a <= rtr(j - 1)%a .or. rtr(j)%material /= rtr(r1(k))%material .or. &
+                    rtr(j)%nU /= rtr(r1(k))%nU .or. rtr(j)%nTh /= rtr(r1(k))%nTh .or. &
+                    any(rtr(j)%U /= rtr(r1(k))%U) .or. any(rtr(j)%lTh /= rtr(r1(k))%lTh) .or. &
+                    any(rtr(j)%egy /= rtr(r1(k))%egy)) then
+                    if (myid == 1) write(*,*) 'CALIMA GSD: the radius tables of bin ', ii, &
+                        ' must increase in radius on one material, U grid, hot-gas grid and group shapes'
+                    call clean_stop
+                end if
+            end do
+            associate (t => rtg(ii), s => rtr(r1(k)))
+            t%gsd = .true.
+            t%r1 = r1(k)
+            t%nr = nr(k)
+            t%material = s%material
+            t%nG = s%nG; t%nU = s%nU; t%nTs = s%nTs; t%nTh = s%nTh
+            t%W = s%W; t%x0 = s%x0; t%dx = s%dx
+            t%L0 = s%L0; t%L1 = s%L1; t%U = s%U; t%lTs = s%lTs; t%egy = s%egy; t%lTh = s%lTh
+            t%jpos = t%nU + 1
+            do j = t%nU, 1, -1
+                if (t%U(j) > 0d0) t%jpos = j
+            end do
+            if (allocated(t%KgT)) deallocate(t%KgT, t%HgT, t%mKT, t%mHT)
+            if (allocated(t%Kbg)) deallocate(t%Kbg, t%Hbg, t%mKb, t%mHb)
+            if (allocated(t%edge0)) deallocate(t%edge0, t%edge1)
+            if (allocated(t%egy_used)) deallocate(t%egy_used)
+            if (allocated(t%sv)) deallocate(t%sv, t%ss, t%sh, t%svh, t%ssh, t%lit)
+            allocate(t%KgT(t%nG,t%nU), t%HgT(t%nG,t%nU), t%mKT(t%nG,t%nU), t%mHT(t%nG,t%nU))
+            allocate(t%Kbg(t%nU), t%Hbg(t%nU), t%mKb(t%nU), t%mHb(t%nU), t%edge0(t%nG), t%edge1(t%nG))
+            allocate(t%egy_used(t%nG), t%sv(t%nU), t%ss(t%nU), t%sh(t%nU), t%svh(t%nU), t%ssh(t%nU), t%lit(t%nG))
+            ! the groups a generation leaves unformed enter the sums times 0: finite values
+            t%KgT = 0d0; t%HgT = 0d0; t%mKT = 0d0; t%mHT = 0d0
+            t%Kbg = 0d0; t%Hbg = 0d0; t%mKb = 0d0; t%mHb = 0d0
+            t%svh = 0; t%ssh = 0; t%lit = .true.
+            ! the bin's own blended hot-gas columns (not node-shared: they change per solve)
+            nullify(t%K, t%H, t%delta, t%Ptr, t%fcool, t%Ebar, t%hT)
+            allocate(t%delta(t%nU,3), t%Ptr(t%nU,3), t%fcool(t%nU,3), t%Ebar(t%nU,3))
+            t%egy_used = -1d0
+            t%sv = 0; t%ss = 0; t%sh = 0
+            end associate
+            ! a valid state at the bin's lower edge until the first rtgroups_gsd_node
+            call rtgroups_gsd_node(ii, rtr(r1(k))%a)
+        end do
+        ! the recombination fit's work arrays: the largest charge range of any bin at its top radius (a margin of
+        ! 1 % in radius for an area node at its upper edge)
+        nzmax = 0
+        nUmax = 0
+        do ii = 1, size(rtg)
+            if (rtg(ii)%gsd) then
+                call rtgroups_gsd_node(ii, 1.01d0*rtr(rtg(ii)%r1 + rtg(ii)%nr - 1)%a)
+                nzmax = max(nzmax, rtg(ii)%nZ)
+                call rtgroups_gsd_node(ii, rtr(rtg(ii)%r1)%a)
+            else
+                nzmax = max(nzmax, rtg(ii)%nZ)
+            end if
+            nUmax = max(nUmax, rtg(ii)%nU)
+        end do
+        if (allocated(f_Zn)) then
+            if (size(f_Zn) < nzmax + 2) deallocate(f_Zn, f_lnP, f_lnA, f_v, f_ps)
+        end if
+        if (.not. allocated(f_Zn)) allocate(f_Zn(nzmax + 2), f_lnP(nzmax + 2), f_lnA(nzmax + 2), f_v(nzmax + 2), &
+                                            f_ps(0:nzmax + 2))
+        if (allocated(f_row)) then
+            if (size(f_row) < nUmax) deallocate(f_row)
+        end if
+        if (.not. allocated(f_row)) allocate(f_row(nUmax))
+        ri_hlnm = 0.5d0*log(RI_MASS)
+        call node_publish()   ! the radius tables are filled
+    end subroutine rtgroups_gsd_bins
+
+    subroutine rtgroups_gsd_as_bin(ii, ir)
+        ! Bin ii becomes an ordinary (staging) bin on radius table ir: the table at its own radius, with the start-up
+        ! of init_dust_charging_rtgroups (edges, integer caches, sticking, the background's slopes). For the tests:
+        ! the GSD solve at a* = rtr(ir)%a against the staging solve on the same table, and the cost probe.
+        implicit none
+        integer, intent(in) :: ii, ir
+        type(CellState) :: cell
+        integer :: g, k
+        if (.not. allocated(rtg)) allocate(rtg(1:ndust))
+        rtg(ii) = RTGroupTable()
+        rtg(ii) = rtr(ir)                     ! K, H: the radius table's (pointers)
+        associate (t => rtg(ii))
+        ! the hot-gas tables in this module's layout (U, log T), per rank (the tests only)
+        nullify(t%hT)
+        allocate(t%delta(t%nU,t%nTh), t%Ptr(t%nU,t%nTh), t%fcool(t%nU,t%nTh), t%Ebar(t%nU,t%nTh))
+        do k = 1, t%nTh
+            t%delta(:,k) = rtr(ir)%hT(1,k,:)
+            t%Ptr(:,k) = rtr(ir)%hT(2,k,:)
+            t%fcool(:,k) = rtr(ir)%hT(3,k,:)
+            t%Ebar(:,k) = rtr(ir)%hT(4,k,:)
+        end do
+        if (allocated(t%KgT)) deallocate(t%KgT, t%HgT)
+        allocate(t%KgT(t%nG,t%nU), t%HgT(t%nG,t%nU), t%mKT(t%nG,t%nU), t%mHT(t%nG,t%nU))
+        allocate(t%mKb(t%nU), t%mHb(t%nU), t%edge0(t%nG), t%edge1(t%nG))
+        t%gsd = .false.
+        t%egy_used = -1d0
+        t%stick_pos = 0.5d0*(1d0 - exp(-t%a/1d-7))
+        t%stick_neg = t%stick_pos / (1d0 + exp(20d0 - 468d0*(t%a/1d-7)**3))
+        call pchip_slopes(t%Kbg, t%mKb, t%nU)
+        call pchip_slopes(t%Hbg, t%mHb, t%nU)
+        t%nZ = nint(t%Zmax - t%Zmin) + 1
+        end associate
+        cell%bin = ii
+        do g = 1, rtg(ii)%nG
+            rtg(ii)%edge0(g) = ip_edge(ii, rtg(ii)%L0(g))
+            rtg(ii)%edge1(g) = ip_edge(ii, rtg(ii)%L1(g))
+        end do
+        do k = 1, 4
+            rtg(ii)%edgebg(k) = ip_edge(ii, MATHIS_BREAKS(k))
+        end do
+        allocate(rtg(ii)%iuz(rtg(ii)%nZ), rtg(ii)%wuz(rtg(ii)%nZ))
+        rtg(ii)%jpos = rtg(ii)%nU + 1
+        do k = rtg(ii)%nU, 1, -1
+            if (rtg(ii)%U(k) > 0d0) rtg(ii)%jpos = k
+        end do
+        do k = 1, rtg(ii)%nZ
+            call u_index(cell, (rtg(ii)%Zmin + dble(k - 1))*RTG_E2EVCM/rtg(ii)%a, rtg(ii)%iuz(k), rtg(ii)%wuz(k))
+        end do
+        if (.not. allocated(f_Zn)) then
+            allocate(f_Zn(rtg(ii)%nZ + 2), f_lnP(rtg(ii)%nZ + 2), f_lnA(rtg(ii)%nZ + 2), f_v(rtg(ii)%nZ + 2), &
+                     f_ps(0:rtg(ii)%nZ + 2))
+        else if (size(f_Zn) < rtg(ii)%nZ + 2) then
+            deallocate(f_Zn, f_lnP, f_lnA, f_v, f_ps)
+            allocate(f_Zn(rtg(ii)%nZ + 2), f_lnP(rtg(ii)%nZ + 2), f_lnA(rtg(ii)%nZ + 2), f_v(rtg(ii)%nZ + 2), &
+                     f_ps(0:rtg(ii)%nZ + 2))
+        end if
+        if (.not. allocated(f_row)) allocate(f_row(rtg(ii)%nU))
+        ri_hlnm = 0.5d0*log(RI_MASS)
+    end subroutine rtgroups_gsd_as_bin
+
+    subroutine rtgroups_gsd_node(ii, astar)
+        ! GSD bin ii at its area node astar [cm] (inside the bin; at most round-off outside its edges): the bracket
+        ! and blend weights, and the analytic parts at astar. Its kernels are formed anew in the next solve; Zth
+        ! where a solve wants alpha (gsd_zth), the edges where the recombination fit wants them (gsd_edges).
+        implicit none
+        integer, intent(in) :: ii
+        real(dp), intent(in) :: astar
+        integer :: j, n
+        real(dp) :: a0, a1, a, uait, hmax
+        associate (t => rtg(ii))
+        ! the bracket: numpy clip(searchsorted(radii, a*, 'right') - 1, 0, n - 2)
+        n = 0
+        do j = t%r1, t%r1 + t%nr - 1
+            if (rtr(j)%a <= astar) n = n + 1
+        end do
+        t%jr = t%r1 + min(max(n - 1, 0), t%nr - 2)
+        a0 = rtr(t%jr)%a
+        a1 = rtr(t%jr + 1)%a
+        a = astar
+        if (a1 == a0) then
+            t%wl = 0d0
+        else
+            t%wl = log(a/a0) / log(a1/a0)
+        end if
+        t%cl = a*a*(1d0 - t%wl)/(a0*a0)
+        t%ch = a*a*t%wl/(a1*a1)
+        t%a = a
+        ! Zmin, Zmax (rt_group_charging._charge_bounds; WD01 eqs. 23-24, 22)
+        if (t%material == 1) then
+            uait = 3.9d0 + 1.2d7*a + 2.0d-8/max(a, RTG_TINY)
+        else
+            uait = 2.5d0 + 7.0d6*a + 8.0d-8/max(a, RTG_TINY)
+        end if
+        t%Zmin = dble(floor(-uait/14.4d0*1.0d8*a, kind=8)) + 1d0
+        hmax = maxval(t%L1)
+        t%Zmax = dble(floor(((hmax - t%W)/14.4d0*1.0d8*a + 0.5d0 - 3.0d-9/a)/(1d0 + 3.0d-9/a), kind=8))
+        t%Zmax = min(t%Zmax, dble(floor(t%U(t%nU)*a/RTG_E2EVCM, kind=8)))
+        t%Zmin = max(t%Zmin, dble(ceiling(t%U(1)*a/RTG_E2EVCM, kind=8)))
+        t%nZ = nint(t%Zmax - t%Zmin) + 1
+        t%iZmin = nint(t%Zmin)
+        t%stick_pos = 0.5d0*(1d0 - exp(-a/1d-7))
+        t%stick_neg = t%stick_pos / (1d0 + exp(20d0 - 468d0*(a/1d-7)**3))
+        t%zth_ok = .false.
+        t%edges_ok = .false.
+        end associate
+    end subroutine rtgroups_gsd_node
+
+    subroutine gsd_zth(ii)
+        ! GSD bin ii's case-A recombination thresholds at its a* (Zmin - 1 where none)
+        implicit none
+        integer, intent(in) :: ii
+        integer :: j
+        real(dp) :: z
+        logical :: found
+        do j = 1, RTG_NRI
+            call gsd_last_ip(ii, RI_IP(j), z, found)
+            rtg(ii)%Zth(j) = merge(z, rtg(ii)%Zmin - 1d0, found)
+        end do
+        rtg(ii)%zth_ok = .true.
+    end subroutine gsd_zth
+
+    subroutine gsd_edges(ii)
+        ! GSD bin ii's charges where IP(a*, Z) crosses the group edges and the Mathis breaks (strictly inside
+        ! (Zmin, Zmax), else NONE)
+        implicit none
+        integer, intent(in) :: ii
+        integer :: g, k
+        do g = 1, rtg(ii)%nG
+            rtg(ii)%edge0(g) = gsd_edge(ii, rtg(ii)%L0(g))
+            rtg(ii)%edge1(g) = gsd_edge(ii, rtg(ii)%L1(g))
+        end do
+        do k = 1, 4
+            rtg(ii)%edgebg(k) = gsd_edge(ii, MATHIS_BREAKS(k))
+        end do
+        rtg(ii)%edges_ok = .true.
+    end subroutine gsd_edges
+
+    subroutine gsd_last_ip(ii, E, z, found)
+        ! the largest integer z in [Zmin, Zmax] of bin ii with IP(a, z) <= E [eV] (pyCALIMA
+        ! last_charge_with_ip_below), found false if there is none. IP is linear in Z on either side of Z = 0
+        ! (grain_ip): z from its inversion on the side of E, then moved on the integers until IP(z) <= E < IP(z + 1)
+        ! (one or two IP evaluations); a bisection if that takes more than 8 steps.
+        implicit none
+        integer, intent(in) :: ii
+        real(dp), intent(in) :: E
+        real(dp), intent(out) :: z
+        logical, intent(out) :: found
+        integer(kind=8) :: lo, hi, k, mid
+        integer :: it
+        real(dp) :: a, c1, b, x
+        a = rtg(ii)%a
+        lo = nint(rtg(ii)%Zmin, kind=8)
+        hi = nint(rtg(ii)%Zmax, kind=8)
+        found = .false.
+        z = 0d0
+        if (grain_ip(ii, dble(lo)) > E) return
+        found = .true.
+        if (grain_ip(ii, dble(hi)) <= E) then
+            z = dble(hi)
+            return
+        end if
+        ! ip(lo) <= E < ip(hi): the answer is in [lo, hi - 1]
+        c1 = RTG_ESTATC**2/a/RTG_EV2ERG
+        if (grain_ip(ii, 0d0) <= E) then
+            b = 0.3d-8/a
+            x = ((E - rtg(ii)%W)/c1 - 0.5d0 - 2d0*b)/(1d0 + b)
+        else if (rtg(ii)%material == 1) then
+            x = (E - GRAPHITE_WF)/c1 - 0.5d0 + 4d-8/(a + 7d-8)
+        else
+            x = (E - SILICATE_WF + SILICATE_GAP)/c1 - 0.5d0
+        end if
+        k = min(max(floor(x, kind=8), lo), hi - 1)
+        do it = 1, 8
+            if (grain_ip(ii, dble(k)) > E) then
+                k = k - 1
+            else if (grain_ip(ii, dble(k + 1)) <= E) then
+                k = k + 1
+            else
+                z = dble(k)
+                return
+            end if
+        end do
+        do while (hi - lo > 1)                      ! ip(lo) <= E < ip(hi)
+            mid = (lo + hi)/2
+            if (grain_ip(ii, dble(mid)) <= E) then
+                lo = mid
+            else
+                hi = mid
+            end if
+        end do
+        z = dble(lo)
+    end subroutine gsd_last_ip
+
+    real(dp) function gsd_edge(ii, E)
+        ! the edge charge of energy E of bin ii (ip_edge): gsd_last_ip's charge if strictly inside (Zmin, Zmax),
+        ! else NONE
+        implicit none
+        integer, intent(in) :: ii
+        real(dp), intent(in) :: E
+        real(dp) :: z
+        logical :: found
+        gsd_edge = NONE
+        call gsd_last_ip(ii, E, z, found)
+        if (found .and. z > rtg(ii)%Zmin .and. z < rtg(ii)%Zmax) gsd_edge = z
+    end function gsd_edge
+
+    subroutine rtgroups_gsd_info(ii, nq, q)
+        ! GSD bin ii's node set-up (L2 op 16): q(1:nq) = the bracket's lower table within the bin (0-based), w,
+        ! cl, ch, W, Zmin, Zmax, the sticking (Z > 0, Z <= 0), Zth(1:RTG_NRI), edge0(1:nG), edge1(1:nG),
+        ! edgebg(1:4); nq = 9 + RTG_NRI + 2 nG + 4
+        implicit none
+        integer, intent(in) :: ii
+        integer, intent(out) :: nq
+        real(dp), intent(out) :: q(:)
+        integer :: nG
+        if (.not. rtg(ii)%zth_ok) call gsd_zth(ii)
+        if (.not. rtg(ii)%edges_ok) call gsd_edges(ii)
+        nG = rtg(ii)%nG
+        nq = 9 + RTG_NRI + 2*nG + 4
+        q(1:9) = (/dble(rtg(ii)%jr - rtg(ii)%r1), rtg(ii)%wl, rtg(ii)%cl, rtg(ii)%ch, rtg(ii)%W, rtg(ii)%Zmin, &
+                   rtg(ii)%Zmax, rtg(ii)%stick_pos, rtg(ii)%stick_neg/)
+        q(10:9 + RTG_NRI) = rtg(ii)%Zth
+        q(10 + RTG_NRI:9 + RTG_NRI + nG) = rtg(ii)%edge0
+        q(10 + RTG_NRI + nG:9 + RTG_NRI + 2*nG) = rtg(ii)%edge1
+        q(10 + RTG_NRI + 2*nG:nq) = rtg(ii)%edgebg
+    end subroutine rtgroups_gsd_info
+
+    subroutine gsd_collapse(ii, egy)
+        ! GSD bin ii at the group mean energies egy: each of its radius tables collapsed to K_g(U), H_g(U) as
+        ! rtgroups_set_group_energies does (no slopes: those of the blend are formed per node)
+        implicit none
+        integer, intent(in) :: ii
+        real(dp), intent(in) :: egy(:)
+        integer :: ir, g, k, j, n
+        real(dp) :: eg, w
+        do ir = rtg(ii)%r1, rtg(ii)%r1 + rtg(ii)%nr - 1
+            if (all(rtr(ir)%egy_used == egy(1:rtr(ir)%nG))) cycle
+            associate (t => rtr(ir))
+            n = t%nTs
+            do g = 1, t%nG
+                eg = min(max(egy(g), t%egy(1,g)), t%egy(n,g))
+                k = n + 1
+                do j = 1, n
+                    if (t%egy(j,g) >= eg) then
+                        k = j
+                        exit
+                    end if
+                end do
+                j = max(1, min(n - 1, k - 1))
+                if (t%egy(j+1,g) == t%egy(j,g)) then
+                    w = 0d0
+                else
+                    w = (eg - t%egy(j,g)) / (t%egy(j+1,g) - t%egy(j,g))
+                end if
+                t%KgT(g,:) = (1d0 - w)*t%K(:,j,g) + w*t%K(:,j+1,g)
+                t%HgT(g,:) = (1d0 - w)*t%H(:,j,g) + w*t%H(:,j+1,g)
+            end do
+            t%egy_used = egy(1:t%nG)
+            end associate
+        end do
+        rtg(ii)%egy_used = egy(1:rtg(ii)%nG)
+        rtg(ii)%sv = 0
+        rtg(ii)%ss = 0
+        rtg(ii)%svh = 0
+        rtg(ii)%ssh = 0
+    end subroutine gsd_collapse
+
+    subroutine gsd_generation(ii, T, c_red, Np, G0_bg)
+        ! a new solve of GSD bin ii (set_cell): its nodes are formed anew, for the groups with photons c_red N_g > 0
+        ! and the background if G0_bg > 0 only (the others' kernels enter every sum times 0), its hot-gas columns from
+        ! log T index khb (hot_index's at T, at most nTh - 2)
+        implicit none
+        integer, intent(in) :: ii
+        real(dp), intent(in) :: T, c_red, Np(:), G0_bg
+        integer :: n, kh, g
+        real(dp) :: y, dl, fT
+        gsd_gen = gsd_gen + 1
+        rtg(ii)%gen = gsd_gen
+        do g = 1, rtg(ii)%nG
+            rtg(ii)%lit(g) = c_red*Np(g) /= 0d0
+        end do
+        rtg(ii)%bglit = G0_bg /= 0d0
+        n = rtg(ii)%nTh
+        y = min(max(log10(T), rtg(ii)%lTh(1)), rtg(ii)%lTh(n))
+        dl = (rtg(ii)%lTh(n) - rtg(ii)%lTh(1)) / dble(n - 1)
+        fT = (y - rtg(ii)%lTh(1)) / dl
+        kh = min(int(fT), n - 2) + 1
+        rtg(ii)%khb = min(kh, n - 2)
+    end subroutine gsd_generation
+
+    subroutine gsd_hot_column(ii, kh)
+        ! hot_index's log T index kh of GSD bin ii as the column of its blended hot-gas tables (1 or 2: the solve's
+        ! T and T(1 + dlnT) of its generation)
+        implicit none
+        integer, intent(in) :: ii
+        integer, intent(inout) :: kh
+        kh = kh - rtg(ii)%khb + 1
+        if (kh < 1 .or. kh > 2) then
+            write(*,*) 'CALIMA GSD: a hot-gas column outside the solve''s (bin, column)', ii, kh
+            call clean_stop
+        end if
+    end subroutine gsd_hot_column
+
+    subroutine gsd_fill(ii, i)
+        ! GSD bin ii's blended photoemission kernels at the nodes the PCHIP between U nodes i and i + 1 reads (values
+        ! i - 1 .. i + 2, slopes i, i + 1) and its hot-gas tables at i, i + 1, where this generation has not formed
+        ! them; the heating kernels: gsd_fill_heat
+        implicit none
+        integer, intent(in) :: ii, i
+        integer :: j
+        do j = max(1, i - 1), min(rtg(ii)%nU, i + 2)
+            if (rtg(ii)%sv(j) /= rtg(ii)%gen) call gsd_values(ii, j, .false.)
+        end do
+        do j = i, i + 1
+            if (rtg(ii)%ss(j) /= rtg(ii)%gen) call gsd_slopes(ii, j, .false.)
+            if (rtg(ii)%sh(j) /= rtg(ii)%gen) call gsd_hot(ii, j)
+        end do
+    end subroutine gsd_fill
+
+    subroutine gsd_fill_heat(ii, i)
+        ! as gsd_fill, the heating kernels (kernels, where a heating is asked)
+        implicit none
+        integer, intent(in) :: ii, i
+        integer :: j
+        do j = max(1, i - 1), min(rtg(ii)%nU, i + 2)
+            if (rtg(ii)%svh(j) /= rtg(ii)%gen) call gsd_values(ii, j, .true.)
+        end do
+        do j = i, i + 1
+            if (rtg(ii)%ssh(j) /= rtg(ii)%gen) call gsd_slopes(ii, j, .true.)
+        end do
+    end subroutine gsd_fill_heat
+
+    subroutine gsd_fill_hot(ii, j0, j1)
+        ! GSD bin ii's hot-gas tables at the nodes j0 .. j1 (break_charges reads the columns there)
+        implicit none
+        integer, intent(in) :: ii, j0, j1
+        integer :: j
+        do j = j0, j1
+            if (rtg(ii)%sh(j) /= rtg(ii)%gen) call gsd_hot(ii, j)
+        end do
+    end subroutine gsd_fill_hot
+
+    subroutine gsd_values(ii, j, heat)
+        ! the blended photoemission (heat: heating) kernels of GSD bin ii at U node j, per unit area at fixed
+        ! potential, of the lit groups and (if lit) the background
+        implicit none
+        integer, intent(in) :: ii, j
+        logical, intent(in) :: heat
+        integer :: g
+        associate (t => rtg(ii), lo => rtr(rtg(ii)%jr), hi => rtr(rtg(ii)%jr + 1))
+        if (heat) then
+            do g = 1, t%nG
+                if (t%lit(g)) t%HgT(g,j) = t%cl*lo%HgT(g,j) + t%ch*hi%HgT(g,j)
+            end do
+            if (t%bglit) t%Hbg(j) = t%cl*lo%Hbg(j) + t%ch*hi%Hbg(j)
+            t%svh(j) = t%gen
+        else
+            do g = 1, t%nG
+                if (t%lit(g)) t%KgT(g,j) = t%cl*lo%KgT(g,j) + t%ch*hi%KgT(g,j)
+            end do
+            if (t%bglit) t%Kbg(j) = t%cl*lo%Kbg(j) + t%ch*hi%Kbg(j)
+            t%sv(j) = t%gen
+        end if
+        end associate
+    end subroutine gsd_values
+
+    subroutine gsd_slopes(ii, j, heat)
+        ! the PCHIP slopes of GSD bin ii's blended photoemission (heat: heating) kernels at U node j (pchip_slopes:
+        ! Fritsch-Carlson on the unit-spaced node index, one-sided at the ends), from the blended values at j - 1 ..
+        ! j + 1, of the lit groups and background
+        implicit none
+        integer, intent(in) :: ii, j
+        logical, intent(in) :: heat
+        integer :: g, jm, jp
+        associate (t => rtg(ii))
+        if (j == 1 .or. j == t%nU) then
+            jm = merge(1, t%nU - 1, j == 1)
+            jp = jm + 1
+            if (heat) then
+                do g = 1, t%nG
+                    if (t%lit(g)) t%mHT(g,j) = t%HgT(g,jp) - t%HgT(g,jm)
+                end do
+                if (t%bglit) t%mHb(j) = t%Hbg(jp) - t%Hbg(jm)
+            else
+                do g = 1, t%nG
+                    if (t%lit(g)) t%mKT(g,j) = t%KgT(g,jp) - t%KgT(g,jm)
+                end do
+                if (t%bglit) t%mKb(j) = t%Kbg(jp) - t%Kbg(jm)
+            end if
+        else if (heat) then
+            do g = 1, t%nG
+                if (t%lit(g)) t%mHT(g,j) = fc3(t%HgT(g,j-1), t%HgT(g,j), t%HgT(g,j+1))
+            end do
+            if (t%bglit) t%mHb(j) = fc3(t%Hbg(j-1), t%Hbg(j), t%Hbg(j+1))
+        else
+            do g = 1, t%nG
+                if (t%lit(g)) t%mKT(g,j) = fc3(t%KgT(g,j-1), t%KgT(g,j), t%KgT(g,j+1))
+            end do
+            if (t%bglit) t%mKb(j) = fc3(t%Kbg(j-1), t%Kbg(j), t%Kbg(j+1))
+        end if
+        if (heat) then
+            t%ssh(j) = t%gen
+        else
+            t%ss(j) = t%gen
+        end if
+        end associate
+    contains
+        pure real(dp) function fc3(ym, y0, yp)
+            real(dp), intent(in) :: ym, y0, yp
+            real(dp) :: d0, d1
+            d0 = y0 - ym
+            d1 = yp - y0
+            if (d0*d1 > 0d0) then
+                fc3 = 2d0*d0*d1/(d0 + d1)
+            else
+                fc3 = 0d0
+            end if
+        end function fc3
+    end subroutine gsd_slopes
+
+    subroutine gsd_hot(ii, j)
+        ! the blended hot-gas tables of GSD bin ii at U node j, at the log T columns khb .. khb + 2
+        implicit none
+        integer, intent(in) :: ii, j
+        integer :: c, kt
+        real(dp) :: w0, w1
+        associate (t => rtg(ii), lo => rtr(rtg(ii)%jr), hi => rtr(rtg(ii)%jr + 1))
+        w1 = t%wl
+        w0 = 1d0 - w1
+        do c = 1, 3
+            kt = t%khb + c - 1
+            t%delta(j,c) = w0*lo%hT(1,kt,j) + w1*hi%hT(1,kt,j)
+            t%Ptr(j,c) = w0*lo%hT(2,kt,j) + w1*hi%hT(2,kt,j)
+            t%fcool(j,c) = w0*lo%hT(3,kt,j) + w1*hi%hT(3,kt,j)
+            t%Ebar(j,c) = w0*lo%hT(4,kt,j) + w1*hi%hT(4,kt,j)
+        end do
+        t%sh(j) = t%gen
+        end associate
+    end subroutine gsd_hot
+
+    subroutine gsd_wide_gh3(cell, Zmean, Zsigma, gam, lam)
+        ! gsd_charge_gh3 (the NGSD=1 default): Gamma and Lambda of a wide P(Z) as the 3-point Gauss-Hermite average over
+        ! the Gaussian of its <Z> and sigma, weights (1, 4, 1)/6 at <Z> + sigma 3^1/2 (-1, 0, 1), in place of the rates
+        ! at <Z> alone (WDB06rt's wide closure, 5-8 % low for 10-200 nm grains in cold gas: CALIMA_GSD_dev
+        ! studies/charging_nort_20261130, F18). gam, lam: in, the closure's rates at <Z> (the central node); out, the
+        ! average. The outer nodes, within the bin's Zmin..Zmax, take the rates linear between the integer charges
+        ! around them (P(Z) lives on the integers; the kernels' continuation between them is not monotone). The mirror:
+        ! pyCALIMA gsd.charging.wide_gh3. The solve's d/d ln T (the served T(1 +- 1e-5) calls) stay those of the
+        ! rates at <Z> (labelled).
+        implicit none
+        type(CellState), intent(in) :: cell
+        real(dp), intent(in) :: Zmean, Zsigma
+        real(dp), intent(inout) :: gam, lam
+        real(dp), parameter :: GH_X = 1.7320508075688772d0
+        real(dp), parameter :: GH_W(3) = (/1d0/6d0, 4d0/6d0, 1d0/6d0/)
+        real(dp) :: z, z0, f, g0, g1, l0, l1, gk(2), lk(2)
+        integer :: k
+        do k = 1, 2
+            z = min(max(Zmean + Zsigma*merge(-GH_X, GH_X, k == 1), rtg(cell%bin)%Zmin), rtg(cell%bin)%Zmax)
+            z0 = min(dble(floor(z)), rtg(cell%bin)%Zmax - 1d0)
+            f = z - z0
+            call heating_cooling(cell, z0, g0, l0)
+            call heating_cooling(cell, z0 + 1d0, g1, l1)
+            gk(k) = (1d0 - f)*g0 + f*g1
+            lk(k) = (1d0 - f)*l0 + f*l1
+        end do
+        gam = GH_W(1)*gk(1) + GH_W(2)*gam + GH_W(3)*gk(2)
+        lam = GH_W(1)*lk(1) + GH_W(2)*lam + GH_W(3)*lk(2)
+    end subroutine gsd_wide_gh3
+
+#ifdef RTZ
+    real(dp) function rtgroups_gsd_neff(nElement, xelem_ions) result(n_eff)
+        ! NGSD=1: the singly charged ions of the charge solve as one effective H+, n_eff = sum over every element RTZ
+        ! tracks with a z = 1 stage of n_i (m_H+/m_i)^1/2 (H+, He+, C+, ...). Their capture currents differ only by
+        ! the thermal speed, so this is exact (CALIMA_GSD_dev studies/charging_nort_20261130, follow-up 2); the solve
+        ! then takes He+ at 0 and He++ as it is. The ion masses: the solve's M_HION and M_HEION, the others RTZ's
+        ! atomic masses. The mirror: pyCALIMA gsd.charging.effective_ions.
+        use rtz_module, only: elements
+        implicit none
+        real(dp), intent(in) :: nElement(:), xelem_ions(:,:)
+        integer :: iel
+        real(dp) :: m
+        n_eff = 0d0
+        do iel = 1, size(nElement)
+            if (elements(iel)%n_ions < 2) cycle
+            m = elements(iel)%atomic_mass_g
+            if (iel == 1) m = M_HION
+            if (iel == 2) m = M_HEION
+            n_eff = n_eff + nElement(iel)*xelem_ions(iel,2)*sqrt(M_HION/m)
+        end do
+    end function rtgroups_gsd_neff
+
+    subroutine rtgroups_gsd_ions(nElement, xelem_ions, n_z1, m_z1)
+        ! the z = 1 ion densities [cm^-3] and masses [g] that rtgroups_gsd_neff sums, per element (0 where RTZ has no
+        ! z = 1 stage): the single-cell replay's trace
+        use rtz_module, only: elements
+        implicit none
+        real(dp), intent(in) :: nElement(:), xelem_ions(:,:)
+        real(dp), intent(out) :: n_z1(:), m_z1(:)
+        integer :: iel
+        n_z1 = 0d0
+        m_z1 = 0d0
+        do iel = 1, size(nElement)
+            if (elements(iel)%n_ions < 2) cycle
+            m_z1(iel) = elements(iel)%atomic_mass_g
+            if (iel == 1) m_z1(iel) = M_HION
+            if (iel == 2) m_z1(iel) = M_HEION
+            n_z1(iel) = nElement(iel)*xelem_ions(iel,2)
+        end do
+    end subroutine rtgroups_gsd_ions
+#endif
+#endif
 
 end module dust_charging

@@ -1,0 +1,269 @@
+!################################################################
+! dust_gsd_charging: the GSD chains' grain charge at the area nodes (NGSD=1; RAMSES process 5).
+!
+! Each grain bin of a chain is charged once per RTZ substep, at its area node a* = int a^3 dN / int a^2 dN, the
+! closure's pieces' radius moments; a rate per grain that scales with the grain's area, summed over the bin, is then
+! w times its value at a*, w = int a^2 dN / a*^2 (exact for rates proportional to a^2 and to a^3; the one-point Gauss
+! rule of the measure a^2 dN). The charge at a* is dust_charging's WDB06rt solve (or LG5) on the chain's radius
+! tables blended at a* (dust_charging's GSD section).
+!
+! The radius tables (gsd_tables_dir; pyCALIMA gsd.export_ramses): gsd_charging_Chain_NN_Rjj.dat, j = 00, 01, ...,
+! for chain NN in the run's order (dust_gsd_update), WDB06rt tables of the chain's radii in increasing order, the
+! bins' edges among them (neighbouring bins share theirs). gsd_charge_init reads every chain's and checks them: the
+! first and last radius the chain's edges, each bin edge a radius (1e-7: the bins' masses carry constants.f90's
+! 8-digit pi, the tables pyCALIMA's), at least two radii per bin; the
+! chain's material (the tables' code, 1 graphite or 2 silicate) one for all its radii.
+!
+! Mirror: pyCALIMA gsd.closures.area_node (a*, w), gsd.charging.AreaNodeCharging (the tables, the blend at a*).
+! Empty at NGSD=0. gsd_update_test's operations 15-16 (gsd_charge_test_op, through dust_gsd_update's gsd_test_op):
+!   15                                 -> per bin: a*, w, the area pi w a*^2
+!   16 nfile; nfile lines, one radius table each; the radii per bin (nb)   -> per bin: dust_charging's node set-up at
+!                                         a* (rtgroups_gsd_info: the bracket, w_ln, cl, ch, W, Zmin, Zmax, the
+!                                         sticking, Zth, the edges); the tables' first bin is the case's first bin
+!   17 nset; per set a line T n_e n(H+) n(He+) n(He++) c_red G0_bg, a line N_g(1:8), a line egy(1:8)
+!                                      -> per set and bin (after an op 16 of the case's chain), the charge at a*,
+!                                         cold (no guess), d ln T 0, no alpha, the Coulomb factors: LG5 (its own,
+!                                         or the full solve on bins of fewer than 5 charges) and the full WDB06rt
+!                                         solve: <Z>, sigma, Gamma, Lambda + auto, Z*, discrete, D(-1, 1, 2, 3)
+!                                         as the solve gives them (LG5's or cratio), the D flag (1: absolute)
+!################################################################
+module dust_gsd_charging
+#if NGSD > 0
+    use amr_parameters, only: dp
+    use hydro_parameters, only: ndust
+    use dust_gsd_pieces, only: gsd_chain_t, gsd_pieces_t, GSD_KP, GSD_NBMAX, gsd_pieces, gsd_ip, gsd_cbrt
+    implicit none
+    private
+
+    integer, parameter :: GSD_NRMAX = 4096              ! radius tables of all the chains
+    real(dp), parameter :: GSD_EDGE_TOL = 1d-7          ! a bin edge against its radius table
+
+    ! every chain's radius tables in dust_charging's rtr: chain ic's are rtr(tab1(ic) .. tab1(ic) + ntab(ic) - 1)
+    integer, dimension(1:max(ndust,1)) :: tab1 = 0, ntab = 0
+
+    public :: gsd_charge_init, gsd_area_nodes, gsd_charge_test_op
+
+contains
+
+    !------------------------------------------------------------
+    ! The radius tables of every chain (rt_init, in place of init_dust_charging_rtgroups with NGSD=1): read into
+    ! dust_charging, and the chains' dust bins made GSD bins over the radii inside them. Stops on a missing table or
+    ! one that does not fit its chain.
+    !------------------------------------------------------------
+    subroutine gsd_charge_init(myid, groupL0, groupL1, nGroups)
+        use dust_commons, only: gsd_tables_dir
+        use dust_gsd_update, only: gsd_nchain, gsd_chain_of
+        use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_radius
+        integer, intent(in) :: myid, nGroups
+        real(dp), intent(in) :: groupL0(nGroups), groupL1(nGroups)
+        character(len=512), allocatable :: files(:)
+        character(len=512) :: fname
+        integer :: ic, j, n, i, d1, nb, k, ir
+        integer, dimension(1:max(ndust,1)) :: ib, r1, nr
+        type(gsd_chain_t) :: ch
+        real(dp) :: a
+        logical :: ex
+        real(dp), allocatable :: rad(:)
+
+        allocate(files(GSD_NRMAX))
+        n = 0
+        do ic = 1, gsd_nchain
+            tab1(ic) = n + 1
+            ntab(ic) = 0
+            do j = 0, 99
+                write(fname, '(A,A,I2.2,A,I2.2,A)') trim(gsd_tables_dir), 'gsd_charging_Chain_', ic, '_R', j, '.dat'
+                inquire(file=trim(fname), exist=ex)
+                if (.not. ex) exit
+                if (n >= GSD_NRMAX) then
+                    if (myid == 1) write(*,*) 'CALIMA GSD: more than ', GSD_NRMAX, ' radius tables'
+                    call clean_stop()
+                end if
+                n = n + 1
+                files(n) = fname
+                ntab(ic) = ntab(ic) + 1
+            end do
+            if (ntab(ic) < 2) then
+                if (myid == 1) write(*,'(A,I3,A,A)') ' CALIMA GSD: chain', ic, ' has fewer than 2 radius tables '// &
+                    & 'gsd_charging_Chain_NN_Rjj.dat in ', trim(gsd_tables_dir)
+                call clean_stop()
+            end if
+        end do
+        call rtgroups_gsd_read(n, files(1:n), groupL0, groupL1, nGroups)
+        ! each bin: the radii from its lower edge to its upper one
+        k = 0
+        do ic = 1, gsd_nchain
+            call gsd_chain_of(ic, ch, d1)
+            nb = ch%nb
+            allocate(rad(ntab(ic)))
+            do j = 1, ntab(ic)
+                rad(j) = rtgroups_gsd_radius(tab1(ic) + j - 1)
+            end do
+            ir = 1
+            do i = 1, nb
+                if (abs(rad(ir)/ch%a_e(i-1) - 1d0) > GSD_EDGE_TOL) call misfit(ic, i, ch%a_e(i-1))
+                n = 1
+                do while (ir + n <= ntab(ic))
+                    if (rad(ir + n) > ch%a_e(i)*(1d0 + GSD_EDGE_TOL)) exit
+                    n = n + 1
+                end do
+                a = rad(ir + n - 1)
+                if (n < 2 .or. abs(a/ch%a_e(i) - 1d0) > GSD_EDGE_TOL) call misfit(ic, i, ch%a_e(i))
+                k = k + 1
+                ib(k) = d1 + i - 1
+                r1(k) = tab1(ic) + ir - 1
+                nr(k) = n
+                ir = ir + n - 1                 ! the upper edge is the next bin's lower one
+            end do
+            if (ir /= ntab(ic)) call misfit(ic, nb, ch%a_e(nb))
+            deallocate(rad)
+        end do
+        call rtgroups_gsd_bins(k, ib(1:k), r1(1:k), nr(1:k))
+        if (myid == 1) then
+            write(*,'(A,I3,A)') ' CALIMA GSD: area-node charging (WDB06rt on blended radius tables) of', k, ' bins'
+            j = 0
+            do ic = 1, gsd_nchain
+                call gsd_chain_of(ic, ch, d1)
+                write(*,'(A,I3,A,I4,A,*(I3))') '   chain', ic, ':', ntab(ic), ' radius tables; radii per bin', &
+                    & nr(j + 1:j + ch%nb)
+                j = j + ch%nb
+            end do
+        end if
+    contains
+        subroutine misfit(jc, ibin, edge)
+            integer, intent(in) :: jc, ibin
+            real(dp), intent(in) :: edge
+            if (myid == 1) write(*,'(A,I3,A,I3,A,ES22.14,A)') ' CALIMA GSD: the radius tables of chain', jc, &
+                & ' do not fit bin', ibin, ' (edge', edge, ' cm): each bin edge must be a radius, >= 2 per bin'
+            call clean_stop()
+        end subroutine misfit
+    end subroutine gsd_charge_init
+
+    !------------------------------------------------------------
+    ! The area nodes of a chain's bins: a*(i) = int a^3 dN / int a^2 dN [cm] from the closure's pieces, and the
+    ! weights w(i) = int a^2 dN / a*^2 [cm^-3]; an empty bin (N = 0, or no area) gets the bin's centre (the radius of
+    ! its geometric mean mass) and w = 0 (pyCALIMA closures.area_node). P: the pieces of (N, M) (gsd_pieces).
+    !------------------------------------------------------------
+    subroutine gsd_area_nodes(ch, N, P, astar, w)
+        type(gsd_chain_t), intent(in) :: ch
+        real(dp), dimension(:), intent(in) :: N
+        type(gsd_pieces_t), intent(in) :: P
+        real(dp), dimension(:), intent(out) :: astar, w
+        integer :: i, k
+        real(dp) :: b2, b3, a2, a3, aL
+        do i = 1, ch%nb
+            b2 = 0d0
+            b3 = 0d0
+            do k = 1, GSD_KP
+                if (P%n(k,i) == 0d0) cycle
+                if (P%sp(k,i)) then
+                    b2 = b2 + P%n(k,i) * P%u1(k,i)**2
+                    b3 = b3 + P%n(k,i) * P%u1(k,i)**3
+                else
+                    b2 = b2 + P%A(k,i) * gsd_ip(P%lam(k,i) + 2d0, P%u1(k,i), P%u2(k,i))
+                    b3 = b3 + P%A(k,i) * gsd_ip(P%lam(k,i) + 3d0, P%u1(k,i), P%u2(k,i))
+                end if
+            end do
+            aL = ch%a_e(i-1)
+            a2 = b2 * aL**2
+            a3 = b3 * aL**3
+            if (N(i) > 0d0 .and. a2 > 0d0) then
+                astar(i) = a3 / a2
+                w(i) = a2 / astar(i)**2
+            else
+                astar(i) = gsd_cbrt(sqrt(ch%m_e(i-1) * ch%m_e(i)) / ch%mfac)
+                w(i) = 0d0
+            end if
+        end do
+    end subroutine gsd_area_nodes
+
+    !------------------------------------------------------------
+    ! gsd_update_test's operations 15 and 16 (module header) on the case's chain ch and state (N, M)
+    !------------------------------------------------------------
+    subroutine gsd_charge_test_op(op, u_in, u_out, ch, N, M)
+        use dust_commons, only: gsd_tables_dir
+        use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, &
+            & rtgroups_solve_lg, rtgroups_solve_bin, rtgroups_lg_fits, RTGState, RTGResult, RTG_ALPHA_NONE, ISRF_ND
+        use amr_commons, only: myid
+        integer, intent(in) :: op, u_in, u_out
+        type(gsd_chain_t), intent(in) :: ch
+        real(dp), dimension(:), intent(inout) :: N, M
+        type(gsd_pieces_t) :: P
+        real(dp), dimension(1:GSD_NBMAX) :: astar, w
+        real(dp) :: q(128), pi
+        integer :: nfile, i, j, nq, nb, nset, iset
+        integer, dimension(1:GSD_NBMAX) :: nrad, ib, r1
+        character(len=512), allocatable :: files(:)
+        real(dp) :: cin(7), Ng(8), egy(8), Dcl(ISRF_ND), fl
+        type(RTGState) :: st
+        type(RTGResult) :: rr
+        logical :: dgs, da
+        nb = ch%nb
+        pi = acos(-1d0)
+        call gsd_pieces(ch, N(1:nb), M(1:nb), P)
+        call gsd_area_nodes(ch, N(1:nb), P, astar, w)
+        select case (op)
+        case (15)
+            read(u_in,*)
+            write(u_out,'(A,I3)') 'op', op
+            write(u_out,'(*(ES26.17E3))') astar(1:nb), w(1:nb), (pi * w(i) * astar(i)**2, i = 1, nb)
+        case (16)
+            read(u_in,*) i, nfile
+            allocate(files(nfile))
+            do j = 1, nfile
+                read(u_in,'(A)') files(j)
+                files(j) = trim(gsd_tables_dir)//adjustl(files(j))
+            end do
+            read(u_in,*) nrad(1:nb)
+            call rtgroups_gsd_read(nfile, files, (/0.1d0, 1.0d0, 5.6d0, 11.2d0, 13.6d0, 15.2d0, 24.59d0, 54.42d0/), &
+                & (/1.0d0, 5.6d0, 11.2d0, 13.6d0, 15.2d0, 24.59d0, 54.42d0, 500.0d0/), 8)
+            j = 1
+            do i = 1, nb
+                ib(i) = i
+                r1(i) = j
+                j = j + nrad(i) - 1
+            end do
+            call rtgroups_gsd_bins(nb, ib(1:nb), r1(1:nb), nrad(1:nb))
+            write(u_out,'(A,I3)') 'op', op
+            do i = 1, nb
+                call rtgroups_gsd_node(i, astar(i))
+                call rtgroups_gsd_info(i, nq, q)
+                write(u_out,'(*(ES26.17E3))') astar(i), q(1:nq)
+            end do
+            deallocate(files)
+        case (17)
+            read(u_in,*) i, nset
+            write(u_out,'(A,I3)') 'op', op
+            do iset = 1, nset
+                read(u_in,*) cin(1:7)
+                read(u_in,*) Ng(1:8)
+                read(u_in,*) egy(1:8)
+                do i = 1, nb
+                    call rtgroups_gsd_node(i, astar(i))
+                    ! LG5 (the full solve where it does not fit), then the full solve
+                    st = RTGState()
+                    if (rtgroups_lg_fits(i)) then
+                        call rtgroups_solve_lg(i, Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), cin(7), &
+                            & -huge(1d0), 0d0, RTG_ALPHA_NONE, rr, Dcl, dgs, with_D=.true.)
+                        fl = merge(0d0, 1d0, dgs)
+                    else
+                        call rtgroups_solve_bin(i, Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), cin(7), &
+                            & -huge(1d0), st, 0d0, RTG_ALPHA_NONE, rr, cratio=Dcl, dabs=da)
+                        fl = merge(1d0, 0d0, da)
+                    end if
+                    write(u_out,'(*(ES26.17E3))') rr%Zmean, rr%Zsigma, rr%Gamma, rr%Lambda + rr%Lambda_auto, &
+                        & rr%Zstar, merge(1d0, 0d0, rr%discrete), Dcl, fl
+                    st = RTGState()
+                    call rtgroups_solve_bin(i, Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), cin(7), &
+                        & -huge(1d0), st, 0d0, RTG_ALPHA_NONE, rr, cratio=Dcl, dabs=da)
+                    write(u_out,'(*(ES26.17E3))') rr%Zmean, rr%Zsigma, rr%Gamma, rr%Lambda + rr%Lambda_auto, &
+                        & rr%Zstar, merge(1d0, 0d0, rr%discrete), Dcl, merge(1d0, 0d0, da)
+                end do
+            end do
+        case default
+            if (myid == 1) write(*,*) 'gsd_update_test: unknown operation ', op
+            call clean_stop()
+        end select
+    end subroutine gsd_charge_test_op
+
+#endif
+end module dust_gsd_charging

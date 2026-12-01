@@ -21,6 +21,11 @@ module rtz_cooling_module
                            att_len_dust
    use dust_init, only: init_dust_depletion_tests
    use dust_optics, only: get_IR_mean_cross_sections
+   use hydro_parameters, only: ndust_opt
+#if NGSD > 0
+   use dust_gsd, only: gsd_rlo, gsd_rhi
+   use dust_gsd_optics, only: gsd_optics_state, gsd_optics_blend
+#endif
 #endif
    implicit none
 #ifndef CALIMA
@@ -939,7 +944,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       real(dp):: TR, one_over_C_v, E_rad, dE_T
 #ifdef CALIMA
       ! IR-group mean cross sections at the local radiation temperature [cm^2]
-      real(dp),dimension(max(1,ndust))  :: sigR_IR_dust, sigP_IR_dust
+      real(dp),dimension(max(1,ndust_opt))  :: sigR_IR_dust, sigP_IR_dust   ! per optical bin
       real(dp),dimension(max(1,2*npah)) :: sigR_IR_pah,  sigP_IR_pah
       real(dp):: E_IR_loc, T_rad_loc
 #endif
@@ -1116,9 +1121,18 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       if (ndust > 0) then
          drho_dust(:) = rho_dust(icell,1:ndust)
          dust_helper%rho_dust = rho_dust(icell,1:ndust)
+#if NGSD > 0
+         ! NGSD=1: each bin's optics, the blend of its pseudo-bins (the optical bins) at its in-bin state
+         call gsd_optics_state(gsd_nt(icell,npah+1:npah+ndust), dust_helper%rho_dust, gsd_rlo(npah+1:npah+ndust), &
+                               gsd_rhi(npah+1:npah+ndust), dust_helper%gsd_ko, dust_helper%gsd_to, dust_helper%gsd_s)
+         call gsd_optics_blend(dust_helper%gsd_ko, dust_helper%gsd_to, sigca_dust, dust_helper%csa_dust)
+         call gsd_optics_blend(dust_helper%gsd_ko, dust_helper%gsd_to, sigcs_dust, dust_helper%css_dust)
+         call gsd_optics_blend(dust_helper%gsd_ko, dust_helper%gsd_to, sigcr_dust, dust_helper%csr_dust)
+#else
          dust_helper%csa_dust = sigca_dust
          dust_helper%css_dust = sigcs_dust
          dust_helper%csr_dust = sigcr_dust
+#endif
          if (dust_ratd) dust_helper%csrat_dust = sigcrat_dust
          if (dust_pe_heating) dust_helper%l_a = att_len_dust
       end if
@@ -1254,8 +1268,18 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                                             sigR_IR_dust, sigP_IR_dust,      &
                                             sigR_IR_pah,  sigP_IR_pah, T_rad_loc)
             if (ndust > 0) then
+#if NGSD > 0
+               ! NGSD=1: per optical bin, blended as the groups' (the IR means of the pseudo-bins)
+               do ii = 1, ndust
+                  dust_helper%csr_dust(ii,iIR) = ((1d0 - dust_helper%gsd_to(ii)) * sigR_IR_dust(dust_helper%gsd_ko(ii)) &
+                       + dust_helper%gsd_to(ii) * sigR_IR_dust(dust_helper%gsd_ko(ii) + 1)) * rt_c_cgs(ilevel)
+                  dust_helper%csa_dust(ii,iIR) = ((1d0 - dust_helper%gsd_to(ii)) * sigP_IR_dust(dust_helper%gsd_ko(ii)) &
+                       + dust_helper%gsd_to(ii) * sigP_IR_dust(dust_helper%gsd_ko(ii) + 1)) * rt_c_cgs(ilevel)
+               end do
+#else
                dust_helper%csr_dust(:,iIR) = sigR_IR_dust(1:ndust) * rt_c_cgs(ilevel)
                dust_helper%csa_dust(:,iIR) = sigP_IR_dust(1:ndust) * rt_c_cgs(ilevel)
+#endif
             end if
             if (npah > 0) then
                dust_helper%csr_pah(:,iIR) = sigR_IR_pah(1:2*npah) * rt_c_cgs(ilevel)
@@ -3168,7 +3192,12 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                                                       pahbins_props(ii)%ncharge_states, ii))
            end if
         end do
+#if NGSD > 0
+        call dust_band_tau(dust_helper%rho_dust, dust_helper%rho_pah, f_ion, dx_SS, tau, &
+                           ko=dust_helper%gsd_ko, to=dust_helper%gsd_to)
+#else
         call dust_band_tau(dust_helper%rho_dust, dust_helper%rho_pah, f_ion, dx_SS, tau)
+#endif
         if (tau(1) >= 0d0) then
            tau_fuv = tau(SHB_FUV) ; tau_lw = tau(SHB_LW) ; tau_co = tau(SHB_CO)
            return
