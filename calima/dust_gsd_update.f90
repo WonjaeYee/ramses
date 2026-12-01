@@ -15,11 +15,12 @@
 ! Growth (accretion) and sublimation stay in the dust ODE for now (process 3 after review): the remap
 ! takes its velocity law as an argument, so a growth law joins without restructuring.
 ! 0. (process 4) coagulation and shattering, first, as the mirror's collide (dust_gsd_collide, with the
-!    model of dust_gsd_collisions): the two-moment pair transfers in MPRK22, the fragments below the chain
+!    model of dust_gsd_collisions; with the area-node charge the grains' charges, process 5: gsd_coll_charges):
+!    the two-moment pair transfers in MPRK22, the fragments below the chain
 !    to the gas (until the PAH bins join the carbon chain, process 7). What grows past the chain's top
 !    (no overflow bin before process 8) goes into the top bin, its number raised only as far as its mean
 !    mass needs to stay <= the top edge (gsd_top_deposit): the mass exact, the number labelled, counted,
-!    with a warning when a cell's deposit exceeds 1 % of its chain. Neutral grains, no drift (for now).
+!    with a warning when a cell's deposit exceeds 1 % of its chain. No drift (for now).
 !    The material of each chain: gsd_collisions_Chain_NN.dat; the flux quantiles: gsd_flux_quantile.dat.
 !
 ! The sputtering law: da/dt(a) = -sum_el n_el y_el(a, T), with y_el from gsd_sputtering_Chain_NN.dat
@@ -42,7 +43,8 @@ module dust_gsd_update
         & gsd_realisable
     use dust_gsd_sinks, only: GSD_NNODE, gsd_survival, gsd_sink_samples, gsd_deposit_power_law
     use dust_gsd_collisions, only: gsd_material_t, gsd_gas_t, GSD_NSPEED, GSD_NCH, gsd_quantile_set, &
-        & gsd_coll_set, gsd_coll_nodes, gsd_coll_rates, gsd_coll_products, gsd_coll_fields, gsd_coll_ystar
+        & gsd_coll_set, gsd_coll_nodes, gsd_coll_rates, gsd_coll_products, gsd_coll_fields, gsd_coll_ystar, &
+        & gsd_coll_charges
     use dust_gsd_collide, only: gsd_collide, gsd_coll_terms, gsd_model_nodes, gsd_model_rates, &
         & gsd_model_products, GSD_COLL_ERRMAX, GSD_COLL_ATOL, gsd_coll_gate, gsd_coll_nskip
     implicit none
@@ -465,11 +467,12 @@ contains
     ! unchanged is not written. ok <- false if a chain's collisions did not reach dt in GSD_COLL_MAXSTEPS
     ! steps (RTZ then halves its substep). With trace (the single-cell replay), a line per chain's collisions.
     !------------------------------------------------------------
-    subroutine gsd_cell_update(rho_dust, nt_dust, nElement, T, dt, g, ok, trace, xn, xa, xk)
+    subroutine gsd_cell_update(rho_dust, nt_dust, nElement, T, dt, g, ok, trace, xn, xa, xk, za, zm, zs)
         ! xn, xa, xk: the Coulomb-explosion samples of the precool (gsd_coulomb_explosion: per chain ic, xn(ic)
-        ! radii xa(:, ic) [cm], increasing, and rates xk(:, ic) [s^-1])
+        ! radii xa(:, ic) [cm], increasing, and rates xk(:, ic) [s^-1]); za, zm, zs: every dust bin's area node [cm]
+        ! and its <Z> and sigma there (gsd_charged_collisions)
         use dust_commons, only: dustbins_props, gsd_sputtering, gsd_collisions, dust_coagulation, dust_shattering, &
-            & gsd_coulomb_explosion
+            & gsd_coulomb_explosion, gsd_charged_collisions
         real(dp), dimension(:), intent(inout) :: rho_dust, nt_dust, nElement
         real(dp), intent(in) :: T, dt
         type(gsd_gas_t), intent(in) :: g
@@ -477,6 +480,7 @@ contains
         logical, intent(in) :: trace
         integer, dimension(:), intent(in), optional :: xn
         real(dp), dimension(:,:), intent(in), optional :: xa, xk
+        real(dp), dimension(:), intent(in), optional :: za, zm, zs
         real(dp), dimension(1:GSD_NBMAX) :: N, M, N0c, M0c
         real(dp), dimension(1:n_elements) :: n0
         real(dp) :: dM, oN, oM, sinkM, worst, share
@@ -498,6 +502,10 @@ contains
             if (gsd_collisions .and. any(N(1:nb) > 0d0)) then
                 N0c(1:nb) = N(1:nb); M0c(1:nb) = M(1:nb)
                 call gsd_coll_set(cmats(ic), dust_shattering, dust_coagulation, chains(ic)%a_e(0), g)
+                if (gsd_charged_collisions .and. present(zm)) then
+                    d = chain_d1(ic)
+                    call gsd_coll_charges(nb, za(d:d + nb - 1), zm(d:d + nb - 1), zs(d:d + nb - 1))
+                end if
                 call gsd_collide(chains(ic), N(1:nb), M(1:nb), dt, .false., GSD_ALPHA_FRAG, GSD_COLL_ERRMAX, &
                     & GSD_COLL_ATOL, oN, oM, sinkM, nsteps, nforced, worst, cok)
                 gsd_coll_ncall = gsd_coll_ncall + 1
@@ -702,7 +710,8 @@ contains
     ! The collisions (process 4); each is followed by a model block (read_coll_model): a line with the model
     ! (1: dust_gsd_collisions, then a line T n_H v_turb L rho_gas mu x_ion shat coag and a line rho c0 s v_shat
     ! P1 P_v gamma E_young nu; 2: McKinnon+18's Fig. 15 shattering, then v a_thr a_lo a_hi; 3: their Fig. 16
-    ! coagulation, then v0 v_coag rho a_ref):
+    ! coagulation, then v0 v_coag rho a_ref; 4: model 1 with the grains' charges, then lines n, a*(1:n), <Z>(1:n),
+    ! sigma(1:n), as gsd_coll_charges):
     !   9                                            -> the nodes: per bin m(1:2) w(1:2) wid(1:2)
     !  10 nst  model  St(nst)                        -> y*(St); then per node pair p <= q: dV v_mean K_shat v_imp(4) v_coag K_stick
     !  11      model                                 -> per pair p <= q and channel: K rem(2) frag(2) ahi(2) alo(2)
@@ -966,14 +975,15 @@ contains
         type(gsd_chain_t), intent(in) :: chn
         logical, intent(out) :: keep
         real(dp), intent(out) :: alpha_f
-        integer :: model
+        integer :: model, nzc
         real(dp), dimension(9) :: gl, ml
+        real(dp), dimension(1:GSD_NBMAX) :: za, zm, zs
         type(gsd_gas_t) :: g
         type(gsd_material_t) :: mt
         read(u,*) model
         alpha_f = GSD_ALPHA_FRAG
         select case (model)
-        case (1)
+        case (1, 4)
             read(u,*) gl
             read(u,*) ml
             g%T = gl(1); g%n_H = gl(2); g%v_turb = gl(3); g%L = gl(4); g%rho_gas = gl(5); g%mu = gl(6)
@@ -982,6 +992,14 @@ contains
             mt%rho = ml(1); mt%c0 = ml(2); mt%s = ml(3); mt%v_shat = ml(4); mt%P1 = ml(5); mt%P_v = ml(6)
             mt%gamma = ml(7); mt%E_young = ml(8); mt%nu = ml(9)
             call gsd_coll_set(mt, gl(8) > 0.5d0, gl(9) > 0.5d0, chn%a_e(0), g)
+            if (model == 4) then
+                ! model 1 with the grains' charges (process 5): n, then the area nodes a(1:n), <Z>(1:n), sigma(1:n)
+                read(u,*) nzc
+                read(u,*) za(1:nzc)
+                read(u,*) zm(1:nzc)
+                read(u,*) zs(1:nzc)
+                call gsd_coll_charges(nzc, za, zm, zs)
+            end if
             gsd_model_nodes => gsd_coll_nodes
             gsd_model_rates => gsd_coll_rates
             gsd_model_products => gsd_coll_products

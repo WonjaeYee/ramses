@@ -102,6 +102,9 @@ module dustbin_types
         ! samples, radii gsd_xa(1:n, ic) [cm] increasing and rates gsd_xk(1:n, ic) [s^-1 per grain]
         integer,dimension(:),allocatable :: gsd_xn
         real(dp),dimension(:,:),allocatable :: gsd_xa, gsd_xk
+        ! NGSD=1 with the area-node charge: every bin's <Z> and sigma at its area node in the substep's main precool
+        ! call (the collisions' charges; the T(1 +- 1e-5) calls do not change them)
+        real(dp),dimension(:),allocatable :: gsd_zm, gsd_zs
 #endif
         real(dp),dimension(:),allocatable :: n_pah ! PAH number density
         real(dp),dimension(:),allocatable :: Z_dust ! Dust median charge
@@ -637,6 +640,9 @@ contains
         allocate(this%gsd_astar(1:this%ndust), this%gsd_w(1:this%ndust), this%gsd_to(1:this%ndust), &
                  this%gsd_s(1:this%ndust), this%gsd_ko(1:this%ndust))
         this%gsd_astar = 0d0; this%gsd_w = 0d0; this%gsd_to = 0d0; this%gsd_s = 0d0; this%gsd_ko = 1
+        if (allocated(this%gsd_zm)) deallocate(this%gsd_zm, this%gsd_zs)
+        allocate(this%gsd_zm(1:this%ndust), this%gsd_zs(1:this%ndust))
+        this%gsd_zm = 0d0; this%gsd_zs = 0d0
         if (allocated(this%gsd_xn)) deallocate(this%gsd_xn, this%gsd_xa, this%gsd_xk)
         allocate(this%gsd_xn(1:max(this%ndust,1)), this%gsd_xa(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)), &
                  this%gsd_xk(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)))

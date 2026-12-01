@@ -678,7 +678,12 @@ contains
             end do
         end if
 
-        ! 2b. the Coulomb-explosion samples of every chain (not in the derivative calls)
+        ! 2b. the main call's charges, for the collisions; the Coulomb-explosion samples of every chain (not in the
+        !     derivative calls)
+        if (.not. dT_call) then
+            dinfo%gsd_zm = dinfo%Z_dust(1:ndust)
+            dinfo%gsd_zs = dinfo%Z_sigma(1:ndust)
+        end if
         if (gsd_coulomb_explosion .and. .not. dT_call) call explosion_samples()
 
         ! 3. the Coulomb factors at a* (not in the derivative calls)
@@ -1479,7 +1484,7 @@ contains
             dinfo%rho_dust(1:ndust), dinfo%gsd_nt(npah+1:npah+ndust)
 #endif
         call gsd_cell_update(dinfo%rho_dust, dinfo%gsd_nt(npah+1:npah+ndust), nElement, dinfo%local_Tk, dt, gas, cok, &
-            & trace, dinfo%gsd_xn, dinfo%gsd_xa, dinfo%gsd_xk)
+            & trace, dinfo%gsd_xn, dinfo%gsd_xa, dinfo%gsd_xk, dinfo%gsd_astar, dinfo%gsd_zm, dinfo%gsd_zs)
         if (.not. cok) then
             step_ok = .false.
             return

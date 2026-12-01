@@ -10,7 +10,15 @@
 ! - the gas is the cell's: rho_gas, the mean mass per particle mu (v_th = (8 kT / pi mu m_H)^1/2), and the
 !   viscosity nu = v_th / (3 n_H) [(1 - x)/sigma_n + x/(x sigma_C + (1 - x) sigma_n)], x = n_e/n_H,
 !   sigma_C = pi (e^2/kT)^2 ln Lambda (RAMSES's relvel_ormel2007; the mirror with rho_gas, mu_particle, x_ion);
-! - no systematic drift (mu = 0) and neutral grains (no Coulomb factors; process 5 brings the charges).
+! - no systematic drift (mu = 0);
+! - the grains' charges (process 5; gsd_coll_charges, after gsd_coll_set): at each node the three Gauss-Hermite
+!   charge points <Z> + sigma 3^1/2 (-1, 0, 1), weights (1, 4, 1)/6, with <Z> and sigma linear in ln a between the
+!   chain's area nodes (constant beyond: the mirror's charging.ChargeState.charge_points); each of the 9 pairs of
+!   points gives point charges' Coulomb focusing (attraction) or barrier (repulsion), sigma_eff = sigma (1 - vC2/v^2)
+!   at the impact speed v_imp^2 = v^2 - vC2, vC2 = 2 Z_p Z_q e^2 / ((a_p + a_q) m_red), and the share of the flux
+!   whose impact speed lies in [v_lo, v_hi] is P(U_lo) - P(U_hi), P(U) = (1 + U^2 - alpha^2 vC2) e^-U^2,
+!   U^2 = alpha^2 max(v^2 + vC2, 0) (the mirror's velocities.coulomb_rate_factor without drift); the channels'
+!   impact speeds take the pair's mean charges (vC2m). Without gsd_coll_charges the grains are neutral.
 ! The relative velocity is then a Maxwellian of rms dV, and the collisions (pyCALIMA gsd.shattering.
 ! GrainCollisions, direct evaluation, table_ppd=None) are, with sigma = pi (a_p + a_q)^2 and the mean speed
 ! v_mean = (8/3 pi)^1/2 dV:
@@ -38,6 +46,8 @@ module dust_gsd_collisions
     real(dp), parameter :: KB = 1.380649d-16, MH = 1.6735575d-24, E_STATC = 4.8032047d-10
     real(dp), parameter :: SIGMA_N = 2d-15, COULOMB_LOG = 20d0, DV_MIN = 1d-10, F_STICK = 10d0
     real(dp), parameter :: FRAG_MAX = 0.0204d0                        ! a_f,max^3 = 0.0204 (m_ej/m) a^3
+    real(dp), parameter :: E2_C = 4.80320471d-10**2                   ! e^2 of the charged collisions (the mirror's _E2)
+    real(dp), parameter :: GH_X = 1.7320508075688772d0                ! the charge points' offset 3^1/2
 
     ! A chain's material (HY09 Table 2; the mirror's shattering.ShatterMaterial at the chain's density)
     type, public :: gsd_material_t
@@ -65,6 +75,15 @@ module dust_gsd_collisions
     real(dp), dimension(1:2*GSD_NBMAX) :: na, nm, nSt, nSs, nys, na56
     logical :: need_vc = .false.          ! the test mode's fields: the full coagulation threshold
     real(dp), dimension(1:GSD_NPAIR_MAX) :: pair_alpha
+    ! the charges (gsd_coll_charges): the chain's area nodes ln a*, <Z>, sigma; per node the charge points and their
+    ! weighted mean; per pair the mean charges' vC2
+    logical :: charged = .false.
+    integer :: nzn = 0
+    real(dp), dimension(1:GSD_NBMAX) :: zla, zm, zs
+    real(dp), dimension(3, 1:2*GSD_NBMAX) :: zpt
+    real(dp), dimension(1:2*GSD_NBMAX) :: zpm
+    real(dp), dimension(3) :: zw = (/1d0/6d0, 4d0/6d0, 1d0/6d0/)
+    real(dp), dimension(1:GSD_NPAIR_MAX) :: pair_vc2m
     ! per cell (gsd_coll_set): pi, the mean-speed factor, the material's factors of the Chokshi threshold, |v_shat|;
     ! per quantile row: e^z_min and the channels' log(1 - (k - 1/2)/n); per pair: the flux above the threshold
     real(dp) :: pi_c = 0d0, msn_c = 0d0, g56_c = 0d0, e13_c = 0d0, srho_c = 0d0, vsh_c = 0d0, q_ymin = 0d0
@@ -75,7 +94,7 @@ module dust_gsd_collisions
     real(dp) :: m_gam = 0d0, m_E = 0d0, m_nu = 0d0, m_rho = 0d0, m_vsh = 0d0
 
     public :: gsd_quantile_set, gsd_flux_quantile, gsd_coll_set, gsd_coll_nodes, gsd_coll_rates, &
-        & gsd_coll_products, gsd_coll_fields, gsd_coll_ystar
+        & gsd_coll_products, gsd_coll_fields, gsd_coll_ystar, gsd_coll_charges
 
 contains
 
@@ -138,6 +157,7 @@ contains
             mat_set = .true.
         end if
         lc_ip = -1
+        charged = .false.
         a_frag = afrag
         Q_D = mat%P1 / (2d0 * mat%rho)
         T_g = g%T
@@ -189,16 +209,57 @@ contains
     end function gsd_coll_ystar
 
     !------------------------------------------------------------
+    ! The chain's charges for the next terms (after gsd_coll_set): its n area nodes a(1:n) [cm], increasing, and
+    ! the mean charge Zmean and width Zsigma of each (the precool's solves there)
+    !------------------------------------------------------------
+    subroutine gsd_coll_charges(n, a, Zmean, Zsigma)
+        integer, intent(in) :: n
+        real(dp), dimension(:), intent(in) :: a, Zmean, Zsigma
+        nzn = n
+        zla(1:n) = log(a(1:n))
+        zm(1:n) = Zmean(1:n)
+        zs(1:n) = Zsigma(1:n)
+        charged = n > 0
+    end subroutine gsd_coll_charges
+
+    ! y at ln radius x, linear between the area nodes and constant beyond (numpy's interp)
+    real(dp) function zinterp(y, x)
+        real(dp), dimension(:), intent(in) :: y
+        real(dp), intent(in) :: x
+        integer :: k
+        if (x <= zla(1)) then
+            zinterp = y(1)
+        else if (x >= zla(nzn)) then
+            zinterp = y(nzn)
+        else
+            k = 1
+            do while (zla(k + 1) <= x)
+                k = k + 1
+            end do
+            zinterp = (y(k + 1) - y(k)) / (zla(k + 1) - zla(k)) * (x - zla(k)) + y(k)
+        end if
+    end function zinterp
+
+    !------------------------------------------------------------
     ! The nodes of the next terms: np nodes of radii a(1:np) [cm] and masses m(1:np) [g]
     !------------------------------------------------------------
     subroutine gsd_coll_nodes(np, a, m)
         integer, intent(in) :: np
         real(dp), dimension(:), intent(in) :: a, m
         integer :: p
-        real(dp) :: t_s
+        real(dp) :: t_s, zmp, zsp, la
         np_cur = np
         na(1:np) = a(1:np); nm(1:np) = m(1:np)
         lc_ip = -1
+        if (charged) then
+            do p = 1, np
+                la = log(a(p))
+                zmp = zinterp(zm, la)
+                zsp = zinterp(zs, la)
+                zpt(:, p) = (/zmp + zsp * (-GH_X), zmp + zsp * 0d0, zmp + zsp * GH_X/)
+                zpm(p) = zpt(1, p) * zw(1) + zpt(2, p) * zw(2) + zpt(3, p) * zw(3)
+            end do
+        end if
         if (do_coag) then
             do p = 1, np
                 na56(p) = sqrt(a(p)) * gsd_cbrt(a(p))
@@ -244,7 +305,7 @@ contains
         call pair_rates(p, q, 1, dV, v_mean, K_shat, v_c, K_stick)
         need_vc = .false.
         do k = 1, GSD_NSPEED
-            v_imp(k) = impact_speed(pair_alpha(1), log_flux_above(pair_alpha(1)), k)
+            v_imp(k) = impact_speed(pair_alpha(1), log_flux_above(pair_alpha(1), pair_vc2m(1)), k, pair_vc2m(1))
         end do
     end subroutine gsd_coll_fields
 
@@ -264,6 +325,11 @@ contains
         pair_alpha(ip) = alpha
         v_mean = msn / alpha
         K_shat = 0d0; K_stick = 0d0; v_c = 0d0
+        pair_vc2m(ip) = 0d0
+        if (charged) then
+            call charged_rates()
+            return
+        end if
         if (do_shat) then
             u = max(alpha * mat%v_shat, 0d0)
             ! above u^2 = 760, u^2 - ln(1 + u^2) > 753: exp underflows to 0 exactly
@@ -290,7 +356,50 @@ contains
             if (chi**2 <= 45d0) f = -gsd_expm1(gsd_log1p(chi**2) - chi**2)
             K_stick = sig * v_mean * f
         end if
+    contains
+        subroutine charged_rates()
+            ! the 9 pairs of charge points (module doc): f_shat over [v_shat, inf), f_stick over the impact speeds of
+            ! v in [0, v_coag]
+            real(dp) :: m_red, vc2, fs, fk, lo, hi
+            integer :: i, j
+            m_red = mp * mq / (mp + mq)
+            pair_vc2m(ip) = 2d0 * E2_C * zpm(p) * zpm(q) / ((ap + aq) * m_red)
+            if (do_coag) then
+                R12 = ap * aq / (ap + aq)
+                v_c = 2.14d0 * F_STICK * sqrt((ap**3 + aq**3) / (ap + aq)**3) * g56_c &
+                    & / (e13_c * R12**(5d0 / 6d0) * srho_c)
+            end if
+            fs = 0d0; fk = 0d0
+            do i = 1, 3
+                do j = 1, 3
+                    vc2 = 2d0 * E2_C * zpt(i, p) * zpt(j, q) / ((ap + aq) * m_red)
+                    if (do_shat) fs = fs + zw(i) * zw(j) * crf(alpha, vc2, mat%v_shat, -1d0)
+                    if (do_coag) then
+                        lo = sqrt(max(-vc2, 0d0))
+                        hi = sqrt(max(v_c**2 - vc2, 0d0))
+                        fk = fk + zw(i) * zw(j) * crf(alpha, vc2, lo, hi)
+                    end if
+                end do
+            end do
+            if (do_shat) K_shat = sig * v_mean * fs
+            if (do_coag) K_stick = sig * v_mean * fk
+        end subroutine charged_rates
     end subroutine pair_rates
+
+    ! the share of the collision flux whose impact speed lies in [v_lo, v_hi] (v_hi < 0: no upper bound) with point
+    ! charges' vC2, without drift (the mirror's velocities.coulomb_rate_factor, its s < 1e-4 form)
+    real(dp) function crf(alpha, vc2, v_lo, v_hi)
+        real(dp), intent(in) :: alpha, vc2, v_lo, v_hi
+        real(dp) :: uc2, ua2, ub2, pb
+        uc2 = alpha**2 * vc2
+        ua2 = alpha**2 * max(v_lo**2 + vc2, 0d0)
+        pb = 0d0
+        if (v_hi >= 0d0) then
+            ub2 = alpha**2 * max(v_hi**2 + vc2, 0d0)
+            pb = (1d0 + ub2 - uc2) * exp(-ub2)
+        end if
+        crf = max((1d0 + ua2 - uc2) * exp(-ua2) - pb, 0d0)
+    end function crf
 
     ! Ormel & Cuzzi's turbulent dV of nodes p and q (the mirror's ormel_cuzzi_dv, full form, exact y*)
     real(dp) function turbulent_dv(p, q)
@@ -320,21 +429,26 @@ contains
     ! the impact speed [cm/s] of shattering channel k of a pair with alpha = (3/2)^1/2 / dV: the flux quantile
     ! C(u) = C(U) (1 - (k - 1/2)/GSD_NSPEED) above U = alpha v_shat; lc = ln C(U) (log_flux_above, shared by the
     ! pair's channels)
-    real(dp) function log_flux_above(alpha)
-        real(dp), intent(in) :: alpha
+    real(dp) function log_flux_above(alpha, vc2m)
+        ! vc2m: the pair's mean charges' vC2 (0 for neutral grains)
+        real(dp), intent(in) :: alpha, vc2m
         real(dp) :: Ua
-        Ua = alpha * vsh_c
+        if (vc2m == 0d0) then
+            Ua = alpha * vsh_c
+        else
+            Ua = alpha * sqrt(max(mat%v_shat**2 + vc2m, 0d0))
+        end if
         Ua = max(Ua, 0d0)
         log_flux_above = gsd_log1p(Ua**2) - Ua**2
     end function log_flux_above
 
-    real(dp) function impact_speed(alpha, lc, k)
-        real(dp), intent(in) :: alpha, lc
+    real(dp) function impact_speed(alpha, lc, k, vc2m)
+        real(dp), intent(in) :: alpha, lc, vc2m
         integer, intent(in) :: k
         real(dp) :: y, v_q
         y = -(lc + lks_c(k))
         v_q = gsd_flux_quantile(y) / alpha
-        impact_speed = sqrt(max(v_q**2 - 0d0, mat%v_shat**2))
+        impact_speed = sqrt(max(v_q**2 - vc2m, mat%v_shat**2))
     end function impact_speed
 
     !------------------------------------------------------------
@@ -352,10 +466,10 @@ contains
             return
         end if
         if (ip /= lc_ip) then
-            lc_val = log_flux_above(pair_alpha(ip))
+            lc_val = log_flux_above(pair_alpha(ip), pair_vc2m(ip))
             lc_ip = ip
         end if
-        v = impact_speed(pair_alpha(ip), lc_val, c)
+        v = impact_speed(pair_alpha(ip), lc_val, c, pair_vc2m(ip))
         call shatter(na(p), nm(p), nm(q), v, rem(1), frag(1), ahi(1))
         call shatter(na(q), nm(q), nm(p), v, rem(2), frag(2), ahi(2))
         alo = a_frag

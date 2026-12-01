@@ -103,6 +103,9 @@ module dust_commons
     ! (the mirror's Composition.s_max)
     logical ::gsd_coulomb_explosion=.true.
     real(dp)::gsd_tensile_strength=1d10
+    ! set at init: the collisions see the grains' charges (the area-node charge: RT, WDB06rt or WDB06isrf; the
+    ! mirror's charges whenever its precool has a charge state)
+    logical ::gsd_charged_collisions=.false.
     real(dp),dimension(1:ndust)::drag_coefficient=1d0 ! Constant drag coefficient for testing
     real(dp) ::epstein_coef=1d0                  ! sqrt(pi*gamma/8), set once in init_CALIMA_dust.
                                                  ! Epstein drag uses the MEAN thermal speed

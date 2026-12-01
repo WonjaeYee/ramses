@@ -712,8 +712,11 @@ module dust_init
         ! the Coulomb explosion needs the area-node charge (RT)
 #ifdef RT
         gsd_coulomb_explosion = gsd_coulomb_explosion .and. ndust > 0 .and. trim(charging_model) == 'WDB06rt'
+        gsd_charged_collisions = gsd_collisions .and. (trim(charging_model) == 'WDB06rt' .or. &
+            & trim(charging_model) == 'WDB06isrf')
 #else
         gsd_coulomb_explosion = .false.
+        gsd_charged_collisions = .false.
 #endif
 #endif
         if (ndust > 0) then
