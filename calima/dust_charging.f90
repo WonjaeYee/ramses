@@ -3268,7 +3268,12 @@ module dust_charging
                 lp(kk + 1 - b_base) = lp(kk - b_base) + gwin(kk)
             end do
             pm = maxval(lp(k0 - b_base:k1 - b_base))
+#if NGSD > 0
+            ! NGSD=1: the bin's grains are charged at its area node (rtgroups_gsd_node), as the Gaussian below
+            C1 = e2instatC / (kB * T * rtg(ii)%a)
+#else
             C1 = e2instatC / (kB * T * dustbins_props(ii)%asize_cm)
+#endif
             sq = sqrt(pi * C1 / 2d0)
             ps = 0d0
             px = 0d0
@@ -3335,7 +3340,11 @@ module dust_charging
                 end do
             end do
             Dg = 1d0
+#if NGSD > 0
+            call compute_Coulomb_focusing_ions(ii, T, r%Zmean, r%Zsigma, 3, Dg, a_cm=rtg(ii)%a)
+#else
             call compute_Coulomb_focusing_ions(ii, T, r%Zmean, r%Zsigma, 3, Dg)
+#endif
             do m = 1, ISRF_ND
                 ratio(m) = (Dx(m) / ss) / Dg(ISRF_DCHARGE(m))
             end do
@@ -4724,6 +4733,8 @@ module dust_charging
         ! the impactor charges ISRF_DCHARGE. 1 where that range does not fit in the window buffers.
         ! P(Z) is summed in ln (pyCALIMA charging_isrf_tables.full_distribution): across the tail of
         ! a small grain in cold gas one step of P can exceed the range of a real.
+        ! With NGSD=1 the weights' C1 and the Gaussian are at the radius of the bin's solve, its area node
+        ! rtg(ii)%a (the mirror's coulomb_factors at the node radius), not at asize.
         use constants, only: pi, e2instatC, kB
         implicit none
         type(CellState) :: cell
@@ -4748,7 +4759,12 @@ module dust_charging
             b_P(k+1) = b_P(k) + log(max(b_up(k), RTG_TINY)) - log(max(b_dn(k+1), RTG_TINY))
         end do
         pmax = maxval(b_P(lo - b_base:hi - b_base))
+#if NGSD > 0
+        ! NGSD=1: at the bin's area node (rtgroups_gsd_node), as the Gaussian below
+        C1 = e2instatC / (kB * T * rtg(ii)%a)
+#else
         C1 = e2instatC / (kB * T * dustbins_props(ii)%asize_cm)
+#endif
         s = 0d0
         Dx = 0d0
         do k = lo, hi
@@ -4775,7 +4791,11 @@ module dust_charging
             end do
         end do
         Dg = 1d0
+#if NGSD > 0
+        call compute_Coulomb_focusing_ions(ii, T, Zmean, Zsigma, 3, Dg, a_cm=rtg(ii)%a)
+#else
         call compute_Coulomb_focusing_ions(ii, T, Zmean, Zsigma, 3, Dg)
+#endif
         do m = 1, ISRF_ND
             ratio(m) = (Dx(m) / s) / Dg(ISRF_DCHARGE(m))
         end do
