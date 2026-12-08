@@ -20,6 +20,9 @@ module clfind_commons
   logical::clinfo=.false.
   logical::output_clump_field=.false. !output the clump ID field
 
+  logical::clfind_only_levelmax=.false.
+  real(dp)::jeans_clfind=-1
+
   ! Peak communicator arrays
   integer,allocatable,dimension(:)::peak_send_cnt,peak_send_oft
   integer,allocatable,dimension(:)::peak_recv_cnt,peak_recv_oft
