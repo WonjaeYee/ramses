@@ -1116,6 +1116,9 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 #endif
 #ifdef CALIMA
       dust_helper%G0_background = UV_background_G0
+#if NGSD > 0
+      dust_helper%T_cmb = 2.725d0 / aexp     ! the GSD's dust temperature absorbs the CMB (dust_gsd_optics)
+#endif
       dust_helper%local_sigma = sigma(icell)
       dust_helper%smallNp = smallNp
       if (ndust > 0) then

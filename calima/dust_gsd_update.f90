@@ -759,6 +759,8 @@ contains
     !             test's exchange constants: explode, sputter, their mass to the gas (every formula element, its
     !             stages in the fractions x), the exchange, the top deposit, the stages of the elements taken up
     !             rewritten (n0 x + dS, normalised): a line 'ok changed key nev'; N; M; the gas (nf); x (nf lines)
+    !  30 nset; nset lines 'i k t power heat T_cmb'  -> the dust temperature at the CMB of a redshift (dust_gsd_optics'
+    !             gsd_optics_test_op, through dust_init's gsd_test_ops): per line T_d, Pe, Pc
     ! Operations 3, 4, 13, 25 and 27 advance the case's state (a time series); the others leave it.
     !------------------------------------------------------------
     subroutine gsd_run_update_test()

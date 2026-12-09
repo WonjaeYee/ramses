@@ -70,6 +70,9 @@ module dustbin_types
         ! NGSD=1 growth on RTZ's WD01-fit path: the GSD grains' uptake of X+ per X+ ion [s^-1], by atomic number, which
         ! the fit's grain recombination X+ -> X loses (review P3; gsd_precool)
         real(dp),dimension(1:n_elements)  :: gsd_ion_stick = 0d0
+        ! the CMB temperature [K], 2.725/aexp (set by the cooling solvers): the GSD's dust temperature absorbs its power
+        ! (dust_gsd_optics, review P1)
+        real(dp) :: T_cmb = 2.725d0
 #endif
         real(dp) :: G0_background = 0d0 ! Background radiation field in units of Habing field
         real(dp) :: local_c = 0d0 ! Local reduced speed of light (cm/s)

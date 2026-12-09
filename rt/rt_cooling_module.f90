@@ -480,6 +480,9 @@ contains
           ! does once per substep.
           call dust_helper%reset()
           dust_helper%G0_background = 0d0   ! no plain-RT rtz_UV_background_G0
+#if NGSD > 0
+          dust_helper%T_cmb = 2.725d0 / aexp    ! the GSD's dust temperature absorbs the CMB (dust_gsd_optics)
+#endif
           dust_helper%local_sigma   = sigma(icell)
           dust_helper%smallNp       = smallNp
           dust_helper%local_c       = rt_c_cgs(ilevel)

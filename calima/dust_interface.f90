@@ -79,8 +79,9 @@ module dust_interface
     ! with rtz_dCdT_central (rtgroups_derivative_calls)
     logical, save :: rtg_dT_calls = .false.
 #if NGSD > 0
-    ! NGSD=1: the GSD bins' emission per gram at the substep's dust temperature (gsd_precool's derivative calls)
-    real(dp), dimension(1:max(ndust,1)), save :: gsd_pe = 0d0
+    ! NGSD=1: the GSD bins' emission per gram at the substep's dust temperature, and the CMB's absorbed power per gram
+    ! (gsd_tdust; the IR group takes the difference) (gsd_precool's derivative calls)
+    real(dp), dimension(1:max(ndust,1)), save :: gsd_pe = 0d0, gsd_pc = 0d0
 #endif
 
 contains
@@ -594,7 +595,8 @@ contains
         !  2. the charge at a* (charge_rtgroups, its GSD bins), per grain; the grain-assisted recombination w alpha;
         !  3. the Coulomb factors of the ODE's consumers at a* (WD99 over a*'s charge; staging's law, labelled);
         !  4. the dust temperature per gram (dust_gsd_optics): the absorbed power, the RT optics' blend (dinfo%csa_dust,
-        !     rtz_cool_step) times the groups' energy, plus the background's per gram; with the grains' energy terms,
+        !     rtz_cool_step) times the groups' energy, plus the background's and the CMB's at dinfo%T_cmb per gram (the
+        !     IR group's source the net emission, Pe(T_d) - Pe(T_cmb)); with the grains' energy terms,
         !     (Lambda - Gamma) w / M and the collisional heating (staging's BH80 and hot-gas law of the bin at a*'s
         !     potential, times (a* / asize)^2: labelled) w / M;
         !  5. per volume: Gamma, Lambda and the collisional heating times w, the emission per gram times M;
@@ -632,7 +634,7 @@ contains
         type(CollHeatPre) :: pre
         real(dp), dimension(1:GSD_NBMAX) :: Nb, as, ws
         real(dp), dimension(1:ndust) :: area
-        real(dp) :: power, pbg, ubg, Td, Pe, flux_bh80, sc, extra, Zeff, nHI
+        real(dp) :: power, pbg, ubg, Td, Pe, Pc, flux_bh80, sc, extra, Zeff, nHI
         real(dp), dimension(1:size(nElement)) :: n_z1, m_z1
         integer :: ic, i, j, g, jc, jd, ii
         logical :: need_T, need_Z, dT_call
@@ -754,6 +756,7 @@ contains
             if (dT_call) then
                 Td = dinfo%T_dust(ii)
                 Pe = gsd_pe(ii)
+                Pc = gsd_pc(ii)
             else
                 power = 0d0
                 do g = 1, dinfo%nGroups
@@ -763,14 +766,16 @@ contains
                 power = power / dustbins_props(ii)%mgrain + dinfo%G0_background * pbg
                 extra = (dinfo%Prec_dust(ii) - dinfo%Pinj_dust(ii)) / dinfo%rho_dust(ii)
                 if (dust_coll_cooling .or. dust_pe_heating) then
-                    call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, Td, Pe, heat=grain_heat)
+                    call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, dinfo%T_cmb, Td, Pe, Pc, heat=grain_heat)
                 else
-                    call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, Td, Pe)
+                    call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, dinfo%T_cmb, Td, Pe, Pc)
                 end if
                 dinfo%T_dust(ii) = Td
                 gsd_pe(ii) = Pe
+                gsd_pc(ii) = Pc
             end if
-            dinfo%Prad_dust(ii) = Pe * dinfo%rho_dust(ii)
+            ! the IR group's source: the net emission (the CMB's absorption is no RT group's; dust_gsd_optics)
+            dinfo%Prad_dust(ii) = max(Pe - Pc, 0d0) * dinfo%rho_dust(ii)
             if (dust_coll_cooling) dinfo%Pcoll_dust(ii) = dinfo%gsd_w(ii) * sc * coll_heating_eval(pre, Td)
         end do
 
@@ -841,8 +846,9 @@ contains
         ! solve's ions n_eff, 0 and n(He++), c_red, G0_bg, G0_total, N_g, egy, E_rad, then per element the z = 1 ion
         ! density and mass that n_eff sums: rtgroups_gsd_ions) and per bin ('GSD5 bin': i, N, M, a*, w, the
         ! solve's <Z>, sigma, Gamma, Lambda + auto, discrete, s, the blend's optical bin and weight, the absorbed power,
-        ! the energy terms per gram at T_d, T_d, the emission per gram, the collisional heating and emission per
-        ! volume; 'GSD5 csa': i, the blended csa and the two pseudo-bins' rows; with growth 'GSD5 rec': P3's rates)
+        ! the energy terms per gram at T_d, T_d, the emission per gram, the collisional heating and the IR group's net
+        ! emission per volume, T_cmb and the CMB's absorbed power per gram; 'GSD5 csa': i, the blended csa and the
+        ! two pseudo-bins' rows; with growth 'GSD5 rec': P3's rates)
         if (rtz_single_cell_test .and. .not. dT_call) then
             call rtgroups_gsd_ions(nElement, xelem_ions, n_z1, m_z1)
             write(*,'(A,*(ES25.16E3))') 'GSD5 cell ', Tk, ne, rtgroups_gsd_neff(nElement, xelem_ions), 0d0, &
@@ -865,7 +871,7 @@ contains
                 write(*,'(A,I4,*(ES25.16E3))') 'GSD5 bin ', ii, dinfo%gsd_nt(npah + ii) / dustbins_props(ii)%mgrain, &
                     dinfo%rho_dust(ii), dinfo%gsd_astar(ii), dinfo%gsd_w(ii), rtg_last_out(ii), dinfo%gsd_s(ii), &
                     dble(dinfo%gsd_ko(ii)), dinfo%gsd_to(ii), power, grain_heat(dinfo%T_dust(ii)), dinfo%T_dust(ii), &
-                    gsd_pe(ii), dinfo%Pcoll_dust(ii), dinfo%Prad_dust(ii)
+                    gsd_pe(ii), dinfo%Pcoll_dust(ii), dinfo%Prad_dust(ii), dinfo%T_cmb, gsd_pc(ii)
                 write(*,'(A,I4,*(ES25.16E3))') 'GSD5 csa ', ii, dinfo%csa_dust(ii,:), sigca_dust(dinfo%gsd_ko(ii),:), &
                     sigca_dust(dinfo%gsd_ko(ii) + 1,:)
             end do
@@ -998,9 +1004,10 @@ contains
             end do
             call gsd_bg_power(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), pbg, ubg)
             power = power / dustbins_props(ii)%mgrain + dinfo%G0_background * pbg
-            call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, Td, Pe)
+            call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, dinfo%T_cmb, Td, Pe, Pc)
             dinfo%T_dust(ii) = Td
             gsd_pe(ii) = Pe
+            gsd_pc(ii) = Pc
         end subroutine empty_tdust
         real(dp) function grain_heat(T)
             ! the grains' energy terms per gram at dust temperature T (bin ii): (Lambda - Gamma) w / M and the

@@ -12,6 +12,7 @@ module dust_init
     use dust_gsd_closure, only: gsd_closure_init, gsd_run_kernel_test, gsd_unode, gsd_nnode
     use dust_gsd_update, only: gsd_update_init, gsd_run_update_test, gsd_test_op
     use dust_gsd_charging, only: gsd_charge_test_op
+    use dust_gsd_optics, only: gsd_optics_test_op
 #endif
 #ifdef RTZ
     use rtz_module, only:elements
@@ -1600,7 +1601,7 @@ module dust_init
         if (gsd_kernel_test) call gsd_run_kernel_test()
         ! the cell operator's chains, closure and tables (calima/dust_gsd_update.f90)
         call gsd_update_init(myid)
-        gsd_test_op => gsd_charge_test_op        ! the test's process-5 operations (dust_gsd_charging)
+        gsd_test_op => gsd_test_ops              ! the test's operations from 15 on (process 5's, the dust temperature)
         if (gsd_update_test) call gsd_run_update_test()
 #endif
 
@@ -2799,4 +2800,20 @@ module dust_init
             names(n) = trim(word)
         end do
     end subroutine parse_header_line
+
+#if NGSD > 0
+    subroutine gsd_test_ops(op, u_in, u_out, ch, N, M)
+        ! gsd_update_test's operations from 15 on (dust_gsd_update's gsd_test_op): 30, the dust temperature at a CMB
+        ! (dust_gsd_optics), and process 5's (dust_gsd_charging); the arguments as gsd_test_op_i
+        use dust_gsd_pieces, only: gsd_chain_t
+        integer, intent(in) :: op, u_in, u_out
+        type(gsd_chain_t), intent(in) :: ch
+        real(dp), dimension(:), intent(inout) :: N, M
+        if (op == 30) then
+            call gsd_optics_test_op(u_in, u_out)
+        else
+            call gsd_charge_test_op(op, u_in, u_out, ch, N, M)
+        end if
+    end subroutine gsd_test_ops
+#endif
 end module dust_init
