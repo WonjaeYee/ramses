@@ -33,15 +33,19 @@
 !   22 nset; per set op 17's lines and a line 'zt nrep' -> per set and bin (after an op 16), the precool's solve at a*
 !                                         (LG5, or the full solve where it does not fit; no alpha): for 'exact' and
 !                                         'model' (dust_charging's rtgroups_gsd_pz) a line 'lo n D_1 .. D_zt us' (us:
-!                                         microseconds of the P(Z) and the D_z, nrep repeats) and a line P(1:n)
+!                                         microseconds of the P(Z) and the D_z, nrep repeats), a line P(1:n), and a
+!                                         line 'k D_1 .. D_zt' as the run takes them: k 1, the P(Z) within GSD_NPZ
+!                                         charges; k 2, wider, staging's Gaussian at the solve's <Z>, sigma
 !   23 nset; per line 'material a G0 T n_e n_eff'  -> the charge without local photons (dust_gsd_isrf_test_op)
 !
 ! The growth law's Coulomb factors (gsd_charge_focus, RAMSES process 3b): D_z,b = sum_Z P(Z) J~(Z, z; a*_b, T) over
 ! the precool's record of P(Z) at bin b's area node (dust_charging's rtgroups_gsd_pz, the solve's T), for the stages
 ! z = 1 .. zt; a stage z >= 2 is dropped (D = 0) where, for every formula element, x_z J~(Z_lo, z) <= 1e-13 (x_0 +
 ! x_1 D_1), Z_lo the lowest charge of P(Z) (J~ is largest there): the omitted part of coul_e is below 1e-13. A bin
-! without a P(Z) (the compact no-photon table, WDB06isrf) takes staging's Gaussian WD99 factors at a* (labelled,
-! counted in gsd_focus_ngauss).
+! without a P(Z) takes staging's Gaussian WD99 factors at a* at the solve's <Z>, sigma (labelled, counted in
+! dust_commons' gsd_focus_ngauss, printed by print_dust_log): the compact no-photon table (WDB06isrf), or a P(Z) wider
+! than dustbin_types' GSD_NPZ = 1024 charges (sigma above about 69; also counted in gsd_focus_nwide). The mirror keeps
+! every P(Z) (no cap): a labelled limitation, op 22's third line per option gives D_z as the run takes them.
 !################################################################
 module dust_gsd_charging
 #if NGSD > 0
@@ -59,9 +63,6 @@ module dust_gsd_charging
     integer, dimension(1:max(ndust,1)) :: tab1 = 0, ntab = 0
 
     public :: gsd_charge_init, gsd_area_nodes, gsd_charge_test_op, gsd_charge_focus
-
-    ! the growth law's Coulomb factors from staging's Gaussian (gsd_charge_focus: bins without a P(Z)), per rank
-    integer(kind=8), public :: gsd_focus_ngauss = 0
 
 contains
 
@@ -175,6 +176,7 @@ contains
     ! (D None: neutral grains).
     !------------------------------------------------------------
     subroutine gsd_charge_focus(d1, nb, nf, iel, x, zt, kind, lo, npz, pz, Tpz, zm, zs, astar, D, charged)
+        use dust_commons, only: gsd_focus_ngauss
         use dust_charging, only: rtgroups_gsd_dz, rtgroups_gsd_jtilde, compute_Coulomb_focusing_ions
         integer, intent(in) :: d1, nb, nf, zt
         integer, dimension(:), intent(in) :: iel, kind, lo, npz
@@ -223,7 +225,9 @@ contains
         use dust_gsd_isrf, only: gsd_isrf_init, gsd_isrf_test_op
         use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, &
             & rtgroups_solve_lg, rtgroups_solve_bin, rtgroups_lg_fits, RTGState, RTGResult, RTG_ALPHA_NONE, ISRF_ND, &
-            & rtgroups_gsd_explosion, rtgroups_gsd_bin_radii, rtgroups_gsd_pz, rtgroups_gsd_dz
+            & rtgroups_gsd_explosion, rtgroups_gsd_bin_radii, rtgroups_gsd_pz, rtgroups_gsd_dz, &
+            & compute_Coulomb_focusing_ions
+        use dustbin_types, only: GSD_NPZ
         use amr_commons, only: myid
         integer, intent(in) :: op, u_in, u_out
         type(gsd_chain_t), intent(in) :: ch
@@ -240,7 +244,7 @@ contains
         type(RTGResult) :: rr
         logical :: dgs, da, pzok
         integer, parameter :: NPZT = 4096
-        real(dp) :: pzt(NPZT), dz(64)
+        real(dp) :: pzt(NPZT), dz(64), dg(-1:64)
         integer :: zt, nrep, rep, lo, npz, iopt, z
         integer(kind=8) :: c0, c1, crate
         nb = ch%nb
@@ -364,6 +368,20 @@ contains
                         write(u_out,'(2I8,*(ES26.17E3))') lo, npz, dz(1:zt), &
                             & 1d6 * dble(c1 - c0) / dble(crate) / dble(max(nrep, 1))
                         write(u_out,'(*(ES26.17E3))') pzt(1:npz)
+                        ! as the run takes them (dust_interface, gsd_charge_focus): the P(Z) within GSD_NPZ charges,
+                        ! else the Gaussian
+                        call rtgroups_gsd_pz(i, iopt == 2, GSD_NPZ, lo, npz, pzt, pzok)
+                        if (pzok) then
+                            do z = 1, zt
+                                dz(z) = rtgroups_gsd_dz(astar(i), cin(1), dble(z), lo, npz, pzt)
+                            end do
+                        else
+                            dg = 1d0
+                            call compute_Coulomb_focusing_ions(i, cin(1), rr%Zmean, rr%Zsigma, zt, dg(-1:zt), &
+                                & a_cm=astar(i))
+                            dz(1:zt) = dg(1:zt)
+                        end if
+                        write(u_out,'(I8,*(ES26.17E3))') merge(1, 2, pzok), dz(1:zt)
                     end do
                 end do
             end do

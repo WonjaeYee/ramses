@@ -677,7 +677,8 @@ contains
         end if
         if (gsd_growth .and. .not. dT_call) then
             ! the growth law's charge record: the bins whose charge left no P(Z) (charge_rtgroups: kind 1 from a solve,
-            ! kept where the charge was served) take their <Z> and sigma (Gaussian)
+            ! kept where the charge was served; none from the compact no-photon table, WDB06isrf, or a P(Z) wider than
+            ! GSD_NPZ) take their <Z> and sigma (Gaussian)
             do ii = 1, ndust
                 if (dinfo%gsd_pz_kind(ii) == 1) cycle
                 dinfo%gsd_pz_kind(ii) = 2
@@ -1182,7 +1183,9 @@ contains
                     end if
 #if NGSD > 0
                     ! the growth law's P(Z) at a* (RAMSES process 3b), right after the solve (the explosion samples
-                    ! move the bin's cell later); none (wider than GSD_NPZ): the precool takes the Gaussian
+                    ! move the bin's cell later); none (wider than GSD_NPZ charges, sigma above about 69): the precool
+                    ! takes the Gaussian at <Z>, sigma (counted in gsd_focus_nwide; the mirror has no cap: a labelled
+                    ! limitation)
                     if (gsd_growth .and. .not. rtg_dT_calls) then
                         call rtgroups_gsd_pz(ii, gsd_growth_focus == 'model', GSD_NPZ, dinfo%gsd_pz_lo(ii), &
                                              dinfo%gsd_pz_n(ii), dinfo%gsd_pz(:, ii), pzok)
@@ -1190,6 +1193,8 @@ contains
                         if (pzok) then
                             dinfo%gsd_pz_kind(ii) = 1
                             dinfo%gsd_pz_T(ii) = Tk
+                        else
+                            gsd_focus_nwide = gsd_focus_nwide + 1
                         end if
                     end if
 #endif

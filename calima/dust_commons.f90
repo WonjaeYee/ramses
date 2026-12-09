@@ -422,6 +422,13 @@ module dust_commons
     integer*8, dimension(:), allocatable :: ode_reduction_count_pah
     integer*8, dimension(:), allocatable :: ode_reduction_count_dust_all
     integer*8, dimension(:), allocatable :: ode_reduction_count_pah_all
+#if NGSD > 0
+    ! NGSD=1 growth (RAMSES process 3b): the Coulomb factors D_z taken from staging's Gaussian WD99 factors in place of a
+    ! P(Z), per coarse step (print_dust_log): bins per growth call (dust_gsd_charging's gsd_charge_focus), and the area-
+    ! node charge solves whose P(Z) did not fit GSD_NPZ charges (dust_interface; sigma above about 69: the Gaussian at
+    ! the solve's <Z>, sigma; the mirror has no cap, a labelled limitation)
+    integer*8 :: gsd_focus_ngauss=0, gsd_focus_nwide=0
+#endif
 
     real(dp), parameter :: y_min = 1.0d-60
     !! minimum of mass density of gas, dust, and PAH
@@ -720,6 +727,9 @@ module dust_commons
         integer :: ii
 #ifndef WITHOUTMPI
         integer ::mpi_err
+#if NGSD > 0
+        integer*8, dimension(2) :: nfoc, nfoc_all
+#endif
 #endif
         ! 1. Get the code units
         call units(scale_l,scale_t,scale_d,scale_v,scale_nH,scale_T2)
@@ -798,6 +808,14 @@ module dust_commons
         tdust_max = tdust_max_all
         tdust_sum = tdust_sum_all
         tdust_bins_calls = tdust_bins_calls_all
+#if NGSD > 0
+        if (gsd_growth) then
+            nfoc = (/gsd_focus_ngauss, gsd_focus_nwide/)
+            call MPI_ALLREDUCE(nfoc, nfoc_all, 2, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, mpi_err)
+            gsd_focus_ngauss = nfoc_all(1)
+            gsd_focus_nwide = nfoc_all(2)
+        end if
+#endif
 #endif
         ! 5. Construct the format string
         write(format_str, '(A, I0, A)') '(A,', ndust + npah, 'ES14.6)'
@@ -897,6 +915,15 @@ module dust_commons
                 write(*,format_str) 'dM SNd  (II)  =', dM_SNIId/(dt*scale_t) / M_sun * yr2sec
                 write(*,format_str) 'dM SNd  (Ia)  =', dM_SNIad/(dt*scale_t) / M_sun * yr2sec
             end if
+#if NGSD > 0
+            ! 10. NGSD=1 growth: the Coulomb factors from staging's Gaussian (the compact no-photon table, WDB06isrf;
+            ! a P(Z) wider than GSD_NPZ charges), labelled fallbacks
+            if (gsd_growth) then
+                write(*,*) ' --- GSD growth: Coulomb factors D_z from the Gaussian ---'
+                write(*,'(A,I12,A,I12)') '  bins (per growth call)=', gsd_focus_ngauss, &
+                    '  P(Z) wider than GSD_NPZ (per charge solve)=', gsd_focus_nwide
+            end if
+#endif
         endif
 
         ! Print total dust and PAH masses in simulation box
@@ -930,6 +957,9 @@ module dust_commons
         tdust_max = -huge(0d0); tdust_max_all = -huge(0d0)
         tdust_sum = 0d0; tdust_sum_all = 0d0
         tdust_bins_calls = 0_8; tdust_bins_calls_all = 0_8
+#if NGSD > 0
+        gsd_focus_ngauss = 0_8; gsd_focus_nwide = 0_8
+#endif
     end subroutine print_dust_log
 
     subroutine print_box_dust_masses()
