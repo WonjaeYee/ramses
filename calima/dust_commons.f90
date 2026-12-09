@@ -428,6 +428,10 @@ module dust_commons
     ! node charge solves whose P(Z) did not fit GSD_NPZ charges (dust_interface; sigma above about 69: the Gaussian at
     ! the solve's <Z>, sigma; the mirror has no cap, a labelled limitation)
     integer*8 :: gsd_focus_ngauss=0, gsd_focus_nwide=0
+    ! NGSD=1 PAH freezing (interim, review P2, until process 6): the dust bins whose gain took the mean mass past the
+    ! bin's top edge, Ntilde raised to M/r_hi (the number labelled), per coarse step (dust_interface's gsd_dust_update;
+    ! print_dust_log)
+    integer*8 :: gsd_freeze_ncap=0
 #endif
 
     real(dp), parameter :: y_min = 1.0d-60
@@ -729,6 +733,7 @@ module dust_commons
         integer ::mpi_err
 #if NGSD > 0
         integer*8, dimension(2) :: nfoc, nfoc_all
+        integer*8 :: nfrz_all
 #endif
 #endif
         ! 1. Get the code units
@@ -814,6 +819,10 @@ module dust_commons
             call MPI_ALLREDUCE(nfoc, nfoc_all, 2, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, mpi_err)
             gsd_focus_ngauss = nfoc_all(1)
             gsd_focus_nwide = nfoc_all(2)
+        end if
+        if (pah_freezing .and. ndust > 0) then
+            call MPI_ALLREDUCE(gsd_freeze_ncap, nfrz_all, 1, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, mpi_err)
+            gsd_freeze_ncap = nfrz_all
         end if
 #endif
 #endif
@@ -923,6 +932,12 @@ module dust_commons
                 write(*,'(A,I12,A,I12)') '  bins (per growth call)=', gsd_focus_ngauss, &
                     '  P(Z) wider than GSD_NPZ (per charge solve)=', gsd_focus_nwide
             end if
+            ! 11. NGSD=1 PAH freezing (interim until process 6): the grains keep their number, the mean mass capped
+            if (pah_freezing .and. ndust > 0) then
+                write(*,*) ' --- GSD PAH freezing (interim until process 6: number kept, mean mass capped) ---'
+                write(*,'(A,I12)') '  dust bins capped at the top edge (Ntilde = M/r_hi, number labelled)=', &
+                    gsd_freeze_ncap
+            end if
 #endif
         endif
 
@@ -959,6 +974,7 @@ module dust_commons
         tdust_bins_calls = 0_8; tdust_bins_calls_all = 0_8
 #if NGSD > 0
         gsd_focus_ngauss = 0_8; gsd_focus_nwide = 0_8
+        gsd_freeze_ncap = 0_8
 #endif
     end subroutine print_dust_log
 

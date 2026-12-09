@@ -1526,7 +1526,11 @@ contains
     subroutine gsd_dust_update(dinfo,nElement,xelem_ions,dt,Np,step_ok,dUU)
         ! compute_dust_update with NGSD=1 (same arguments).
         ! 1. The dust ODE of the processes still in it (dust_ode_update). Each bin's Ntilde is scaled by its
-        !    mass change (a frozen in-bin state; a bin that was empty starts at its reference mass), per substep.
+        !    mass change (a frozen in-bin state; a bin that was empty starts at its reference mass), per substep,
+        !    except a dust bin's gain: PAH freezing, the only ODE term that adds to a dust bin at NGSD=1, adds mass to
+        !    the grains and keeps their number, so Ntilde stays and the mean mass rises, up to the bin's top edge (the
+        !    top deposit's rule: Ntilde raised to M/r_hi, the number labelled, counted in gsd_freeze_ncap). Interim
+        !    (review P2) until process 6 moves PAH freezing into the cell operator (the pair rule's stick channel).
         ! 2. The GSD's cell operator (gsd_cell_update), per chain: coagulation and shattering (the two-moment
         !    collisions in the cell's gas: T, n_H, sigma and dx as the turbulence, local_rho, local_mu, n_e/n_H;
         !    with dust_eq_test sigma(n_H) and L(n_H) as compute_rate_caches), then thermal sputtering at the
@@ -1547,6 +1551,7 @@ contains
         use dust_gsd_collisions, only: gsd_gas_t
         use dust_gsd_exchange, only: gsd_grow_t, gsd_exchange_formula, GSD_NFORM, GSD_ZMAX
         use dust_gsd_charging, only: gsd_charge_focus
+        use dust_gsd, only: gsd_rhi
 #ifdef RTZ
         use rtz_module, only: elements
         use rt_parameters, only: rtz_single_cell_test
@@ -1574,7 +1579,15 @@ contains
         do k = 1, ndust+npah
             if (m1(k) == m0(k)) cycle
             if (m0(k) > 0d0 .and. dinfo%gsd_nt(k) > 0d0) then
-                dinfo%gsd_nt(k) = dinfo%gsd_nt(k) * (max(m1(k), 0d0) / m0(k))
+                if (k > npah .and. m1(k) > m0(k)) then
+                    ! a dust bin's gain (PAH freezing; interim, review P2): the number kept, the top edge at most
+                    if (m1(k) > gsd_rhi(k) * dinfo%gsd_nt(k)) then
+                        dinfo%gsd_nt(k) = m1(k) / gsd_rhi(k)
+                        gsd_freeze_ncap = gsd_freeze_ncap + 1
+                    end if
+                else
+                    dinfo%gsd_nt(k) = dinfo%gsd_nt(k) * (max(m1(k), 0d0) / m0(k))
+                end if
             else
                 dinfo%gsd_nt(k) = max(m1(k), 0d0)
             end if
