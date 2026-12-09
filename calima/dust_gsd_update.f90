@@ -10,8 +10,7 @@
 !    samples come from the precool's area-node charge (dust_interface's gsd_precool; RAMSES process 5).
 ! 2. thermal sputtering (gsd_sputter): the bins carried along da/dt(a) < 0 by the remap
 !    (dust_gsd_remap), grains eroded below the chain lost; all the mass the grains lose goes back to the
-!    gas, every element of the chain's unit in its mass fraction (the mirror returns its key element
-!    only).
+!    gas, every element of the chain's unit in its mass fraction (as the mirror's cell._to_gas).
 ! 3. (process 3b, gsd_growth) accretion and sublimation, last, as the mirror's exchange (dust_gsd_exchange): the
 !    key element's backward-Euler root through the prepared remap, the partners and the ion stages, what grows
 !    past the chain's top into its top bin (gsd_top_deposit). Before it, what 0-2 returned goes to the gas (the

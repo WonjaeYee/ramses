@@ -44,8 +44,9 @@
 ! x_1 D_1), Z_lo the lowest charge of P(Z) (J~ is largest there): the omitted part of coul_e is below 1e-13. A bin
 ! without a P(Z) takes staging's Gaussian WD99 factors at a* at the solve's <Z>, sigma (labelled, counted in
 ! dust_commons' gsd_focus_ngauss, printed by print_dust_log): the compact no-photon table (WDB06isrf), or a P(Z) wider
-! than dustbin_types' GSD_NPZ = 1024 charges (sigma above about 69; also counted in gsd_focus_nwide). The mirror keeps
-! every P(Z) (no cap): a labelled limitation, op 22's third line per option gives D_z as the run takes them.
+! than dustbin_types' GSD_NPZ = 1024 charges (sigma above about 69; also counted in gsd_focus_nwide). The mirror's
+! cell operator applies the same cap (pyCALIMA gsd.charging.NPZ_CAP); op 22's third line per option gives D_z as the
+! run takes them.
 !################################################################
 module dust_gsd_charging
 #if NGSD > 0

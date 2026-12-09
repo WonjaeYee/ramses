@@ -6,6 +6,9 @@ module dust_interface
     use dust_radiation, only: TdustLin
     use constants
     use dust_commons
+#if NGSD > 0
+    use dust_cooling, only: CollHeatPre, coll_heating_eval
+#endif
     implicit none
 
     private
@@ -82,6 +85,11 @@ module dust_interface
     ! NGSD=1: the GSD bins' emission per gram at the substep's dust temperature, and the CMB's absorbed power per gram
     ! (gsd_tdust; the IR group takes the difference) (gsd_precool's derivative calls)
     real(dp), dimension(1:max(ndust,1)), save :: gsd_pe = 0d0, gsd_pc = 0d0
+    ! the bin whose grain energy terms gsd_grain_heat gives (gsd_precool sets them per bin; a module procedure, not an
+    ! internal one passed to gsd_tdust: review B6): (Lambda - Gamma) w / M per gram, w, (a* / asize)^2, M [g cm^-3] and
+    ! the collisional heating's law
+    real(dp), save :: gh_extra = 0d0, gh_w = 0d0, gh_sc = 0d0, gh_rho = 1d0
+    type(CollHeatPre), save :: gh_pre
 #endif
 
 contains
@@ -631,10 +639,9 @@ contains
         logical, intent(in) :: rec
         type(ChargeOut) :: co
         type(gsd_pieces_t) :: P
-        type(CollHeatPre) :: pre
         real(dp), dimension(1:GSD_NBMAX) :: Nb, as, ws
         real(dp), dimension(1:ndust) :: area
-        real(dp) :: power, pbg, ubg, Td, Pe, Pc, flux_bh80, sc, extra, Zeff, nHI
+        real(dp) :: power, pbg, ubg, Td, Pe, Pc, flux_bh80, d1, Zeff, nHI
         real(dp), dimension(1:size(nElement)) :: n_z1, m_z1
         integer :: ic, i, j, g, jc, jd, ii
         logical :: need_T, need_Z, dT_call
@@ -748,10 +755,12 @@ contains
             if (.not. need_T) cycle
             ! the collisional heating of a grain at a*: the bin's law at a*'s potential (charge Z a* -> Z asize / a*),
             ! times (a* / asize)^2
-            sc = (dinfo%gsd_astar(ii) / dustbins_props(ii)%asize_cm)**2
+            gh_sc = (dinfo%gsd_astar(ii) / dustbins_props(ii)%asize_cm)**2
+            gh_w = dinfo%gsd_w(ii)
+            gh_rho = dinfo%rho_dust(ii)
             if (dust_coll_cooling) then
                 Zeff = dinfo%Z_dust(ii) * dustbins_props(ii)%asize_cm / dinfo%gsd_astar(ii)
-                call coll_heating_prepare(ii, ne, nElement, xelem_ions, nH2, nCO, flux_bh80, Tk, Zeff, pre)
+                call coll_heating_prepare(ii, ne, nElement, xelem_ions, nH2, nCO, flux_bh80, Tk, Zeff, gh_pre)
             end if
             if (dT_call) then
                 Td = dinfo%T_dust(ii)
@@ -764,9 +773,10 @@ contains
                 end do
                 call gsd_bg_power(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), pbg, ubg)
                 power = power / dustbins_props(ii)%mgrain + dinfo%G0_background * pbg
-                extra = (dinfo%Prec_dust(ii) - dinfo%Pinj_dust(ii)) / dinfo%rho_dust(ii)
+                gh_extra = (dinfo%Prec_dust(ii) - dinfo%Pinj_dust(ii)) / dinfo%rho_dust(ii)
                 if (dust_coll_cooling .or. dust_pe_heating) then
-                    call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, dinfo%T_cmb, Td, Pe, Pc, heat=grain_heat)
+                    call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, dinfo%T_cmb, Td, Pe, Pc, &
+                        & heat=gsd_grain_heat)
                 else
                     call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, dinfo%T_cmb, Td, Pe, Pc)
                 end if
@@ -776,7 +786,7 @@ contains
             end if
             ! the IR group's source: the net emission (the CMB's absorption is no RT group's; dust_gsd_optics)
             dinfo%Prad_dust(ii) = max(Pe - Pc, 0d0) * dinfo%rho_dust(ii)
-            if (dust_coll_cooling) dinfo%Pcoll_dust(ii) = dinfo%gsd_w(ii) * sc * coll_heating_eval(pre, Td)
+            if (dust_coll_cooling) dinfo%Pcoll_dust(ii) = dinfo%gsd_w(ii) * gh_sc * coll_heating_eval(gh_pre, Td)
         end do
 
         ! 5b. the bare fraction at every bin's T_d (growth)
@@ -813,18 +823,18 @@ contains
                     do ic = 1, gsd_nchain
                         do ii = chain_d1(ic), chain_d1(ic) + chains(ic)%nb - 1
                             if (dinfo%rho_dust(ii) <= 0d0) cycle
-                            sc = 1d0
+                            d1 = 1d0
                             if (dinfo%gsd_pz_kind(ii) == 1) then
-                                sc = rtgroups_gsd_dz(dinfo%gsd_astar(ii), dinfo%gsd_pz_T(ii), 1d0, dinfo%gsd_pz_lo(ii), &
+                                d1 = rtgroups_gsd_dz(dinfo%gsd_astar(ii), dinfo%gsd_pz_T(ii), 1d0, dinfo%gsd_pz_lo(ii), &
                                     & dinfo%gsd_pz_n(ii), dinfo%gsd_pz(:, ii))
                             else if (dinfo%gsd_pz_kind(ii) == 2) then
                                 dg1 = 1d0
                                 call compute_Coulomb_focusing_ions(ii, dinfo%gsd_pz_T(ii), dinfo%gsd_pz_zm(ii), &
                                     & dinfo%gsd_pz_zs(ii), 1, dg1, a_cm=dinfo%gsd_astar(ii))
-                                sc = dg1(1)
+                                d1 = dg1(1)
                             end if
                             do j = 1, RTG_NRI
-                                dinfo%gsd_ion_stick(RI_ATOMIC(j)) = dinfo%gsd_ion_stick(RI_ATOMIC(j)) + area(ii) * sc * &
+                                dinfo%gsd_ion_stick(RI_ATOMIC(j)) = dinfo%gsd_ion_stick(RI_ATOMIC(j)) + area(ii) * d1 * &
                                     & gsd_growth_vbar(ic, RI_ATOMIC(j), Tk) * gsd_growth_stick(ic, RI_ATOMIC(j), Tk, &
                                     & dinfo%T_dust(ii), dinfo%gsd_fbare(ii))
                             end do
@@ -856,11 +866,13 @@ contains
                 n_z1, m_z1
             do ii = 1, ndust
                 if (dinfo%rho_dust(ii) <= 0d0) cycle
-                extra = (dinfo%Prec_dust(ii) - dinfo%Pinj_dust(ii)) / dinfo%rho_dust(ii)
-                sc = (dinfo%gsd_astar(ii) / dustbins_props(ii)%asize_cm)**2
+                gh_extra = (dinfo%Prec_dust(ii) - dinfo%Pinj_dust(ii)) / dinfo%rho_dust(ii)
+                gh_sc = (dinfo%gsd_astar(ii) / dustbins_props(ii)%asize_cm)**2
+                gh_w = dinfo%gsd_w(ii)
+                gh_rho = dinfo%rho_dust(ii)
                 if (dust_coll_cooling) then
                     Zeff = dinfo%Z_dust(ii) * dustbins_props(ii)%asize_cm / dinfo%gsd_astar(ii)
-                    call coll_heating_prepare(ii, ne, nElement, xelem_ions, nH2, nCO, flux_bh80, Tk, Zeff, pre)
+                    call coll_heating_prepare(ii, ne, nElement, xelem_ions, nH2, nCO, flux_bh80, Tk, Zeff, gh_pre)
                 end if
                 power = 0d0
                 do g = 1, dinfo%nGroups
@@ -870,7 +882,7 @@ contains
                 power = power / dustbins_props(ii)%mgrain + dinfo%G0_background * pbg
                 write(*,'(A,I4,*(ES25.16E3))') 'GSD5 bin ', ii, dinfo%gsd_nt(npah + ii) / dustbins_props(ii)%mgrain, &
                     dinfo%rho_dust(ii), dinfo%gsd_astar(ii), dinfo%gsd_w(ii), rtg_last_out(ii), dinfo%gsd_s(ii), &
-                    dble(dinfo%gsd_ko(ii)), dinfo%gsd_to(ii), power, grain_heat(dinfo%T_dust(ii)), dinfo%T_dust(ii), &
+                    dble(dinfo%gsd_ko(ii)), dinfo%gsd_to(ii), power, gsd_grain_heat(dinfo%T_dust(ii)), dinfo%T_dust(ii), &
                     gsd_pe(ii), dinfo%Pcoll_dust(ii), dinfo%Prad_dust(ii), dinfo%T_cmb, gsd_pc(ii)
                 write(*,'(A,I4,*(ES25.16E3))') 'GSD5 csa ', ii, dinfo%csa_dust(ii,:), sigca_dust(dinfo%gsd_ko(ii),:), &
                     sigca_dust(dinfo%gsd_ko(ii) + 1,:)
@@ -1009,15 +1021,15 @@ contains
             gsd_pe(ii) = Pe
             gsd_pc(ii) = Pc
         end subroutine empty_tdust
-        real(dp) function grain_heat(T)
-            ! the grains' energy terms per gram at dust temperature T (bin ii): (Lambda - Gamma) w / M and the
-            ! collisional heating w H(a*, T) / M
-            real(dp), intent(in) :: T
-            grain_heat = extra
-            if (dust_coll_cooling) grain_heat = grain_heat + &
-                dinfo%gsd_w(ii) * sc * coll_heating_eval(pre, T) / dinfo%rho_dust(ii)
-        end function grain_heat
     end subroutine gsd_precool
+
+    real(dp) function gsd_grain_heat(T)
+        ! the grains' energy terms per gram at dust temperature T [K] of the bin gsd_precool set (gh_*): (Lambda - Gamma)
+        ! w / M and the collisional heating w H(a*, T) / M [erg s^-1 g^-1] (gsd_tdust's heat)
+        real(dp), intent(in) :: T
+        gsd_grain_heat = gh_extra
+        if (dust_coll_cooling) gsd_grain_heat = gsd_grain_heat + gh_w * gh_sc * coll_heating_eval(gh_pre, T) / gh_rho
+    end function gsd_grain_heat
 #endif
 
     subroutine charge_select()
@@ -1245,8 +1257,8 @@ contains
 #if NGSD > 0
                     ! the growth law's P(Z) at a* (RAMSES process 3b), right after the solve (the explosion samples
                     ! move the bin's cell later); none (wider than GSD_NPZ charges, sigma above about 69): the precool
-                    ! takes the Gaussian at <Z>, sigma (counted in gsd_focus_nwide; the mirror has no cap: a labelled
-                    ! limitation)
+                    ! takes the Gaussian at <Z>, sigma (counted in gsd_focus_nwide; the mirror has the same cap,
+                    ! pyCALIMA gsd.charging.NPZ_CAP)
                     if (gsd_growth .and. .not. rtg_dT_calls) then
                         call rtgroups_gsd_pz(ii, gsd_growth_focus == 'model', GSD_NPZ, dinfo%gsd_pz_lo(ii), &
                                              dinfo%gsd_pz_n(ii), dinfo%gsd_pz(:, ii), pzok)
@@ -1513,8 +1525,9 @@ contains
         ! The dust and PAH update over one RTZ substep (rtz_cool_step).
         ! NGSD=0: the dust ODE (dust_ode_update).
         ! NGSD=1 (gsd_dust_update): the ODE of the processes still in it, each bin's number following its
-        ! mass at a fixed in-bin state, then the GSD's cell operator (calima/dust_gsd_update.f90: thermal
-        ! sputtering by the remap).
+        ! mass at a fixed in-bin state, then the GSD's cell operator (calima/dust_gsd_update.f90, per chain:
+        ! coagulation and shattering, the Coulomb explosion, thermal sputtering by the remap, and with
+        ! gsd_growth accretion and sublimation).
         ! dinfo      <--> the cell's dust state (rho_dust, rho_pah; gsd_nt with NGSD=1) and the precool's rates
         ! nElement   <--> element number densities [cm-3]; xelem_ions <--> their ion fractions
         ! dt         --> the substep [s]; Np --> the photon densities (RT)

@@ -426,7 +426,7 @@ module dust_commons
     ! NGSD=1 growth (RAMSES process 3b): the Coulomb factors D_z taken from staging's Gaussian WD99 factors in place of a
     ! P(Z), per coarse step (print_dust_log): bins per growth call (dust_gsd_charging's gsd_charge_focus), and the area-
     ! node charge solves whose P(Z) did not fit GSD_NPZ charges (dust_interface; sigma above about 69: the Gaussian at
-    ! the solve's <Z>, sigma; the mirror has no cap, a labelled limitation)
+    ! the solve's <Z>, sigma; the mirror's cell operator has the same cap, pyCALIMA gsd.charging.NPZ_CAP)
     integer*8 :: gsd_focus_ngauss=0, gsd_focus_nwide=0
     ! NGSD=1 PAH freezing (interim, review P2, until process 6): the dust bins whose gain took the mean mass past the
     ! bin's top edge, Ntilde raised to M/r_hi (the number labelled), per coarse step (dust_interface's gsd_dust_update;

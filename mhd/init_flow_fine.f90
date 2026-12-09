@@ -471,6 +471,20 @@ subroutine init_flow_fine(ilevel)
            end do
 #endif
 #endif
+#if NGSD > 0
+           ! a GSD bin given a mass (ic_pvar) and no number: all its grains at the reference mass (dust_gsd)
+           do ivar=1,nvar
+              do i=1,ngrid
+                 uu(i,ivar)=uold(ind_cell(i),ivar)
+              end do
+           end do
+           call gsd_fill_number(uu,nvector,ngrid)
+           do ivar=1,nvar
+              do i=1,ngrid
+                 uold(ind_cell(i),ivar)=uu(i,ivar)
+              end do
+           end do
+#endif
         end do
         ! End loop over cells
 

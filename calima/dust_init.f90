@@ -212,10 +212,11 @@ module dust_init
             if(myid==1)write(*,*)'Error: tva_test_mode is not available with NGSD=1'
             check_params_dust=.false.
         end if
-        ! Thermal sputtering is the GSD remap (calima/dust_gsd_update.f90): neutral grains (the charged law
-        ! comes with the area-node charging, RAMSES process 5), the RM2026 yields in gsd_tables_dir
+        ! Thermal sputtering is the GSD remap (calima/dust_gsd_update.f90): neutral grains (the mirror's
+        ! erosion_rate has no grain charge; process 5's DESIGN, M9), the RM2026 yields in gsd_tables_dir
         if (dust_sputtering .and. dust_sputtering_charge) then
-            if(myid==1)write(*,*)'Error: dust_sputtering_charge is not available with NGSD=1 yet (process 5)'
+            if(myid==1)write(*,*)'Error: dust_sputtering_charge is not available with NGSD=1 ', &
+                & '(the pyCALIMA mirror has no charged sputtering)'
             check_params_dust=.false.
         end if
         if (dust_sputtering .and. trim(sputtering_model) /= 'RM2026') then

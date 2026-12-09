@@ -5,6 +5,9 @@ subroutine init_hydro
   use rt_parameters,only: convert_birth_times
 #endif
   use mpi_mod
+#if NGSD > 0
+  use dust_gsd, only: gsd_fill_number
+#endif
   implicit none
 #ifndef WITHOUTMPI
   integer::info,info2,dummy_io
@@ -315,6 +318,13 @@ subroutine init_hydro
         end do
      end do
      close(ilun)
+#if NGSD > 0
+     ! A GSD bin with mass and no number gets all its grains at the reference mass (dust_gsd): the
+     ! output of a build without the numbers. Such a restart (NGSD 0 -> 1) needs remap_pscalar to put
+     ! the file's passive scalars in this build's slots (the number slots ingsd.. come first, so they
+     ! shift the ones after them); the number slots, mapped to nothing, read 0 and are filled here.
+     call gsd_fill_number(uold, ncell, ncell)
+#endif
 
      ! Send the token
 #ifndef WITHOUTMPI
