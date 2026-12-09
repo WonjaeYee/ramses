@@ -66,6 +66,11 @@ module dustbin_types
         integer :: ncharge_pah_max = 0 ! Maximum number of charge states for PAHs
         real(dp) :: H2_formation_rate = 0d0 ! H2 formation rate on dust
         real(dp),dimension(1:n_elements)  :: rec_ion_rate = 0d0 ! dust_ion_recombination: grain-assisted X+ -> X rate per X+ ion [s^-1], by atomic number
+#if NGSD > 0
+        ! NGSD=1 growth on RTZ's WD01-fit path: the GSD grains' uptake of X+ per X+ ion [s^-1], by atomic number, which
+        ! the fit's grain recombination X+ -> X loses (review P3; gsd_precool)
+        real(dp),dimension(1:n_elements)  :: gsd_ion_stick = 0d0
+#endif
         real(dp) :: G0_background = 0d0 ! Background radiation field in units of Habing field
         real(dp) :: local_c = 0d0 ! Local reduced speed of light (cm/s)
         real(dp) :: local_mu = 0d0 ! Local mean molecular weight (in units of H mass)

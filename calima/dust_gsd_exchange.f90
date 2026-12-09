@@ -40,7 +40,8 @@
 !   24 law block; T n_H; Td(nb); f_bare(nb); a_node(nb); charged zt; x(nf lines, 0:zt); D(nb lines, 0:zt);
 !      gas(nf); n_O G0; npts; radii(npts)
 !      -> the bare fraction at (n_O, T, G0, Td); s; vbar; alpha, coul, G (nb lines); the key, gated, T_gate;
-!         area; shares (nf lines); G(radii), E(radii); per bin cond_alpha(max(Td,1)) and J(Td)
+!         area; shares (nf lines); G(radii), E(radii); per bin cond_alpha(max(Td,1)) and J(Td); per bin
+!         gsd_growth_stick of each formula element (nb lines)
 !   25 law block; T n_H dt; Td; f_bare; a_node; charged zt; x; D; gas(nf)
 !      -> key nroot R tol nev skip ok rejected; N1, M1 (before the top deposit); oN oM dM; gas after (nf);
 !         the stage changes (nf lines, 0:zt). The case's state advances (top deposit) if ok
@@ -165,7 +166,7 @@ module dust_gsd_exchange
     logical, public :: gsd_xl_skip = .false.
 
     public :: gsd_exchange_init, gsd_exchange_chain, gsd_exchange_test_op, gsd_bare_fraction, gsd_settle, &
-        & gsd_exchange_formula, gsd_exchange_read_test, gsd_exchange_read_state
+        & gsd_exchange_formula, gsd_exchange_read_test, gsd_exchange_read_state, gsd_growth_stick, gsd_growth_vbar
 
 contains
 
@@ -610,14 +611,13 @@ contains
     subroutine law_reactants(ic)
         integer, intent(in) :: ic
         integer :: b, k, z
-        real(dp) :: lo, hi, f
+        real(dp) :: lo
         logical :: ramp
         do b = 1, cl_nb
             cl_s(b) = ice_fac(cl_fb(b))
         end do
         do k = 1, cl_nf
-            lo = low_stick(ic, k, cl_T)
-            if (xc(ic)%scale /= 1d0) lo = min(1d0, xc(ic)%scale * lo)
+            lo = low_alpha(ic, k, cl_T)
             ramp = .false.
             do b = 1, cl_nb
                 if ((cl_Td(b) - xc(ic)%T_lo) / (xc(ic)%T_hi - xc(ic)%T_lo) > 0d0) ramp = .true.
@@ -625,13 +625,7 @@ contains
             do b = 1, cl_nb
                 cl_alpha(b,k) = lo
                 if (.not. ramp) cycle
-                f = min(max((cl_Td(b) - xc(ic)%T_lo) / (xc(ic)%T_hi - xc(ic)%T_lo), 0d0), 1d0)
-                if (f >= 1d0) then
-                    cl_alpha(b,k) = cond_alpha(ic, max(cl_Td(b), 1d0))
-                else if (f > 0d0) then
-                    hi = cond_alpha(ic, max(cl_Td(b), 1d0))
-                    cl_alpha(b,k) = exp(log(lo) + f * (log(hi) - log(lo)))
-                end if
+                cl_alpha(b,k) = ramp_alpha(ic, lo, cl_Td(b))
             end do
             do b = 1, cl_nb
                 cl_coul(b,k) = 0d0
@@ -642,6 +636,65 @@ contains
         end do
         call law_finish(ic)
     end subroutine law_reactants
+
+    ! 'reactants''s sticking of chain ic's formula element k: the low-T_d sticking at the gas T [K] times the chemtype's
+    ! scale, capped at 1 (low_alpha); from it at the grain's T_d [K], lo up to T_lo, the vapour's evaporation coefficient
+    ! from T_hi, log-linear in T_d between (ramp_alpha)
+    real(dp) function low_alpha(ic, k, T)
+        integer, intent(in) :: ic, k
+        real(dp), intent(in) :: T
+        low_alpha = low_stick(ic, k, T)
+        if (xc(ic)%scale /= 1d0) low_alpha = min(1d0, xc(ic)%scale * low_alpha)
+    end function low_alpha
+
+    real(dp) function ramp_alpha(ic, lo, Td)
+        integer, intent(in) :: ic
+        real(dp), intent(in) :: lo, Td
+        real(dp) :: f, hi
+        ramp_alpha = lo
+        f = min(max((Td - xc(ic)%T_lo) / (xc(ic)%T_hi - xc(ic)%T_lo), 0d0), 1d0)
+        if (f >= 1d0) then
+            ramp_alpha = cond_alpha(ic, max(Td, 1d0))
+        else if (f > 0d0) then
+            hi = cond_alpha(ic, max(Td, 1d0))
+            ramp_alpha = exp(log(lo) + f * (log(hi) - log(lo)))
+        end if
+    end function ramp_alpha
+
+    !------------------------------------------------------------
+    ! The probability that an ion of atomic number iz hitting a grain of chain ic sticks: the law's alpha s of that
+    ! formula element (law_reactants', law_lebourlot12's) at the gas T [K], the grain's T_d [K] and bare fraction fb;
+    ! 0 if the chain's formula has no such element. Sticking and grain-assisted recombination are exclusive outcomes of
+    ! one collision (review P3): the grain recombination of such an ion is scaled by 1 - alpha s, and RTZ's WD01 fit
+    ! loses the growth's ion uptake (dust_interface's gsd_precool). For the key element this is the growth's own
+    ! sticking; the partners, taken stoichiometrically, stick less often than their alpha s (an upper bound: labelled).
+    ! gsd_growth_vbar: the element's mean thermal speed sqrt(8 kT / (pi m)) [cm s^-1] (law_finish's), 0 if absent.
+    !------------------------------------------------------------
+    real(dp) function gsd_growth_stick(ic, iz, T, Td, fb)
+        integer, intent(in) :: ic, iz
+        real(dp), intent(in) :: T, Td, fb
+        integer :: k
+        gsd_growth_stick = 0d0
+        do k = 1, xc(ic)%nf
+            if (xc(ic)%Z(k) /= iz) cycle
+            if (opt_law == LAW_ID_LB12) then
+                gsd_growth_stick = lb12(T) * ice_fac(fb)
+            else
+                gsd_growth_stick = ramp_alpha(ic, low_alpha(ic, k, T), Td) * ice_fac(fb)
+            end if
+            return
+        end do
+    end function gsd_growth_stick
+
+    real(dp) function gsd_growth_vbar(ic, iz, T)
+        integer, intent(in) :: ic, iz
+        real(dp), intent(in) :: T
+        integer :: k
+        gsd_growth_vbar = 0d0
+        do k = 1, xc(ic)%nf
+            if (xc(ic)%Z(k) == iz) gsd_growth_vbar = sqrt(8d0 * KB_V * T / (PI * xc(ic)%m_g(k)))
+        end do
+    end function gsd_growth_vbar
 
     subroutine law_lebourlot12(ic)
         integer, intent(in) :: ic
@@ -1171,6 +1224,9 @@ contains
                 write(u_out,'(*(ES25.16E3))') t2
                 write(u_out,'(*(ES25.16E3))') (cond_alpha(0, max(Td(i), 1d0)), i = 1, nb)
                 write(u_out,'(*(ES25.16E3))') (vap_flux(0, Td(i)), i = 1, nb)
+                do i = 1, nb
+                    write(u_out,'(*(ES25.16E3))') (gsd_growth_stick(0, xc(0)%Z(k), T, Td(i), fb(i)), k = 1, nf)
+                end do
                 deallocate(radii, t1, t2)
                 return
             end if

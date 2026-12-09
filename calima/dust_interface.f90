@@ -607,7 +607,7 @@ contains
         ! The cooling solver's T(1 +- 1e-5) calls (rtg_dT_calls) keep the substep's a*, w, T_d and emission; the charge
         ! is served (charge_rtgroups) and the collisional heating taken at their T_gas.
         use dust_gsd_update, only: gsd_nchain, chains, chain_d1
-        use dust_gsd_exchange, only: gsd_bare_fraction
+        use dust_gsd_exchange, only: gsd_bare_fraction, gsd_growth_stick, gsd_growth_vbar
         use dust_gsd_pieces, only: gsd_pieces_t, gsd_pieces, GSD_NBMAX
         use dust_gsd_charging, only: gsd_area_nodes
         use dust_gsd_optics, only: gsd_tdust, gsd_bg_power
@@ -617,8 +617,8 @@ contains
         use rt_parameters, only: rt_isIR
         use dust_commons, only: sigca_dust
 #ifdef RTZ
-        use rt_parameters, only: rtz_equilibrium_test, rtz_single_cell_test
-        use dust_charging, only: rtgroups_gsd_neff, rtgroups_gsd_ions
+        use rt_parameters, only: rtz_equilibrium_test, rtz_single_cell_test, rtz_include_dust_recombination
+        use dust_charging, only: rtgroups_gsd_neff, rtgroups_gsd_ions, rtgroups_gsd_dz
 #endif
         implicit none
         class(DustChemistryInfo), intent(inout) :: dinfo
@@ -636,6 +636,7 @@ contains
         real(dp), dimension(1:size(nElement)) :: n_z1, m_z1
         integer :: ic, i, j, g, jc, jd, ii
         logical :: need_T, need_Z, dT_call
+        real(dp), dimension(-1:1) :: dg1
 
         dT_call = rtg_dT_calls
         do ii = 1, ndust
@@ -687,7 +688,7 @@ contains
                 dinfo%gsd_pz_T(ii) = Tk
             end do
         end if
-        if (rec .and. co%has_alpha) then
+        if (rec .and. co%has_alpha .and. .not. gsd_growth) then
             dinfo%rec_ion_rate = 0d0
             do ii = 1, ndust
                 if (dinfo%rho_dust(ii) <= 0d0) cycle
@@ -778,6 +779,55 @@ contains
             do ii = 1, ndust
                 dinfo%gsd_fbare(ii) = gsd_bare_fraction(max(nElement(8), 0d0), Tk, G0_total, dinfo%T_dust(ii))
             end do
+        end if
+
+        ! 5c. growth (review P3): an ion that hits a grain sticks (the growth law's alpha s) or recombines and leaves,
+        ! never both. The grain-assisted recombination w alpha of an ion whose element the bin's chain takes up is
+        ! scaled by 1 - alpha s (gsd_growth_stick, at the bin's T_d and bare fraction); on RTZ's WD01-fit path (no
+        ! dust_ion_recombination) the growth's uptake of the singly charged ions, sum_b area_b vbar alpha s D_1,b per ion
+        ! (D_1 from the bin's charge record, as gsd_charge_focus takes it), comes off the fit's X+ -> X (rtz_cooling_module,
+        ! floored at 0). The partners' alpha s is an upper bound on their sticking (labelled; gsd_growth_stick).
+        if (gsd_growth) then
+            if (rec .and. co%has_alpha) then
+                dinfo%rec_ion_rate = 0d0
+                do ic = 1, gsd_nchain
+                    do ii = chain_d1(ic), chain_d1(ic) + chains(ic)%nb - 1
+                        if (dinfo%rho_dust(ii) <= 0d0) cycle
+                        do j = 1, RTG_NRI
+                            dinfo%rec_ion_rate(RI_ATOMIC(j)) = dinfo%rec_ion_rate(RI_ATOMIC(j)) + dinfo%gsd_w(ii) * &
+                                & co%alpha(j, ii) * (1d0 - gsd_growth_stick(ic, RI_ATOMIC(j), Tk, dinfo%T_dust(ii), &
+                                & dinfo%gsd_fbare(ii)))
+                        end do
+                    end do
+                end do
+            end if
+#ifdef RTZ
+            if (.not. dT_call) then
+                dinfo%gsd_ion_stick = 0d0
+                if (rtz_include_dust_recombination .and. .not. dust_ion_recombination) then
+                    do ic = 1, gsd_nchain
+                        do ii = chain_d1(ic), chain_d1(ic) + chains(ic)%nb - 1
+                            if (dinfo%rho_dust(ii) <= 0d0) cycle
+                            sc = 1d0
+                            if (dinfo%gsd_pz_kind(ii) == 1) then
+                                sc = rtgroups_gsd_dz(dinfo%gsd_astar(ii), dinfo%gsd_pz_T(ii), 1d0, dinfo%gsd_pz_lo(ii), &
+                                    & dinfo%gsd_pz_n(ii), dinfo%gsd_pz(:, ii))
+                            else if (dinfo%gsd_pz_kind(ii) == 2) then
+                                dg1 = 1d0
+                                call compute_Coulomb_focusing_ions(ii, dinfo%gsd_pz_T(ii), dinfo%gsd_pz_zm(ii), &
+                                    & dinfo%gsd_pz_zs(ii), 1, dg1, a_cm=dinfo%gsd_astar(ii))
+                                sc = dg1(1)
+                            end if
+                            do j = 1, RTG_NRI
+                                dinfo%gsd_ion_stick(RI_ATOMIC(j)) = dinfo%gsd_ion_stick(RI_ATOMIC(j)) + area(ii) * sc * &
+                                    & gsd_growth_vbar(ic, RI_ATOMIC(j), Tk) * gsd_growth_stick(ic, RI_ATOMIC(j), Tk, &
+                                    & dinfo%T_dust(ii), dinfo%gsd_fbare(ii))
+                            end do
+                        end do
+                    end do
+                end if
+            end if
+#endif
         end if
 
         ! 6. H2 formation on the grains' area

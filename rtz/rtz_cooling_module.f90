@@ -931,7 +931,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       real(dp):: dUU, fracMax
       real(dp):: mu, TK, ne, neInit
       !  real(dp):: xHI,dxHI, xH2=0d0,dXH2=0d0, xHeI,dxHeI
-      real(dp):: Crate, Crate_prime, Crate_prime_a, Crate_prime_b, dCdT2, X_nHkb, rate, dRate, cr, de=0d0
+      real(dp):: Crate, Crate_prime, Crate_prime_a, Crate_prime_b, dCdT2, X_nHkb, rate, dRate, cr, de=0d0, rgr
       real(dp), dimension(1:50):: prime_cooling_rates            ! the rates of the T(1 +- 1e-5) calls (unsaved)
       character(len=20), dimension(1:50):: prime_cooling_rates_names
       type(TIndepHeat):: t_indep                                 ! all_cooling's T-independent terms at T, for the dC/dT calls
@@ -2605,7 +2605,12 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 #endif
                   else if (iIon.lt.n_ions) then 
                      ! cr = cr + (dust_recombination(iIon+1, iElement, TK, UV_background_G0, ne) * dust_effective_number_density * dXion(iElement,iIon+1))
-                     cr = cr + (saved_rates(iIon+1,3) * dust_effective_number_density * dXion(iElement,iIon+1))
+                     rgr = saved_rates(iIon+1,3) * dust_effective_number_density
+#if NGSD > 0
+                     ! NGSD=1 growth: the X+ the GSD's grains take up do not recombine (review P3; floored at 0)
+                     if (iIon == 1) rgr = max(rgr - dust_helper%gsd_ion_stick(iElement), 0d0)
+#endif
+                     cr = cr + rgr * dXion(iElement,iIon+1)
                   end if
                end if
 
@@ -2691,7 +2696,11 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 #endif
                   else if (iIon .gt. 1) then 
                      ! de = de + (dust_recombination(iIon, iElement, TK, UV_background_G0, ne) * dust_effective_number_density)
-                     de = de + (saved_rates(iIon,3) * dust_effective_number_density)
+                     rgr = saved_rates(iIon,3) * dust_effective_number_density
+#if NGSD > 0
+                     if (iIon == 2) rgr = max(rgr - dust_helper%gsd_ion_stick(iElement), 0d0)
+#endif
+                     de = de + rgr
                   end if
                end if
 
