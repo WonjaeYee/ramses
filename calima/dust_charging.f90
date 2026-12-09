@@ -5812,7 +5812,7 @@ module dust_charging
         real(dp), allocatable :: lnf(:)
         type(PchipG) :: pg
         integer :: hi, klo, khi, j, k1, k2, kq, q, nwin
-        real(dp) :: m, sm
+        real(dp) :: m, sm, up0, dn0, up1, dn1
         logical :: use_model
         ok = .false.
         n = 0
@@ -5862,13 +5862,20 @@ module dust_charging
         end if
         allocate(lnf(0:hi - lo))
         lnf(0) = 0d0
-        do j = 1, hi - lo
-            if (use_model) then
+        if (use_model) then
+            do j = 1, hi - lo
                 lnf(j) = lnf(j - 1) + pg_value(pg, dble(lo + j - 1))
-            else
-                lnf(j) = lnf(j - 1) + g_ud(pz_cell, lo + j - 1)
-            end if
-        end do
+            end do
+        else if (hi > lo) then
+            ! g_ud(Z) = ln Up(Z) - ln Down(Z + 1) with one ud_int per charge: Up(Z) kept from the call at Z, Down(Z + 1)
+            ! from the call at Z + 1 (g_ud calls both at every Z: the same numbers, half the calls)
+            call ud_int(pz_cell, lo, up0, dn0)
+            do j = 1, hi - lo
+                call ud_int(pz_cell, lo + j, up1, dn1)
+                lnf(j) = lnf(j - 1) + (log(max(up0, RTG_TINY)) - log(max(dn1, RTG_TINY)))
+                up0 = up1
+            end do
+        end if
         m = maxval(lnf)
         lnf = lnf - m
         k1 = -1
