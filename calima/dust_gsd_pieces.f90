@@ -91,6 +91,7 @@ module dust_gsd_pieces
         end function cbrt
     end interface
 
+    public :: gsd_area_nodes
     public :: gsd_chain_set, gsd_pieces_select, gsd_pieces, gsd_nodes, gsd_ip, gsd_mom, gsd_cubic_p, gsd_np_interp, &
         & gsd_beta_reset, gsd_cbrt, &
         & gsd_expm1, gsd_log1p
@@ -779,6 +780,45 @@ contains
             hz = (1d0 + e) / e - 1d0 / z
         end if
     end subroutine lphi_h
+
+    !------------------------------------------------------------
+    ! The area nodes of a chain's bins: a*(i) = int a^3 dN / int a^2 dN [cm] from the closure's pieces, and the
+    ! weights w(i) = int a^2 dN / a*^2 [cm^-3]; an empty bin (N = 0, or no area) gets the bin's centre (the radius of
+    ! its geometric mean mass) and w = 0 (pyCALIMA closures.area_node; dust_gsd_charging re-exports it). P: the
+    ! pieces of (N, M) (gsd_pieces).
+    !------------------------------------------------------------
+    subroutine gsd_area_nodes(ch, N, P, astar, w)
+        type(gsd_chain_t), intent(in) :: ch
+        real(dp), dimension(:), intent(in) :: N
+        type(gsd_pieces_t), intent(in) :: P
+        real(dp), dimension(:), intent(out) :: astar, w
+        integer :: i, k
+        real(dp) :: b2, b3, a2, a3, aL
+        do i = 1, ch%nb
+            b2 = 0d0
+            b3 = 0d0
+            do k = 1, GSD_KP
+                if (P%n(k,i) == 0d0) cycle
+                if (P%sp(k,i)) then
+                    b2 = b2 + P%n(k,i) * P%u1(k,i)**2
+                    b3 = b3 + P%n(k,i) * P%u1(k,i)**3
+                else
+                    b2 = b2 + P%A(k,i) * gsd_ip(P%lam(k,i) + 2d0, P%u1(k,i), P%u2(k,i))
+                    b3 = b3 + P%A(k,i) * gsd_ip(P%lam(k,i) + 3d0, P%u1(k,i), P%u2(k,i))
+                end if
+            end do
+            aL = ch%a_e(i-1)
+            a2 = b2 * aL**2
+            a3 = b3 * aL**3
+            if (N(i) > 0d0 .and. a2 > 0d0) then
+                astar(i) = a3 / a2
+                w(i) = a2 / astar(i)**2
+            else
+                astar(i) = gsd_cbrt(sqrt(ch%m_e(i-1) * ch%m_e(i)) / ch%mfac)
+                w(i) = 0d0
+            end if
+        end do
+    end subroutine gsd_area_nodes
 
     ! integral of u^lam du over [u1, u2] (0 if empty)
     real(dp) function gsd_ip(lam, u1, u2)

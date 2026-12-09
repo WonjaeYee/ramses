@@ -13,6 +13,8 @@ module dustbin_types
     ! NGSD=1: the Coulomb-explosion samples per chain, at most GSD_XMAX per dust bin (its area node, its radius
     ! tables, the chain's lower edge; 17 radii per bin at most)
     integer, parameter :: GSD_XMAX = 19
+    ! NGSD=1, process 3b: the charges of a bin's kept charge distribution P(Z), the growth's Coulomb factor
+    integer, parameter :: GSD_NPZ = 1024
 #endif
 
     ! ==== Dust table derived type ====
@@ -105,6 +107,14 @@ module dustbin_types
         ! NGSD=1 with the area-node charge: every bin's <Z> and sigma at its area node in the substep's main precool
         ! call (the collisions' charges; the T(1 +- 1e-5) calls do not change them)
         real(dp),dimension(:),allocatable :: gsd_zm, gsd_zs
+        ! NGSD=1 with growth (RAMSES process 3b; gsd_precool -> gsd_cell_update): every bin's bare fraction f_bare at its
+        ! T_d, and the charge its exchange focuses with: gsd_pz_kind 1, P(Z) on the charges gsd_pz_lo .. gsd_pz_lo +
+        ! gsd_pz_n - 1 (gsd_pz, normalised) of the solve at gsd_pz_T [K]; 2, no P(Z) (the compact no-photon table,
+        ! WDB06isrf, or a P(Z) wider than GSD_NPZ): <Z>, sigma (gsd_pz_zm, gsd_pz_zs) at gsd_pz_T, staging's Gaussian
+        ! WD99 factors at a* (labelled, counted); 0 none yet
+        real(dp),dimension(:),allocatable :: gsd_fbare, gsd_pz_T, gsd_pz_zm, gsd_pz_zs
+        integer,dimension(:),allocatable :: gsd_pz_kind, gsd_pz_lo, gsd_pz_n
+        real(dp),dimension(:,:),allocatable :: gsd_pz
 #endif
         real(dp),dimension(:),allocatable :: n_pah ! PAH number density
         real(dp),dimension(:),allocatable :: Z_dust ! Dust median charge
@@ -643,6 +653,13 @@ contains
         if (allocated(this%gsd_zm)) deallocate(this%gsd_zm, this%gsd_zs)
         allocate(this%gsd_zm(1:this%ndust), this%gsd_zs(1:this%ndust))
         this%gsd_zm = 0d0; this%gsd_zs = 0d0
+        if (allocated(this%gsd_fbare)) deallocate(this%gsd_fbare, this%gsd_pz_T, this%gsd_pz_zm, this%gsd_pz_zs, &
+                                                  this%gsd_pz_kind, this%gsd_pz_lo, this%gsd_pz_n, this%gsd_pz)
+        allocate(this%gsd_fbare(1:this%ndust), this%gsd_pz_T(1:this%ndust), this%gsd_pz_zm(1:this%ndust), &
+                 this%gsd_pz_zs(1:this%ndust), this%gsd_pz_kind(1:this%ndust), this%gsd_pz_lo(1:this%ndust), &
+                 this%gsd_pz_n(1:this%ndust), this%gsd_pz(1:GSD_NPZ, 1:max(this%ndust,1)))
+        this%gsd_fbare = 1d0; this%gsd_pz_T = 0d0; this%gsd_pz_zm = 0d0; this%gsd_pz_zs = 0d0
+        this%gsd_pz_kind = 0; this%gsd_pz_lo = 0; this%gsd_pz_n = 0; this%gsd_pz = 0d0
         if (allocated(this%gsd_xn)) deallocate(this%gsd_xn, this%gsd_xa, this%gsd_xk)
         allocate(this%gsd_xn(1:max(this%ndust,1)), this%gsd_xa(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)), &
                  this%gsd_xk(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)))

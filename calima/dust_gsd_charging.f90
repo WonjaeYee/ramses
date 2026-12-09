@@ -15,7 +15,7 @@
 ! chain's material (the tables' code, 1 graphite or 2 silicate) one for all its radii.
 !
 ! Mirror: pyCALIMA gsd.closures.area_node (a*, w), gsd.charging.AreaNodeCharging (the tables, the blend at a*).
-! Empty at NGSD=0. gsd_update_test's operations 15-16 (gsd_charge_test_op, through dust_gsd_update's gsd_test_op):
+! Empty at NGSD=0. gsd_update_test's operations 15-23 (gsd_charge_test_op, through dust_gsd_update's gsd_test_op):
 !   15                                 -> per bin: a*, w, the area pi w a*^2
 !   16 nfile; nfile lines, one radius table each; the radii per bin (nb)   -> per bin: dust_charging's node set-up at
 !                                         a* (rtgroups_gsd_info: the bracket, w_ln, cl, ch, W, Zmin, Zmax, the
@@ -30,13 +30,25 @@
 !                                         solve): k, Z*, sigma, Z_c, the window's lowest charge, ln P(Z_c - 1), Up, 1;
 !                                         then per bin, after its full solve at a*, at each of its radius tables: the
 !                                         radius, then as above
+!   22 nset; per set op 17's lines and a line 'zt nrep' -> per set and bin (after an op 16), the precool's solve at a*
+!                                         (LG5, or the full solve where it does not fit; no alpha): for 'exact' and
+!                                         'model' (dust_charging's rtgroups_gsd_pz) a line 'lo n D_1 .. D_zt us' (us:
+!                                         microseconds of the P(Z) and the D_z, nrep repeats) and a line P(1:n)
 !   23 nset; per line 'material a G0 T n_e n_eff'  -> the charge without local photons (dust_gsd_isrf_test_op)
+!
+! The growth law's Coulomb factors (gsd_charge_focus, RAMSES process 3b): D_z,b = sum_Z P(Z) J~(Z, z; a*_b, T) over
+! the precool's record of P(Z) at bin b's area node (dust_charging's rtgroups_gsd_pz, the solve's T), for the stages
+! z = 1 .. zt; a stage z >= 2 is dropped (D = 0) where, for every formula element, x_z J~(Z_lo, z) <= 1e-13 (x_0 +
+! x_1 D_1), Z_lo the lowest charge of P(Z) (J~ is largest there): the omitted part of coul_e is below 1e-13. A bin
+! without a P(Z) (the compact no-photon table, WDB06isrf) takes staging's Gaussian WD99 factors at a* (labelled,
+! counted in gsd_focus_ngauss).
 !################################################################
 module dust_gsd_charging
 #if NGSD > 0
     use amr_parameters, only: dp
     use hydro_parameters, only: ndust
-    use dust_gsd_pieces, only: gsd_chain_t, gsd_pieces_t, GSD_KP, GSD_NBMAX, gsd_pieces, gsd_ip, gsd_cbrt
+    use dust_gsd_pieces, only: gsd_chain_t, gsd_pieces_t, GSD_KP, GSD_NBMAX, gsd_pieces, gsd_ip, gsd_cbrt, &
+        & gsd_area_nodes
     implicit none
     private
 
@@ -46,7 +58,10 @@ module dust_gsd_charging
     ! every chain's radius tables in dust_charging's rtr: chain ic's are rtr(tab1(ic) .. tab1(ic) + ntab(ic) - 1)
     integer, dimension(1:max(ndust,1)) :: tab1 = 0, ntab = 0
 
-    public :: gsd_charge_init, gsd_area_nodes, gsd_charge_test_op
+    public :: gsd_charge_init, gsd_area_nodes, gsd_charge_test_op, gsd_charge_focus
+
+    ! the growth law's Coulomb factors from staging's Gaussian (gsd_charge_focus: bins without a P(Z)), per rank
+    integer(kind=8), public :: gsd_focus_ngauss = 0
 
 contains
 
@@ -152,53 +167,63 @@ contains
         end subroutine misfit
     end subroutine gsd_charge_init
 
-    !------------------------------------------------------------
-    ! The area nodes of a chain's bins: a*(i) = int a^3 dN / int a^2 dN [cm] from the closure's pieces, and the
-    ! weights w(i) = int a^2 dN / a*^2 [cm^-3]; an empty bin (N = 0, or no area) gets the bin's centre (the radius of
-    ! its geometric mean mass) and w = 0 (pyCALIMA closures.area_node). P: the pieces of (N, M) (gsd_pieces).
-    !------------------------------------------------------------
-    subroutine gsd_area_nodes(ch, N, P, astar, w)
-        type(gsd_chain_t), intent(in) :: ch
-        real(dp), dimension(:), intent(in) :: N
-        type(gsd_pieces_t), intent(in) :: P
-        real(dp), dimension(:), intent(out) :: astar, w
-        integer :: i, k
-        real(dp) :: b2, b3, a2, a3, aL
-        do i = 1, ch%nb
-            b2 = 0d0
-            b3 = 0d0
-            do k = 1, GSD_KP
-                if (P%n(k,i) == 0d0) cycle
-                if (P%sp(k,i)) then
-                    b2 = b2 + P%n(k,i) * P%u1(k,i)**2
-                    b3 = b3 + P%n(k,i) * P%u1(k,i)**3
-                else
-                    b2 = b2 + P%A(k,i) * gsd_ip(P%lam(k,i) + 2d0, P%u1(k,i), P%u2(k,i))
-                    b3 = b3 + P%A(k,i) * gsd_ip(P%lam(k,i) + 3d0, P%u1(k,i), P%u2(k,i))
-                end if
-            end do
-            aL = ch%a_e(i-1)
-            a2 = b2 * aL**2
-            a3 = b3 * aL**3
-            if (N(i) > 0d0 .and. a2 > 0d0) then
-                astar(i) = a3 / a2
-                w(i) = a2 / astar(i)**2
-            else
-                astar(i) = gsd_cbrt(sqrt(ch%m_e(i-1) * ch%m_e(i)) / ch%mfac)
-                w(i) = 0d0
-            end if
-        end do
-    end subroutine gsd_area_nodes
 
     !------------------------------------------------------------
-    ! gsd_update_test's operations 15 and 16 (module header) on the case's chain ch and state (N, M)
+    ! The Coulomb factors D(1:nb, 0:zt) (D(:,0) = 1) of the chain whose first dust bin is d1 (module doc), from the
+    ! precool's record of its bins (kind, lo, npz, pz, Tpz, zm, zs, astar: dustbin_types' gsd_pz_*, gsd_astar) and the
+    ! stage fractions x(1:n_elements, 0:) of its formula elements iel(1:nf). charged false: a bin has no charge yet
+    ! (D None: neutral grains).
+    !------------------------------------------------------------
+    subroutine gsd_charge_focus(d1, nb, nf, iel, x, zt, kind, lo, npz, pz, Tpz, zm, zs, astar, D, charged)
+        use dust_charging, only: rtgroups_gsd_dz, rtgroups_gsd_jtilde, compute_Coulomb_focusing_ions
+        integer, intent(in) :: d1, nb, nf, zt
+        integer, dimension(:), intent(in) :: iel, kind, lo, npz
+        real(dp), dimension(:,0:), intent(in) :: x
+        real(dp), dimension(:,:), intent(in) :: pz
+        real(dp), dimension(:), intent(in) :: Tpz, zm, zs, astar
+        real(dp), dimension(:,0:), intent(out) :: D
+        logical, intent(out) :: charged
+        real(dp), dimension(-1:zt) :: Dg
+        real(dp) :: jmax
+        integer :: b, ii, z, k
+        logical :: keep
+        D(1:nb,0:zt) = 1d0
+        charged = zt >= 1
+        do b = 1, nb
+            if (kind(d1 + b - 1) == 0) charged = .false.
+        end do
+        if (.not. charged) return
+        do b = 1, nb
+            ii = d1 + b - 1
+            if (kind(ii) == 2) then
+                Dg = 1d0
+                call compute_Coulomb_focusing_ions(ii, Tpz(ii), zm(ii), zs(ii), zt, Dg, a_cm=astar(ii))
+                D(b,1:zt) = Dg(1:zt)
+                gsd_focus_ngauss = gsd_focus_ngauss + 1
+                cycle
+            end if
+            D(b,1) = rtgroups_gsd_dz(astar(ii), Tpz(ii), 1d0, lo(ii), npz(ii), pz(:,ii))
+            do z = 2, zt
+                jmax = rtgroups_gsd_jtilde(astar(ii), Tpz(ii), dble(lo(ii)), dble(z))
+                keep = .false.
+                do k = 1, nf
+                    if (x(iel(k),z) * jmax > 1d-13 * (x(iel(k),0) + x(iel(k),1) * D(b,1))) keep = .true.
+                end do
+                D(b,z) = 0d0
+                if (keep) D(b,z) = rtgroups_gsd_dz(astar(ii), Tpz(ii), dble(z), lo(ii), npz(ii), pz(:,ii))
+            end do
+        end do
+    end subroutine gsd_charge_focus
+
+    !------------------------------------------------------------
+    ! gsd_update_test's operations 15-17, 19, 22 and 23 (module header) on the case's chain ch and state (N, M)
     !------------------------------------------------------------
     subroutine gsd_charge_test_op(op, u_in, u_out, ch, N, M)
         use dust_commons, only: gsd_tables_dir
         use dust_gsd_isrf, only: gsd_isrf_init, gsd_isrf_test_op
         use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, &
             & rtgroups_solve_lg, rtgroups_solve_bin, rtgroups_lg_fits, RTGState, RTGResult, RTG_ALPHA_NONE, ISRF_ND, &
-            & rtgroups_gsd_explosion, rtgroups_gsd_bin_radii
+            & rtgroups_gsd_explosion, rtgroups_gsd_bin_radii, rtgroups_gsd_pz, rtgroups_gsd_dz
         use amr_commons, only: myid
         integer, intent(in) :: op, u_in, u_out
         type(gsd_chain_t), intent(in) :: ch
@@ -213,7 +238,11 @@ contains
         integer :: nrr
         type(RTGState) :: st
         type(RTGResult) :: rr
-        logical :: dgs, da
+        logical :: dgs, da, pzok
+        integer, parameter :: NPZT = 4096
+        real(dp) :: pzt(NPZT), dz(64)
+        integer :: zt, nrep, rep, lo, npz, iopt, z
+        integer(kind=8) :: c0, c1, crate
         nb = ch%nb
         pi = acos(-1d0)
         call gsd_pieces(ch, N(1:nb), M(1:nb), P)
@@ -301,6 +330,40 @@ contains
                         call rtgroups_gsd_explosion(i, rad19(j), Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), &
                             & cin(5), cin(7), 1d10, .true., zs, sg, kx, dx)
                         write(u_out,'(*(ES26.17E3))') rad19(j), kx, zs, sg, dx
+                    end do
+                end do
+            end do
+        case (22)
+            ! the growth law's P(Z) and Coulomb factors D_z at a*, options exact and model, on op 17's cell sets
+            read(u_in,*) i, nset
+            write(u_out,'(A,I3)') 'op', op
+            do iset = 1, nset
+                read(u_in,*) cin(1:7)
+                read(u_in,*) Ng(1:8)
+                read(u_in,*) egy(1:8)
+                read(u_in,*) zt, nrep
+                do i = 1, nb
+                    call rtgroups_gsd_node(i, astar(i))
+                    st = RTGState()
+                    if (rtgroups_lg_fits(i)) then
+                        call rtgroups_solve_lg(i, Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), cin(7), &
+                            & -huge(1d0), 0d0, RTG_ALPHA_NONE, rr, Dcl, dgs, with_D=.true.)
+                    else
+                        call rtgroups_solve_bin(i, Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), cin(7), &
+                            & -huge(1d0), st, 0d0, RTG_ALPHA_NONE, rr)
+                    end if
+                    do iopt = 1, 2
+                        call system_clock(c0, crate)
+                        do rep = 1, max(nrep, 1)
+                            call rtgroups_gsd_pz(i, iopt == 2, NPZT, lo, npz, pzt, pzok)
+                            do z = 1, zt
+                                dz(z) = rtgroups_gsd_dz(astar(i), cin(1), dble(z), lo, npz, pzt)
+                            end do
+                        end do
+                        call system_clock(c1)
+                        write(u_out,'(2I8,*(ES26.17E3))') lo, npz, dz(1:zt), &
+                            & 1d6 * dble(c1 - c0) / dble(crate) / dble(max(nrep, 1))
+                        write(u_out,'(*(ES26.17E3))') pzt(1:npz)
                     end do
                 end do
             end do

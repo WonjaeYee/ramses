@@ -266,6 +266,16 @@ module dust_charging
         logical :: tail_used                                ! alpha and the Coulomb factors from tail_sums
         integer :: nev, ev(NBUF)                            ! the slots lg_ev flags
     end type LGWindow
+#if NGSD > 0
+    ! NGSD=1, the growth law's P(Z) (rtgroups_gsd_pz, RAMSES process 3b): the last solve of a GSD bin (rtgroups_solve_bin,
+    ! rtgroups_solve_lg) leaves its cell (at the solve's T; valid while the bin's generation is pz_gen), its kind
+    ! (1: a full solve's discrete window pz_lo .. pz_hi, P in pz_win; 2: LG5, its window k0 .. k0 + nw - 2 and g there,
+    ! the outer nodes of a wide P(Z); 3: a full solve's wide P(Z)), Z* and sigma
+    type(CellState), save :: pz_cell
+    integer, save :: pz_bin = 0, pz_gen = -1, pz_kind = 0, pz_lo = 0, pz_hi = -1, pz_k0 = 0, pz_nw = 0, pz_nouter = 0
+    integer, save :: pz_kouter(2) = 0
+    real(dp), save :: pz_win(NBUF) = 0d0, pz_gg(0:LG_NWMAX - 2) = 0d0, pz_gouter(2) = 0d0, pz_zs = 0d0, pz_sg = 0d0
+#endif
 
     ! dust_debug: each charge solve's result checked (check_solve); a failing solve's record (lgx_bench's 68-double
     ! layout, tests/dust_charge/README.md) is appended to charge_check_<rank>.bin, at most CHK_MAX per rank
@@ -300,6 +310,7 @@ module dust_charging
     public :: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, rtgroups_gsd_radius, &
               rtgroups_gsd_as_bin
     public :: rtgroups_gsd_material, rtgroups_gsd_bin_radii, rtgroups_gsd_explosion
+    public :: rtgroups_gsd_pz, rtgroups_gsd_dz, rtgroups_gsd_jtilde
 #ifdef RTZ
     public :: rtgroups_gsd_neff, rtgroups_gsd_ions
 #endif
@@ -3174,6 +3185,9 @@ module dust_charging
         if (rtg(ii)%gsd .and. alpha_mode /= RTG_ALPHA_NONE .and. .not. rtg(ii)%zth_ok) call gsd_zth(ii)
 #endif
         call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
+#if NGSD > 0
+        if (rtg(ii)%gsd) call pz_keep_cell(cell, ii, 3)
+#endif
         want_d = dlnT > 0d0
         r%alpha = 0d0
         if (dust_debug) call rtgroups_record_inputs(rec, 0, ii, Np, egy, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, &
@@ -3196,6 +3210,14 @@ module dust_charging
             if (want_d) call discrete_dlnT()
             st%wlo = dble(lo)
             st%whi = dble(hi)
+#if NGSD > 0
+            if (rtg(ii)%gsd) then
+                pz_kind = 1
+                pz_lo = lo
+                pz_hi = hi
+                pz_win(1:hi - lo + 1) = b_P(lo - b_base:hi - b_base)
+            end if
+#endif
         else
             ! ... or of the wide P(Z)
             call wide_closure()
@@ -3204,6 +3226,12 @@ module dust_charging
         st%discrete = disc
         st%Zstar = Zs
         st%Zsigma = r%Zsigma
+#if NGSD > 0
+        if (rtg(ii)%gsd) then
+            pz_zs = r%Zstar
+            pz_sg = r%Zsigma
+        end if
+#endif
 
         ! 3. sens: d/d ln S and d/d ln N (pyCALIMA GroupChargingTable._sensitivities), and the anchor
         !    of rtgroups_predict
@@ -3921,6 +3949,9 @@ module dust_charging
         if (rtg(ii)%gsd .and. alpha_mode /= RTG_ALPHA_NONE .and. .not. rtg(ii)%zth_ok) call gsd_zth(ii)
 #endif
         call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
+#if NGSD > 0
+        if (rtg(ii)%gsd) call pz_keep_cell(cell, ii, 2)
+#endif
         w%want_dT = dlnT > 0d0
         w%want_alpha = alpha_mode /= RTG_ALPHA_NONE
         w%want_D = .true.
@@ -3973,6 +4004,18 @@ module dust_charging
             call anchor_state(cell, st, r, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
             st%atail = w%tail_used .and. w%want_alpha
         end if
+#if NGSD > 0
+        if (rtg(ii)%gsd) then
+            pz_k0 = w%k0
+            pz_nw = w%nw
+            pz_gg(0:w%nw - 2) = w%gg(0:w%nw - 2)
+            pz_nouter = w%nouter
+            pz_kouter(1:w%nouter) = w%kouter(1:w%nouter)
+            pz_gouter(1:w%nouter) = w%gouter(1:w%nouter)
+            pz_zs = r%Zstar
+            pz_sg = r%Zsigma
+        end if
+#endif
         call lg_clear(w)
         if (dust_debug) call check_solve(rec, r, Dcl, w%want_D .and. .not. dgauss, &
                                          merge(TAIL_D_FLOOR, 0d0, w%tail_used .and. w%want_D), 0d0, 0d0)
@@ -5734,6 +5777,148 @@ module dust_charging
         gam = GH_W(1)*gk(1) + GH_W(2)*gam + GH_W(3)*gk(2)
         lam = GH_W(1)*lk(1) + GH_W(2)*lam + GH_W(3)*lk(2)
     end subroutine gsd_wide_gh3
+
+    subroutine pz_keep_cell(cell, ii, kind)
+        ! the cell of GSD bin ii's solve, for rtgroups_gsd_pz (kind: 3 a full solve, 2 LG5; a discrete full solve sets 1)
+        implicit none
+        type(CellState), intent(in) :: cell
+        integer, intent(in) :: ii, kind
+        pz_cell = cell
+        pz_bin = ii
+        pz_gen = rtg(ii)%gen
+        pz_kind = kind
+        pz_nouter = 0
+    end subroutine pz_keep_cell
+
+    subroutine rtgroups_gsd_pz(ii, model, nmax, lo, n, P, ok)
+        ! NGSD=1 (RAMSES process 3b): P(Z) of GSD bin ii from its last solve (call it right after the solve, before
+        ! another solve or set_cell of the bin), for the growth law's Coulomb factors (the mirror: pyCALIMA
+        ! gsd.charging.ChargeState.exact_distribution, model_distribution). On the charges lo .. lo + n - 1, normalised,
+        ! trimmed where P < 1e-12 of its maximum (0 inside the range where trimmed):
+        !  - a discrete full solve with rtg_lattice off: its window;
+        !  - else (model false, or a full solve): g = ln Up(Z) - ln Down(Z + 1) (g_ud) on every charge within
+        !    8 sigma + 10 of Z*, ln P its cumulative sum (exact);
+        !  - model, an LG5 solve: g from the solve's own model (tail_sums' nodes: the window, the kink charges -2 .. 1
+        !    within the range, wide_moments' outer nodes, two charges between Z = 1 and the window; PCHIP, linear
+        !    beyond) on the same charges.
+        ! ok false (n = 0): no solve of this bin left its cell, or more than nmax charges
+        implicit none
+        integer, intent(in) :: ii, nmax
+        logical, intent(in) :: model
+        integer, intent(out) :: lo, n
+        real(dp), intent(out) :: P(:)
+        logical, intent(out) :: ok
+        real(dp), parameter :: LN_TAIL = log(1d-12)
+        real(dp), allocatable :: lnf(:)
+        type(PchipG) :: pg
+        integer :: hi, klo, khi, j, k1, k2, kq, q, nwin
+        real(dp) :: m, sm
+        logical :: use_model
+        ok = .false.
+        n = 0
+        lo = 0
+        if (pz_bin /= ii .or. pz_gen /= rtg(ii)%gen) return
+        if (pz_kind == 1 .and. .not. rtg_lattice) then
+            n = pz_hi - pz_lo + 1
+            if (n > nmax) then
+                n = 0
+                return
+            end if
+            lo = pz_lo
+            P(1:n) = pz_win(1:n)
+            ok = .true.
+            return
+        end if
+        klo = nint(rtg(ii)%Zmin)
+        khi = nint(rtg(ii)%Zmax)
+        lo = max(klo, floor(pz_zs - 8d0*pz_sg - 10d0))
+        hi = min(khi, ceiling(pz_zs + 8d0*pz_sg + 10d0))
+        use_model = model .and. pz_kind == 2
+        if (use_model) then
+            nwin = pz_nw - 1
+            pg%n = 0
+            do j = 0, nwin - 1
+                call pg_add(pg, dble(pz_k0 + j), pz_gg(j))
+            end do
+            do kq = -2, 1
+                if (kq >= pz_k0 .and. kq <= pz_k0 + nwin - 1) cycle
+                if (kq < klo .or. kq + 1 > khi .or. kq < lo .or. kq > hi - 1) cycle
+                call pg_add(pg, dble(kq), g_ud(pz_cell, kq))
+            end do
+            do q = 1, pz_nouter
+                if (pz_kouter(q) < klo .or. pz_kouter(q) + 1 > khi) cycle
+                if (pg_has(pg, dble(pz_kouter(q)))) cycle
+                call pg_add(pg, dble(pz_kouter(q)), pz_gouter(q))
+            end do
+            if (pz_k0 > 1 .and. lo <= 1) then
+                do q = 1, 2
+                    kq = nint(1d0 + dble(pz_k0 - 1)*dble(q)/3d0)
+                    if (kq <= 1 .or. kq >= pz_k0) cycle
+                    if (pg_has(pg, dble(kq))) cycle
+                    call pg_add(pg, dble(kq), g_ud(pz_cell, kq))
+                end do
+            end if
+            call pg_build(pg)
+        end if
+        allocate(lnf(0:hi - lo))
+        lnf(0) = 0d0
+        do j = 1, hi - lo
+            if (use_model) then
+                lnf(j) = lnf(j - 1) + pg_value(pg, dble(lo + j - 1))
+            else
+                lnf(j) = lnf(j - 1) + g_ud(pz_cell, lo + j - 1)
+            end if
+        end do
+        m = maxval(lnf)
+        lnf = lnf - m
+        k1 = -1
+        k2 = -1
+        do j = 0, hi - lo
+            if (lnf(j) > LN_TAIL) then
+                if (k1 < 0) k1 = j
+                k2 = j
+            end if
+        end do
+        n = k2 - k1 + 1
+        if (n > nmax .or. k1 < 0) then
+            n = 0
+            deallocate(lnf)
+            return
+        end if
+        sm = 0d0
+        do j = k1, k2
+            P(j - k1 + 1) = 0d0
+            if (lnf(j) > LN_TAIL) P(j - k1 + 1) = exp(lnf(j))
+            sm = sm + P(j - k1 + 1)
+        end do
+        P(1:n) = P(1:n)/sm
+        lo = lo + k1
+        deallocate(lnf)
+        ok = .true.
+    end subroutine rtgroups_gsd_pz
+
+    real(dp) function rtgroups_gsd_jtilde(a, T, Z, q)
+        ! DS87's J-tilde (ds87_J, with the image potential) of a grain of radius a [cm] and charge Z for an impactor of
+        ! charge q at T [K] (tau = a k T / (q e)^2, ds87_tau's floors)
+        implicit none
+        real(dp), intent(in) :: a, T, Z, q
+        rtgroups_gsd_jtilde = ds87_J(Z, q, max(a*RTG_KB*T / max(q*q*RTG_ESTATC*RTG_ESTATC, RTG_TINY), RTG_TINY))
+    end function rtgroups_gsd_jtilde
+
+    real(dp) function rtgroups_gsd_dz(a, T, q, lo, n, P)
+        ! the Coulomb factor <J~(Z, q)> over P(Z) on the charges lo .. lo + n - 1 (rtgroups_gsd_pz) of a grain of radius
+        ! a [cm] at T [K] (the mirror: ChargeState.ion_focusing)
+        implicit none
+        real(dp), intent(in) :: a, T, q, P(:)
+        integer, intent(in) :: lo, n
+        real(dp) :: tau
+        integer :: k
+        tau = max(a*RTG_KB*T / max(q*q*RTG_ESTATC*RTG_ESTATC, RTG_TINY), RTG_TINY)
+        rtgroups_gsd_dz = 0d0
+        do k = 1, n
+            if (P(k) > 0d0) rtgroups_gsd_dz = rtgroups_gsd_dz + P(k)*ds87_J(dble(lo + k - 1), q, tau)
+        end do
+    end function rtgroups_gsd_dz
 
 #ifdef RTZ
     real(dp) function rtgroups_gsd_neff(nElement, xelem_ions) result(n_eff)
