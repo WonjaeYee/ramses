@@ -842,7 +842,7 @@ contains
         ! density and mass that n_eff sums: rtgroups_gsd_ions) and per bin ('GSD5 bin': i, N, M, a*, w, the
         ! solve's <Z>, sigma, Gamma, Lambda + auto, discrete, s, the blend's optical bin and weight, the absorbed power,
         ! the energy terms per gram at T_d, T_d, the emission per gram, the collisional heating and emission per
-        ! volume; 'GSD5 csa': i, the blended csa and the two pseudo-bins' rows)
+        ! volume; 'GSD5 csa': i, the blended csa and the two pseudo-bins' rows; with growth 'GSD5 rec': P3's rates)
         if (rtz_single_cell_test .and. .not. dT_call) then
             call rtgroups_gsd_ions(nElement, xelem_ions, n_z1, m_z1)
             write(*,'(A,*(ES25.16E3))') 'GSD5 cell ', Tk, ne, rtgroups_gsd_neff(nElement, xelem_ions), 0d0, &
@@ -875,6 +875,10 @@ contains
                         dinfo%gsd_xa(1:dinfo%gsd_xn(ic), ic), dinfo%gsd_xk(1:dinfo%gsd_xn(ic), ic)
                 end do
             end if
+            ! with growth (review P3), per RTG ion (RI_ATOMIC): the grain recombination rec_ion_rate after the release
+            ! fraction (dust_ion_recombination) and the growth's uptake gsd_ion_stick (the WD01-fit path) [s^-1]
+            if (gsd_growth) write(*,'(A,*(ES25.16E3))') 'GSD5 rec ', &
+                (dinfo%rec_ion_rate(RI_ATOMIC(j)), j = 1, RTG_NRI), (dinfo%gsd_ion_stick(RI_ATOMIC(j)), j = 1, RTG_NRI)
         end if
 #endif
     contains
