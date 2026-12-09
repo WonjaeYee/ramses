@@ -599,9 +599,15 @@ contains
         !     potential, times (a* / asize)^2: labelled) w / M;
         !  5. per volume: Gamma, Lambda and the collisional heating times w, the emission per gram times M;
         !  6. H2 formation on the area pi w a*^2.
+        ! With growth (gsd_growth, RAMSES process 3b) the record also keeps, per bin, P(Z) at a* (charge_rtgroups, right
+        ! after its solve; the bins without one, from the compact no-photon table or WDB06isrf, their <Z> and sigma:
+        ! the Gaussian, labelled), the T_d of the empty bins (radiative: the mirror's balance has no energy terms
+        ! without grains) and the bare fraction at every bin's T_d (the mirror's bare_fraction_h09: n_O = nElement(8),
+        ! the local field G0_total, the gas T).
         ! The cooling solver's T(1 +- 1e-5) calls (rtg_dT_calls) keep the substep's a*, w, T_d and emission; the charge
         ! is served (charge_rtgroups) and the collisional heating taken at their T_gas.
         use dust_gsd_update, only: gsd_nchain, chains, chain_d1
+        use dust_gsd_exchange, only: gsd_bare_fraction
         use dust_gsd_pieces, only: gsd_pieces_t, gsd_pieces, GSD_NBMAX
         use dust_gsd_charging, only: gsd_area_nodes
         use dust_gsd_optics, only: gsd_tdust, gsd_bg_power
@@ -635,7 +641,8 @@ contains
         do ii = 1, ndust
             dinfo%n_dust(ii) = dinfo%rho_dust(ii) / dustbins_props(ii)%mgrain
         end do
-        need_T = dust_coll_cooling .or. H2ondust .or. ndust_processes > 0 .or. npah_processes > 0 .or. rt_isIR
+        need_T = dust_coll_cooling .or. H2ondust .or. ndust_processes > 0 .or. npah_processes > 0 .or. rt_isIR .or. &
+            & gsd_growth
 #ifdef RTZ
         need_T = need_T .or. rtz_equilibrium_test > 0 .or. rtz_single_cell_test
 #endif
@@ -667,6 +674,17 @@ contains
         if (need_Z) then
             if (.not. associated(charge_with_Np)) call charge_select()
             call charge_with_Np(dinfo, G0_total, Tk, ne, nElement, xelem_ions, Np, co)
+        end if
+        if (gsd_growth .and. .not. dT_call) then
+            ! the growth law's charge record: the bins whose charge left no P(Z) (charge_rtgroups: kind 1 from a solve,
+            ! kept where the charge was served) take their <Z> and sigma (Gaussian)
+            do ii = 1, ndust
+                if (dinfo%gsd_pz_kind(ii) == 1) cycle
+                dinfo%gsd_pz_kind(ii) = 2
+                dinfo%gsd_pz_zm(ii) = dinfo%Z_dust(ii)
+                dinfo%gsd_pz_zs(ii) = dinfo%Z_sigma(ii)
+                dinfo%gsd_pz_T(ii) = Tk
+            end do
         end if
         if (rec .and. co%has_alpha) then
             dinfo%rec_ion_rate = 0d0
@@ -715,7 +733,10 @@ contains
             dinfo%Prec_dust(ii) = 0d0
             dinfo%Pcoll_dust(ii) = 0d0
             dinfo%Prad_dust(ii) = 0d0
-            if (dinfo%rho_dust(ii) <= 0d0) cycle
+            if (dinfo%rho_dust(ii) <= 0d0) then
+                if (gsd_growth .and. .not. dT_call) call empty_tdust()
+                cycle
+            end if
             if (dust_pe_heating) then
                 dinfo%Pinj_dust(ii) = dinfo%gsd_w(ii) * co%Pinj(ii)
                 dinfo%Prec_dust(ii) = dinfo%gsd_w(ii) * co%Prec(ii)
@@ -750,6 +771,13 @@ contains
             dinfo%Prad_dust(ii) = Pe * dinfo%rho_dust(ii)
             if (dust_coll_cooling) dinfo%Pcoll_dust(ii) = dinfo%gsd_w(ii) * sc * coll_heating_eval(pre, Td)
         end do
+
+        ! 5b. the bare fraction at every bin's T_d (growth)
+        if (gsd_growth .and. .not. dT_call) then
+            do ii = 1, ndust
+                dinfo%gsd_fbare(ii) = gsd_bare_fraction(max(nElement(8), 0d0), Tk, G0_total, dinfo%T_dust(ii))
+            end do
+        end if
 
         ! 6. H2 formation on the grains' area
         if (H2ondust) then
@@ -906,6 +934,19 @@ contains
                 v(5) = merge(1d0, 0d0, rtg_last(ib)%r%discrete)
         end function rtg_last_out
 #endif
+        subroutine empty_tdust()
+            ! an empty bin ii's T_d (growth: the law's nodes and E(a) take every bin's): radiative, the absorbed power
+            ! per gram of its blend and the background's
+            power = 0d0
+            do g = 1, dinfo%nGroups
+                power = power + dinfo%Erad(g) * dinfo%csa_dust(ii, g)
+            end do
+            call gsd_bg_power(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), pbg, ubg)
+            power = power / dustbins_props(ii)%mgrain + dinfo%G0_background * pbg
+            call gsd_tdust(ii, dinfo%gsd_ko(ii), dinfo%gsd_to(ii), power, Td, Pe)
+            dinfo%T_dust(ii) = Td
+            gsd_pe(ii) = Pe
+        end subroutine empty_tdust
         real(dp) function grain_heat(T)
             ! the grains' energy terms per gram at dust temperature T (bin ii): (Lambda - Gamma) w / M and the
             ! collisional heating w H(a*, T) / M
@@ -936,7 +977,7 @@ contains
                                  rtgroups_predict, rtgroups_coulomb_ratio, isrf_lookup, isrf_have, rtgroups_solve_lg, &
                                  rtgroups_lg_fits, compute_Coulomb_focusing_ions, ISRF_DCHARGE
 #if NGSD > 0
-        use dust_charging, only: rtgroups_gsd_node
+        use dust_charging, only: rtgroups_gsd_node, rtgroups_gsd_pz
         use dust_gsd_isrf, only: gsd_isrf_lookup, gsd_isrf_mat
 #ifdef RTZ
         use dust_charging, only: rtgroups_gsd_neff
@@ -948,6 +989,7 @@ contains
         real(dp), intent(in) :: nElement(:), xelem_ions(:,:)
         real(dp), intent(in) :: Np(:)
         type(ChargeOut), intent(inout) :: co
+        logical :: pzok
         real(dp) :: zz, ss, gg, ll, Dj_guess(ISRF_ND)
         real(dp) :: n_Hp, n_Hep, n_Hepp, h
         type(RTGState), pointer :: st
@@ -1017,6 +1059,7 @@ contains
                 call gsd_isrf_lookup(gsd_isrf_mat(ii), dinfo%gsd_astar(ii), dinfo%G0_background, Tk, ne, &
                                      n_Hp, rr%Zmean, rr%Zsigma, rr%Gamma, rr%Lambda, co%D(:, ii), co%alpha(:, ii))
                 co%Dmode(ii) = 2
+                if (gsd_growth .and. .not. rtg_dT_calls) dinfo%gsd_pz_kind(ii) = 0      ! no P(Z): the Gaussian
             else if (no_local .and. .not. dust_ion_recombination .and. .not. gsd_bin) then
 #else
             if (no_local .and. .not. dust_ion_recombination .and. .not. gsd_bin) then
@@ -1137,6 +1180,19 @@ contains
                         co%D(:, ii) = st%Dratio
                         co%Dmode(ii) = 1      ! a ratio (a solve's absolute factors are turned into one)
                     end if
+#if NGSD > 0
+                    ! the growth law's P(Z) at a* (RAMSES process 3b), right after the solve (the explosion samples
+                    ! move the bin's cell later); none (wider than GSD_NPZ): the precool takes the Gaussian
+                    if (gsd_growth .and. .not. rtg_dT_calls) then
+                        call rtgroups_gsd_pz(ii, gsd_growth_focus == 'model', GSD_NPZ, dinfo%gsd_pz_lo(ii), &
+                                             dinfo%gsd_pz_n(ii), dinfo%gsd_pz(:, ii), pzok)
+                        dinfo%gsd_pz_kind(ii) = 0
+                        if (pzok) then
+                            dinfo%gsd_pz_kind(ii) = 1
+                            dinfo%gsd_pz_T(ii) = Tk
+                        end if
+                    end if
+#endif
                 end if
                 rtg_last(ii)%valid = .true.
                 rtg_last(ii)%T = Tk
@@ -1421,13 +1477,21 @@ contains
         !    with dust_eq_test sigma(n_H) and L(n_H) as compute_rate_caches), then thermal sputtering at the
         !    substep's gas temperature; the mass the grains lose goes back to the gas, every element in its
         !    fraction. If a chain's collisions do not reach dt, the substep is rejected (step_ok false).
+        !    With growth (gsd_growth, process 3b), last per chain the exchange (accretion and sublimation), with the
+        !    precool's record (T_d, f_bare, a*, P(Z): the Coulomb factors of the stages present now, gsd_charge_focus)
+        !    and the stage fractions x0 at the operator's start; a partner element taken below zero rejects the
+        !    substep. The stages of every element an exchange took up are rewritten from n0 x0 + dS (the uptake by
+        !    the flux shares, every return in the fractions x0); the others keep xelem_ions untouched.
         ! dUU is the larger of the ODE's and the operator's, each against its own start: the operator's from
         ! the elements and the chains' total masses with the ODE's trace floors (gsd_chain_duu: not bin by bin).
         ! A NaN/Inf from the operator is a bug (the operator is exact at any dt): it stops.
         ! In the RTZ single-cell replay (rtz_single_cell_test) every call prints the operator's inputs and
-        ! outputs (lines 'GSD3 in' and 'GSD3 out'), which tests/gsd_p3_onecell replays through the mirror.
-        use dust_gsd_update, only: gsd_cell_update, gsd_chain_duu
+        ! outputs (lines 'GSD3 in' and 'GSD3 out'), which tests/gsd_p3_onecell replays through the mirror; with
+        ! growth, per chain 'GSD3b in' and 'GSD3b out' (gsd_exchange_chain) and per rewritten element 'GSD3b ions'.
+        use dust_gsd_update, only: gsd_cell_update, gsd_chain_duu, gsd_nchain, chains, chain_d1
         use dust_gsd_collisions, only: gsd_gas_t
+        use dust_gsd_exchange, only: gsd_grow_t, gsd_exchange_formula, GSD_NFORM, GSD_ZMAX
+        use dust_gsd_charging, only: gsd_charge_focus
 #ifdef RTZ
         use rtz_module, only: elements
         use rt_parameters, only: rtz_single_cell_test
@@ -1444,6 +1508,7 @@ contains
         real(dp), dimension(1:n_elements,1) :: yg
         integer :: k, ii
         type(gsd_gas_t) :: gas
+        type(gsd_grow_t) :: gr
         logical :: trace, cok
 
         ! 1. the ODE, and the numbers at a fixed in-bin state
@@ -1459,10 +1524,13 @@ contains
                 dinfo%gsd_nt(k) = max(m1(k), 0d0)
             end if
         end do
-        if (.not. (gsd_sputtering .or. gsd_collisions)) return
+        if (.not. (gsd_sputtering .or. gsd_collisions .or. gsd_growth)) return
 
         ! 2. the cell operator
         n1 = nElement(1:n_elements)
+#ifdef RTZ
+        if (gsd_growth) call growth_inputs()
+#endif
         gas%T = dinfo%local_Tk
         gas%n_H = dinfo%local_nH
         if (dust_eq_test) then
@@ -1484,11 +1552,14 @@ contains
             dinfo%rho_dust(1:ndust), dinfo%gsd_nt(npah+1:npah+ndust)
 #endif
         call gsd_cell_update(dinfo%rho_dust, dinfo%gsd_nt(npah+1:npah+ndust), nElement, dinfo%local_Tk, dt, gas, cok, &
-            & trace, dinfo%gsd_xn, dinfo%gsd_xa, dinfo%gsd_xk, dinfo%gsd_astar, dinfo%gsd_zm, dinfo%gsd_zs)
+            & trace, dinfo%gsd_xn, dinfo%gsd_xa, dinfo%gsd_xk, dinfo%gsd_astar, dinfo%gsd_zm, dinfo%gsd_zs, gr)
         if (.not. cok) then
             step_ok = .false.
             return
         end if
+#ifdef RTZ
+        if (gsd_growth) call growth_stages()
+#endif
 #ifdef RTZ
         if (rtz_single_cell_test) write(*,'(A,*(ES25.16E3))') 'GSD3 out ', nElement(1:n_elements), &
             dinfo%rho_dust(1:ndust), dinfo%gsd_nt(npah+1:npah+ndust)
@@ -1513,6 +1584,60 @@ contains
         call trace_reference_masses(npah, yg, m1, m_el, m_bin)
         call bin_masses(dinfo, m2)
         dUU = max(dUU, gsd_chain_duu(m1(npah+1:npah+ndust), m2(npah+1:npah+ndust), x_trace * m_bin(npah+1:npah+ndust)))
+#endif
+#ifdef RTZ
+    contains
+        subroutine growth_inputs()
+            ! gr from the precool's record and the gas at the operator's start: x0(e, z) = xelem_ions(e, z+1)
+            ! normalised over the element's ion stages; per chain the highest stage present in its formula's gas
+            ! (the mirror's z_max) and the Coulomb factors of the stages up to it
+            integer :: ic, nf, e, z, zt, d1, nb
+            integer, dimension(1:GSD_NFORM) :: iel
+            real(dp), dimension(1:GSD_NFORM) :: pg
+            real(dp) :: sx
+            gr%n_H = dinfo%local_nH
+            gr%Td(1:ndust) = dinfo%T_dust(1:ndust)
+            gr%fb(1:ndust) = dinfo%gsd_fbare(1:ndust)
+            gr%astar(1:ndust) = dinfo%gsd_astar(1:ndust)
+            gr%x0 = 0d0
+            gr%dS = 0d0
+            gr%upt = .false.
+            do e = 1, n_elements
+                if (elements(e)%atomic_number < 3) cycle
+                sx = sum(xelem_ions(e, 1:elements(e)%n_ions))
+                if (sx > 0d0) gr%x0(e, 0:elements(e)%n_ions - 1) = xelem_ions(e, 1:elements(e)%n_ions) / sx
+            end do
+            do ic = 1, gsd_nchain
+                call gsd_exchange_formula(ic, nf, iel, pg)
+                zt = 0
+                do k = 1, nf
+                    do z = GSD_ZMAX, 1, -1
+                        if (gr%x0(iel(k), z) > 0d0) exit
+                    end do
+                    zt = max(zt, z)
+                end do
+                d1 = chain_d1(ic)
+                nb = chains(ic)%nb
+                gr%zt(ic) = zt
+                call gsd_charge_focus(d1, nb, nf, iel(1:nf), gr%x0, zt, dinfo%gsd_pz_kind, dinfo%gsd_pz_lo, &
+                    & dinfo%gsd_pz_n, dinfo%gsd_pz, dinfo%gsd_pz_T, dinfo%gsd_pz_zm, dinfo%gsd_pz_zs, dinfo%gsd_astar, &
+                    & gr%D(d1:d1 + nb - 1, 0:zt), gr%charged(ic))
+            end do
+        end subroutine growth_inputs
+        subroutine growth_stages()
+            ! the stages of every element an exchange took up: s_z = n0 x0_z + dS_z (>= 0 to round-off), normalised
+            integer :: e, ni
+            real(dp), dimension(0:GSD_ZMAX) :: sz
+            real(dp) :: ss
+            do e = 1, n_elements
+                if (.not. gr%upt(e)) cycle
+                ni = elements(e)%n_ions
+                sz(0:ni - 1) = max(n1(e) * gr%x0(e, 0:ni - 1) + gr%dS(e, 0:ni - 1), 0d0)
+                ss = sum(sz(0:ni - 1))
+                if (ss > 0d0) xelem_ions(e, 1:ni) = sz(0:ni - 1) / ss
+                if (rtz_single_cell_test) write(*,'(A,2I4,*(ES25.16E3))') 'GSD3b ions ', e, ni, xelem_ions(e, 1:ni)
+            end do
+        end subroutine growth_stages
 #endif
     end subroutine gsd_dust_update
 

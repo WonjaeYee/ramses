@@ -270,6 +270,74 @@ module dust_init
 #endif
         end if
 #endif
+        ! Accretion and sublimation are the growth law by the remap (calima/dust_gsd_exchange.f90, process 3b): the
+        ! mirror's 'reactants' and 'lebourlot12' laws, on the precool's per-bin T_d, bare fraction and area-node P(Z)
+        ! (process 5's GSD precool: RT and RTZ), with the constants in gsd_tables_dir (gsd_exchange_Chain_NN.dat)
+        if ((dust_accretion .or. dust_sublimation) .and. ndust > 0) then
+            if (trim(gsd_growth_law) /= 'reactants' .and. trim(gsd_growth_law) /= 'lebourlot12') then
+                if(myid==1)write(*,*)'Error: gsd_growth_law must be reactants or lebourlot12 (gd89: the mirror''s ', &
+                    & 'parity law only), not ', trim(gsd_growth_law)
+                check_params_dust=.false.
+            end if
+            if (trim(gsd_growth_sticking) /= 'esmerian26' .and. trim(gsd_growth_sticking) /= 'unity' .and. &
+                & trim(gsd_growth_sticking) /= 'constant' .and. trim(gsd_growth_sticking) /= 'lebourlot12') then
+                if(myid==1)write(*,*)'Error: gsd_growth_sticking must be esmerian26, unity, constant or lebourlot12, not ', &
+                    & trim(gsd_growth_sticking)
+                check_params_dust=.false.
+            end if
+            if (.not. (gsd_growth_alpha > 0d0 .and. gsd_growth_alpha <= 1d0)) then
+                if(myid==1)write(*,*)'Error: gsd_growth_alpha must lie in (0, 1]'
+                check_params_dust=.false.
+            end if
+            if (any(.not. (gsd_growth_scale > 0d0 .and. gsd_growth_scale < huge(1d0)))) then
+                if(myid==1)write(*,*)'Error: gsd_growth_scale must be finite and > 0'
+                check_params_dust=.false.
+            end if
+            if (len_trim(gsd_growth_ice) > 0 .and. trim(gsd_growth_ice) /= 'bare' .and. &
+                & trim(gsd_growth_ice) /= 'lebourlot12' .and. trim(gsd_growth_ice) /= 'none') then
+                if(myid==1)write(*,*)'Error: gsd_growth_ice must be empty (the law''s own), bare, lebourlot12 or none, not ', &
+                    & trim(gsd_growth_ice)
+                check_params_dust=.false.
+            end if
+            if (.not. (gsd_growth_sice0 >= 0d0 .and. gsd_growth_sice0 <= 1d0)) then
+                if(myid==1)write(*,*)'Error: gsd_growth_sice0 must lie in [0, 1]'
+                check_params_dust=.false.
+            end if
+            if (gsd_growth_sice0 /= 0d0 .and. .not. (trim(gsd_growth_ice) == 'bare' .or. &
+                & (len_trim(gsd_growth_ice) == 0 .and. trim(gsd_growth_law) == 'reactants'))) then
+                if(myid==1)write(*,*)'Error: gsd_growth_sice0 is used by the ice factor ''bare'' only'
+                check_params_dust=.false.
+            end if
+            if (trim(gsd_growth_co) /= 'auto' .and. trim(gsd_growth_co) /= 'cell' .and. &
+                & trim(gsd_growth_co) /= 'dubois' .and. trim(gsd_growth_co) /= 'none') then
+                if(myid==1)write(*,*)'Error: gsd_growth_co must be auto, cell, dubois or none, not ', trim(gsd_growth_co)
+                check_params_dust=.false.
+            end if
+#ifndef CO
+            if (trim(gsd_growth_co) == 'cell') then
+                if(myid==1)write(*,*)'Error: gsd_growth_co = ''cell'' needs -DCO (RTZ''s free gas excludes CO)'
+                check_params_dust=.false.
+            end if
+#endif
+            if (trim(gsd_growth_focus) /= 'exact' .and. trim(gsd_growth_focus) /= 'model') then
+                if(myid==1)write(*,*)'Error: gsd_growth_focus must be exact or model, not ', trim(gsd_growth_focus)
+                check_params_dust=.false.
+            end if
+            if (dust_acc_coulomb) then
+                if(myid==1)write(*,*)'Error: dust_acc_coulomb is not available with NGSD=1 (the growth law focuses ', &
+                    & 'every ion stage through the area-node P(Z): gsd_growth_focus)'
+                check_params_dust=.false.
+            end if
+            if (len_trim(gsd_tables_dir) == 0) then
+                if(myid==1)write(*,*)'Error: NGSD=1 accretion/sublimation need gsd_tables_dir (gsd_exchange_Chain_NN.dat)'
+                check_params_dust=.false.
+            end if
+#if !defined(RT) || !defined(RTZ)
+            if(myid==1)write(*,*)'Error: NGSD=1 accretion/sublimation need RT and RTZ (the GSD precool''s T_d, bare ', &
+                & 'fraction and area-node P(Z); RTZ''s ion stages)'
+            check_params_dust=.false.
+#endif
+        end if
 #endif
         ! The drag law, decoded once: the TVA kernels test draine_on and draine_pz
         select case (trim(drag_model))
@@ -709,6 +777,8 @@ module dust_init
         gsd_sputtering = dust_sputtering .and. ndust > 0
         ! and coagulation and shattering the two-moment collision operator (calima/dust_gsd_collide.f90)
         gsd_collisions = (dust_coagulation .or. dust_shattering) .and. ndust > 0
+        ! and accretion and sublimation the growth law by the remap (calima/dust_gsd_exchange.f90, process 3b)
+        gsd_growth = (dust_accretion .or. dust_sublimation) .and. ndust > 0
         ! the Coulomb explosion needs the area-node charge (RT)
 #ifdef RT
         gsd_coulomb_explosion = gsd_coulomb_explosion .and. ndust > 0 .and. trim(charging_model) == 'WDB06rt'
@@ -720,13 +790,13 @@ module dust_init
 #endif
 #endif
         if (ndust > 0) then
-            if (dust_accretion) then
+            if (dust_accretion .and. .not. gsd_growth) then
                 ndust_processes = ndust_processes + 1
             end if
             if (dust_sputtering .and. .not. gsd_sputtering) then
                 ndust_processes = ndust_processes + 1
             end if
-            if (dust_sublimation) then
+            if (dust_sublimation .and. .not. gsd_growth) then
                 ndust_processes = ndust_processes + 1
             end if
             if (dust_coagulation .and. .not. gsd_collisions) then
@@ -741,7 +811,7 @@ module dust_init
             if (ndust_processes > 0) then
                 allocate(dust_processes_list(1:ndust_processes))
                 ndust_processes = 0
-                if (dust_accretion) then
+                if (dust_accretion .and. .not. gsd_growth) then
                     ndust_processes = ndust_processes + 1
                     dust_processes_list(ndust_processes)%name = 'accretion'
                     dust_processes_list(ndust_processes)%source = .true.
@@ -771,7 +841,7 @@ module dust_init
                         dust_processes_list(ndust_processes)%comp_rate => sputtering_rate
                     end if
                 end if
-                if (dust_sublimation) then
+                if (dust_sublimation .and. .not. gsd_growth) then
                     ndust_processes = ndust_processes + 1
                     dust_processes_list(ndust_processes)%name = 'sublimation'
                     dust_processes_list(ndust_processes)%source = .false.
@@ -1456,8 +1526,9 @@ module dust_init
         if (dust_sputtering .and. sputtering_model.eq.'RM2026' .and. .not. gsd_sputtering) &
             call init_thermal_sputtering_tables
 
-        ! 8b. Read the dust thermal sublimation tables
-        if (dust_sublimation) call init_dust_sublimation_tables
+        ! 8b. Read the dust thermal sublimation tables (NGSD=1: none, the growth law's vapour is in
+        ! gsd_exchange_Chain_NN.dat, gsd_exchange_init)
+        if (dust_sublimation .and. .not. gsd_growth) call init_dust_sublimation_tables
 
         ! 9. Read the dust collisional tables
         if (dust_coll_cooling) call init_dust_collisional_tables
@@ -1590,6 +1661,8 @@ module dust_init
                 dust_tva, dust_radpressure, dust_drift_collisions, use_w_drift_test, w_drift_test,drag_coefficient,&
                 tva_wmax_cs,drag_model,gsd_drift_law,gsd_kernel_test,gsd_w_test_a0,gsd_w_test_offset,&
                 gsd_closure,gsd_tables_dir,gsd_update_test,gsd_coulomb_explosion,gsd_tensile_strength,&
+                gsd_growth_law,gsd_growth_sticking,gsd_growth_alpha,gsd_growth_scale,gsd_growth_ice,gsd_growth_sice0,&
+                gsd_growth_co,gsd_growth_co_density,gsd_growth_focus,&
                 ! Dust modelling options
                 sputtering_model,accretion_model,shattering_model,coagulation_model,dust_velocity_model,charging_model,charging_table_label,ice_model,&
                 dust_ion_recombination,&

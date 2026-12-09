@@ -106,6 +106,27 @@ module dust_commons
     ! set at init: the collisions see the grains' charges (the area-node charge: RT, WDB06rt or WDB06isrf; the
     ! mirror's charges whenever its precool has a charge state)
     logical ::gsd_charged_collisions=.false.
+    ! Growth (accretion and sublimation) in the cell operator (NGSD=1, RAMSES process 3b: calima/dust_gsd_exchange.f90,
+    ! the mirror's gsd.exchange.CellLaw and chain_exchange). Set at init: gsd_growth = (dust_accretion .or.
+    ! dust_sublimation) with dust bins (the ODE then has no accretion or sublimation). The options (the mirror's
+    ! GrowthOptions): the law ('reactants' or 'lebourlot12'); the low-T_d sticking of 'reactants' ('esmerian26',
+    ! 'unity', 'constant' at gsd_growth_alpha, 'lebourlot12'), times gsd_growth_scale of the chain's chemtype (capped at
+    ! 1; the ramp's high end unchanged); the ice factor ('' the law's own: 'bare' for 'reactants', 'lebourlot12' for
+    ! 'lebourlot12'; 'bare', 'lebourlot12' or 'none'), with s_ice = gsd_growth_sice0 + (1 - gsd_growth_sice0) f_bare
+    ! for 'bare'; the carbon in CO ('auto': 'cell' with -DCO, else 'dubois'; 'cell': RTZ's free gas, -DCO only;
+    ! 'dubois': no gas carbon above n_H = gsd_growth_co_density [cm^-3]; 'none'); the ions' Coulomb factors D_z from
+    ! the precool's P(Z) at the area nodes ('exact': the mirror's exact P(Z); 'model': the charge solve's own model of
+    ! it, exact for a full solve). max_accretion_rate is 'lebourlot12''s cap.
+    logical ::gsd_growth=.false.
+    character(len=16)::gsd_growth_law='reactants'
+    character(len=16)::gsd_growth_sticking='esmerian26'
+    real(dp)::gsd_growth_alpha=0.3d0
+    real(dp),dimension(1:max(ndchemtype,1))::gsd_growth_scale=1d0
+    character(len=16)::gsd_growth_ice=''
+    real(dp)::gsd_growth_sice0=0d0
+    character(len=16)::gsd_growth_co='auto'
+    real(dp)::gsd_growth_co_density=1d3
+    character(len=16)::gsd_growth_focus='exact'
     real(dp),dimension(1:ndust)::drag_coefficient=1d0 ! Constant drag coefficient for testing
     real(dp) ::epstein_coef=1d0                  ! sqrt(pi*gamma/8), set once in init_CALIMA_dust.
                                                  ! Epstein drag uses the MEAN thermal speed

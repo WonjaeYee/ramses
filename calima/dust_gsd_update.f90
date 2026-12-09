@@ -12,8 +12,10 @@
 !    (dust_gsd_remap), grains eroded below the chain lost; all the mass the grains lose goes back to the
 !    gas, every element of the chain's unit in its mass fraction (the mirror returns its key element
 !    only).
-! Growth (accretion) and sublimation stay in the dust ODE for now (process 3 after review): the remap
-! takes its velocity law as an argument, so a growth law joins without restructuring.
+! 3. (process 3b, gsd_growth) accretion and sublimation, last, as the mirror's exchange (dust_gsd_exchange): the
+!    key element's backward-Euler root through the prepared remap, the partners and the ion stages, what grows
+!    past the chain's top into its top bin (gsd_top_deposit). Before it, what 0-2 returned goes to the gas (the
+!    mirror's progressive gas; the same arithmetic as the chain-end return when growth is off).
 ! 0. (process 4) coagulation and shattering, first, as the mirror's collide (dust_gsd_collide, with the
 !    model of dust_gsd_collisions; with the area-node charge the grains' charges, process 5: gsd_coll_charges):
 !    the two-moment pair transfers in MPRK22, the fragments below the chain
@@ -47,6 +49,9 @@ module dust_gsd_update
         & gsd_coll_charges
     use dust_gsd_collide, only: gsd_collide, gsd_coll_terms, gsd_model_nodes, gsd_model_rates, &
         & gsd_model_products, GSD_COLL_ERRMAX, GSD_COLL_ATOL, gsd_coll_gate, gsd_coll_nskip
+    use dust_gsd_exchange, only: gsd_exchange_init, gsd_exchange_chain, gsd_exchange_test_op, gsd_grow_t, &
+        & gsd_exchange_read_test, gsd_exchange_read_state, gsd_exchange_formula, gsd_xl_key, gsd_xl_nev, &
+        & GSD_XF => GSD_NFORM, GSD_XZ => GSD_ZMAX
     implicit none
     private
 
@@ -116,7 +121,7 @@ contains
     subroutine gsd_update_init(myid)
         use dust_commons, only: dustbins_props, istart_chemtype, dustbins_per_chemtype, gsd_closure, &
             & gsd_sputtering, gsd_tables_dir, gsd_collisions, dust_coagulation, dust_shattering, coagulation_model, &
-            & shattering_model, dust_drift_collisions
+            & shattering_model, dust_drift_collisions, gsd_growth
         integer, intent(in) :: myid
         integer :: jj, ii1, nbc, i, k, d1, nch_ct
         real(dp), dimension(0:GSD_NBMAX) :: m_e
@@ -204,6 +209,8 @@ contains
                 end do
             end if
         end if
+        ! the growth law's constants per chain (dust_gsd_exchange, process 3b)
+        if (gsd_growth) call gsd_exchange_init(myid, gsd_nchain, chains, chain_d1)
     contains
         subroutine close_chain(first, nb, edges, dens)
             integer, intent(in) :: first, nb
@@ -460,19 +467,23 @@ contains
 
     !------------------------------------------------------------
     ! One cell, one substep dt [s] (compute_dust_update, NGSD=1), per chain: coagulation and shattering
-    ! (gsd_collisions; the cell's gas g), the top-bin deposit of what grew past the chain, then thermal
-    ! sputtering at the gas temperature T [K], every chain's law from the gas at the operator's start (the
-    ! result does not depend on the chains' order). rho_dust(1:ndust) [g cm^-3], nt_dust(1:ndust) (the dust
-    ! bins' Ntilde [g cm^-3]) and nElement(1:n_elements) [cm^-3] are updated; a chain the substep leaves
-    ! unchanged is not written. ok <- false if a chain's collisions did not reach dt in GSD_COLL_MAXSTEPS
-    ! steps (RTZ then halves its substep). With trace (the single-cell replay), a line per chain's collisions.
+    ! (gsd_collisions; the cell's gas g), the top-bin deposit of what grew past the chain, the Coulomb explosion,
+    ! thermal sputtering at the gas temperature T [K] (every chain's law from the gas at the operator's start),
+    ! the return of what they took to the gas, then (gr: gsd_growth) the exchange on the gas as it stands (chains
+    ! that share an element take it in chain order, as the mirror) and the top-bin deposit of what it grew past
+    ! the chain. rho_dust(1:ndust) [g cm^-3], nt_dust(1:ndust) (the dust bins' Ntilde [g cm^-3]) and
+    ! nElement(1:n_elements) [cm^-3] are updated; a chain the substep leaves unchanged is not written. ok <- false
+    ! if a chain's collisions did not reach dt in GSD_COLL_MAXSTEPS steps, or its exchange would take a partner
+    ! element below zero (RTZ then halves its substep and redoes it from the cell's state). With trace (the
+    ! single-cell replay), a line per chain's collisions, explosion and exchange.
     !------------------------------------------------------------
-    subroutine gsd_cell_update(rho_dust, nt_dust, nElement, T, dt, g, ok, trace, xn, xa, xk, za, zm, zs)
+    subroutine gsd_cell_update(rho_dust, nt_dust, nElement, T, dt, g, ok, trace, xn, xa, xk, za, zm, zs, gr)
         ! xn, xa, xk: the Coulomb-explosion samples of the precool (gsd_coulomb_explosion: per chain ic, xn(ic)
         ! radii xa(:, ic) [cm], increasing, and rates xk(:, ic) [s^-1]); za, zm, zs: every dust bin's area node [cm]
-        ! and its <Z> and sigma there (gsd_charged_collisions)
+        ! and its <Z> and sigma there (gsd_charged_collisions); gr: the growth's inputs, and its stage changes out
+        ! (dust_gsd_exchange's gsd_grow_t: every return adds n x0(e, :), an exchange its own)
         use dust_commons, only: dustbins_props, gsd_sputtering, gsd_collisions, dust_coagulation, dust_shattering, &
-            & gsd_coulomb_explosion, gsd_charged_collisions
+            & gsd_coulomb_explosion, gsd_charged_collisions, gsd_growth
         real(dp), dimension(:), intent(inout) :: rho_dust, nt_dust, nElement
         real(dp), intent(in) :: T, dt
         type(gsd_gas_t), intent(in) :: g
@@ -481,14 +492,16 @@ contains
         integer, dimension(:), intent(in), optional :: xn
         real(dp), dimension(:,:), intent(in), optional :: xa, xk
         real(dp), dimension(:), intent(in), optional :: za, zm, zs
+        type(gsd_grow_t), intent(inout), optional :: gr
         real(dp), dimension(1:GSD_NBMAX) :: N, M, N0c, M0c
         real(dp), dimension(1:n_elements) :: n0
-        real(dp) :: dM, oN, oM, sinkM, worst, share
-        integer :: ic, i, d, k, e, nb, nsteps, nforced
-        logical :: changed, cok, expl
+        real(dp) :: dM, oN, oM, sinkM, worst, share, dn
+        integer :: ic, i, d, k, e, nb, nsteps, nforced, d1, zt
+        logical :: changed, cok, expl, grow, xch
         ok = .true.
         expl = gsd_coulomb_explosion .and. present(xn)
-        if (.not. (gsd_sputtering .or. gsd_collisions .or. expl)) return
+        grow = gsd_growth .and. present(gr)
+        if (.not. (gsd_sputtering .or. gsd_collisions .or. expl .or. grow)) return
         n0 = nElement(1:n_elements)
         do ic = 1, gsd_nchain
             nb = chains(ic)%nb
@@ -542,26 +555,46 @@ contains
                     changed = .true.
                 end if
             end if
+            ! the lost mass back to the gas, every element of the unit in its mass fraction (and, with growth, into
+            ! its ion stages in their fractions at the operator's start)
+            if (changed) then
+                associate(bin => dustbins_props(chain_d1(ic)))
+                    do k = 1, bin%nelements
+                        e = bin%el_index(k)
+                        dn = dM * bin%el_mfractions(k) / bin%el_atomic_masses_g(k)
+                        nElement(e) = nElement(e) + dn
+                        if (grow) gr%dS(e,:) = gr%dS(e,:) + dn * gr%x0(e,:)
+                    end do
+                end associate
+            end if
+            if (grow) then
+                d1 = chain_d1(ic)
+                zt = gr%zt(ic)
+                call gsd_exchange_chain(ic, chains(ic), vtabs(ic), N(1:nb), M(1:nb), nElement, gr%x0, T, gr%n_H, dt, &
+                    & gr%Td(d1:d1 + nb - 1), gr%fb(d1:d1 + nb - 1), gr%astar(d1:d1 + nb - 1), &
+                    & gr%D(d1:d1 + nb - 1, 0:zt), zt, gr%charged(ic), gr%dS, gr%upt, oN, oM, xch, cok, trace)
+                if (.not. cok) then
+                    ok = .false.
+                    return
+                end if
+                if (xch) then
+                    call gsd_top_deposit(chains(ic), N(1:nb), M(1:nb), oN, oM, share)
+                    changed = .true.
+                end if
+            end if
             if (.not. changed) cycle
             do i = 1, chains(ic)%nb
                 d = chain_d1(ic) + i - 1
                 rho_dust(d) = M(i)
                 nt_dust(d) = N(i) * dustbins_props(d)%mgrain
             end do
-            ! the lost mass back to the gas, every element of the unit in its mass fraction
-            associate(bin => dustbins_props(chain_d1(ic)))
-                do k = 1, bin%nelements
-                    e = bin%el_index(k)
-                    nElement(e) = nElement(e) + dM * bin%el_mfractions(k) / bin%el_atomic_masses_g(k)
-                end do
-            end associate
         end do
     end subroutine gsd_cell_update
 
     !------------------------------------------------------------
-    ! What grew past the chain's top (oN [cm^-3], oM [g cm^-3]) into the top bin, until the overflow bin
-    ! (process 8): N_top, M_top += oN, oM, then N_top raised to M_top/m_max if its mean mass would exceed the
-    ! top edge. The mass is exact; the number is labelled (the true grains are heavier). Counted, and a
+    ! What grew past the chain's top (coagulation, accretion; oN [cm^-3], oM [g cm^-3]) into the top bin, until the
+    ! overflow bin (process 8): N_top, M_top += oN, oM, then N_top raised to M_top/m_max if its mean mass would
+    ! exceed the top edge. The mass is exact; the number is labelled (the true grains are heavier). Counted, and a
     ! warning (the first TOP_NWARN_MAX per rank) when the deposit exceeds TOP_WARN of the chain's mass.
     ! share <- oM / the chain's mass after the deposit.
     !------------------------------------------------------------
@@ -582,7 +615,7 @@ contains
         gsd_top_share_max = max(gsd_top_share_max, share)
         if (share > TOP_WARN .and. top_nwarn < TOP_NWARN_MAX) then
             top_nwarn = top_nwarn + 1
-            write(*,'(A,ES10.3,A,ES10.3,A)') ' CALIMA GSD WARNING: coagulation past the chain top: ', share, &
+            write(*,'(A,ES10.3,A,ES10.3,A)') ' CALIMA GSD WARNING: growth past the chain top: ', share, &
                 & ' of the chain''s mass deposited in its top bin (number labelled; overflow bin: process 8). '// &
                 & 'Largest so far ', gsd_top_share_max, ' (only the first 10 warnings per rank are printed)'
         end if
@@ -719,7 +752,14 @@ contains
     !  13 dt errmax atol top gate model              -> collide (top: the top deposit): N, M, oN, oM, sink, nsteps,
     !                                                   nforced, worst, ok
     !  14 nrep dt model                              -> collide repeated nrep times on copies: microseconds per call
-    ! Operations 3, 4 and 13 advance the case's state (a time series); the others leave it.
+    ! From 15 on, process 5's (dust_gsd_charging) and process 3b's: 24-26 and 29 (dust_gsd_exchange), and
+    !  27 nsteps  law block, the cell lines (dust_gsd_exchange: gsd_exchange_read_state, with dt); per step a line
+    !             'nx na', then (nx > 0) explosion samples a_s(nx), k_s(nx), (na > 0) a sputtering law (as 3)
+    !                                                -> per step, gsd_cell_update's order on the case's chain with the
+    !             test's exchange constants: explode, sputter, their mass to the gas (every formula element, its
+    !             stages in the fractions x), the exchange, the top deposit, the stages of the elements taken up
+    !             rewritten (n0 x + dS, normalised): a line 'ok changed key nev'; N; M; the gas (nf); x (nf lines)
+    ! Operations 3, 4, 13, 25 and 27 advance the case's state (a time series); the others leave it.
     !------------------------------------------------------------
     subroutine gsd_run_update_test()
         use dust_commons, only: gsd_tables_dir
@@ -747,6 +787,18 @@ contains
         real(dp) :: errmax, atol, alpha_f, oN, oM, sinkM, worst, share, dV, vmean, Ksh, vc, Kst
         integer :: np, q, nch, c, ip, nsteps, nforced, igate, itop, nst
         logical :: keep, cok, qex
+        ! operation 27 (process 3b's time series)
+        real(dp), dimension(1:n_elements,0:GSD_XZ) :: gx, gdS
+        real(dp), dimension(1:GSD_NBMAX,0:GSD_XZ) :: gD
+        real(dp), dimension(1:GSD_NBMAX) :: gTd, gfb, gan
+        real(dp), dimension(1:n_elements) :: gn0
+        real(dp), dimension(1:GSD_XF) :: gpg
+        real(dp), dimension(1:GSD_XZ+1) :: gs
+        integer, dimension(1:GSD_XF) :: giel, gnion
+        logical, dimension(1:n_elements) :: gupt
+        real(dp) :: gnh, gdM, gdn
+        integer :: gnf, gzt, gnx, gstep, ge
+        logical :: gch, gok
 
         closure_save = gsd_closure_id
         inquire(file=trim(gsd_tables_dir)//'gsd_flux_quantile.dat', exist=qex)
@@ -921,6 +973,59 @@ contains
                     write(u_out,'(A,I3)') 'op', op
                     write(u_out,'(*(ES26.17E3))') 1d6 * dble(c1 - c0) / dble(crate) / dble(nrep), dble(nsteps), &
                         & dble(gsd_coll_nskip)
+                case (24, 25, 26, 29)
+                    ! process 3b's: the growth law, the exchange, settle, the cost (dust_gsd_exchange)
+                    call gsd_exchange_test_op(op, u_in, u_out, ch, N(1:nb), M(1:nb), vt)
+                case (27)
+                    read(u_in,*) op, nsteps
+                    write(u_out,'(A,I3)') 'op', op
+                    call gsd_exchange_read_test(u_in, ch%rho, gnion)
+                    call gsd_exchange_read_state(u_in, nb, .true., T, gnh, dt, gTd, gfb, gan, gch, gzt, gx, gD, nel)
+                    call gsd_exchange_formula(0, gnf, giel, gpg)
+                    do gstep = 1, nsteps
+                        read(u_in,*) gnx, na
+                        allocate(x(max(gnx, 1)), y(max(gnx, 1)))
+                        if (gnx > 0) then
+                            read(u_in,*) x(1:gnx)
+                            read(u_in,*) y(1:gnx)
+                        end if
+                        if (na > 0) call read_law(u_in, na)
+                        gn0 = nel
+                        gdS = 0d0
+                        gupt = .false.
+                        gdM = 0d0
+                        if (gnx > 0) then
+                            call gsd_explode(ch, N, M, gnx, x(1:gnx), y(1:gnx), dt, GSD_ALPHA_FRAG, sinkM)
+                            gdM = gdM + sinkM
+                        end if
+                        deallocate(x, y)
+                        if (na > 0) then
+                            call gsd_sputter(ch, vt, N, M, dt, sinkM, cok)
+                            if (cok) gdM = gdM + sinkM
+                        end if
+                        do k = 1, gnf
+                            ge = giel(k)
+                            gdn = gdM * gpg(k)
+                            nel(ge) = nel(ge) + gdn
+                            gdS(ge,0:gzt) = gdS(ge,0:gzt) + gdn * gx(ge,0:gzt)
+                        end do
+                        call gsd_exchange_chain(0, ch, vt, N(1:nb), M(1:nb), nel, gx, T, gnh, dt, gTd, gfb, gan, &
+                            & gD(1:nb,0:gzt), gzt, gch, gdS, gupt, oN, oM, changed, gok, .false.)
+                        if (gok .and. changed) call gsd_top_deposit(ch, N(1:nb), M(1:nb), oN, oM, share)
+                        do k = 1, gnf
+                            ge = giel(k)
+                            if (.not. gupt(ge)) cycle
+                            gs(1:gzt + 1) = max(gn0(ge) * gx(ge,0:gzt) + gdS(ge,0:gzt), 0d0)
+                            if (sum(gs(1:gzt + 1)) > 0d0) gx(ge,0:gzt) = gs(1:gzt + 1) / sum(gs(1:gzt + 1))
+                        end do
+                        write(u_out,'(2I3,2I6)') merge(1, 0, gok), merge(1, 0, changed), gsd_xl_key, gsd_xl_nev
+                        write(u_out,'(*(ES26.17E3))') N(1:nb)
+                        write(u_out,'(*(ES26.17E3))') M(1:nb)
+                        write(u_out,'(*(ES26.17E3))') (nel(giel(k)), k = 1, gnf)
+                        do k = 1, gnf
+                            write(u_out,'(*(ES26.17E3))') gx(giel(k),0:gzt)
+                        end do
+                    end do
                 case default
                     if (op < 15 .or. .not. associated(gsd_test_op)) then
                         write(*,*) 'gsd_update_test: unknown operation ', op
