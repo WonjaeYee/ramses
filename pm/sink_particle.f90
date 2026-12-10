@@ -40,39 +40,59 @@ subroutine create_sink
   ! DO NOT MODIFY FLAG2 BETWEEN CLUMP_FINDER AND MAKE_SINK_FROM_CLUMP
   if (create_sinks)then
 
-     ! Run the clump finder,(produce no output, keep clump arrays allocated)
-     call clump_finder(.false.,.true.)
+     if (sink_from_clump_finder) then
 
-     ! Trim clumps down to R_accretion ball around peaks
-     if(clump_core)call trim_clumps
+        ! Run the clump finder,(produce no output, keep clump arrays allocated)
+        call clump_finder(.false.,.true.)
 
-     ! Compute simple additive quantities and means (1st moments)
-     call compute_clump_properties(uold(1,1))
+        ! Trim clumps down to R_accretion ball around peaks
+        if(clump_core)call trim_clumps
 
-     ! Compute stellar density field
-     if(star.and.mass_star_AGN>0)call compute_rho_star
+        ! Compute simple additive quantities and means (1st moments)
+        call compute_clump_properties(uold(1,1))
 
-     ! Compute quantities relative to mean (2nd moments)
-     call compute_clump_properties_round2
+        ! Compute stellar density field
+        if(star.and.mass_star_AGN>0)call compute_rho_star
 
-     ! Apply all checks and flag cells for sink formation
-     call flag_formation_sites
+        ! Compute quantities relative to mean (2nd moments)
+        call compute_clump_properties_round2
 
-     ! Create new sink particles if relevant
-     do ilevel=levelmin,nlevelmax
-        call make_sink_from_clump(ilevel)
-     end do
+        ! Apply all checks and flag cells for sink formation
+        call flag_formation_sites
 
-     ! Deallocate clump finder arrays
-     deallocate(npeaks_per_cpu)
-     deallocate(ipeak_start)
-     if (ntest>0)then
-        deallocate(icellp)
-        deallocate(levp)
-        deallocate(testp_sort)
-        deallocate(imaxp)
-     endif
-     call deallocate_all
+        ! Create new sink particles if relevant
+        do ilevel=levelmin,nlevelmax
+           call make_sink_from_clump(ilevel)
+        end do
+
+        ! Deallocate clump finder arrays
+        deallocate(npeaks_per_cpu)
+        deallocate(ipeak_start)
+        if (ntest>0)then
+           deallocate(icellp)
+           deallocate(levp)
+           deallocate(testp_sort)
+           deallocate(imaxp)
+        endif
+        call deallocate_all
+
+     else
+        ! `make_sink_from_clump` forms sinks in cells with flag2>0
+        ! so without using clump_finder, we can still use the same routine
+        ! if the flag2 is well-handled
+
+        ! clump_finder initializes flag2 to zero
+        ! but for this simplified version, initialized here
+        flag2 = 0
+
+        ! flag only the cells on the maximum level
+        call flag_formation_sites_simple(nlevelmax)
+
+        ! create new sink particles based on the flag2
+        do ilevel=levelmin,nlevelmax
+           call make_sink_from_clump(ilevel)
+        end do
+     end if
 
   end if
 
@@ -3375,6 +3395,7 @@ subroutine read_sink_params()
        p3_mchar,z_crit_pop3,uniform_rand_seed, &
        resolve_jeans_by, &
 #endif
+       sink_from_clump_finder, use_turbulent_jeans_length, &
        use_bondi_correction
   real(dp)::scale_nH,scale_T2,scale_l,scale_d,scale_t,scale_v
 

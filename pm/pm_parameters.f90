@@ -21,6 +21,13 @@ module pm_parameters
   logical::sink_constant_phys_radius=.true.  ! Whether to make the sink injection radius constant in physical or comoving coordinates
 
   logical::create_sinks=.false.              ! turn formation of new sinks on
+  
+  logical::sink_from_clump_finder=.true.
+  !! if true, use clump_finder to form sink particles;
+  !! else, use simpler star_formation routine
+  logical::use_turbulent_jeans_length=.true.
+  !! if true, c_s of the Jeans length is thermal+turbulence
+  
   logical::check_energies=.true.             ! when flagging clumps for sink formation, check whether their gravitational energy is dominant
 
   real(dp)::merging_timescale=-1             ! time during which sinks are considered for merging (only when 'timescale' is used),

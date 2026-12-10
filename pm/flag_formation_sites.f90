@@ -312,6 +312,299 @@ end subroutine flag_formation_sites
 !################################################################
 !################################################################
 !################################################################
+subroutine flag_formation_sites_simple(ilevel)
+   !! Simpler routine to flag cells for sink formation.
+   !! This routine is a Frankenstein of:
+   !! - pm/flag_formation_sites.f90:flag_formation_sites
+   !! - pm/star_formation.f90:star_formation
+#if NDIM==3
+   use amr_commons
+   use pm_commons
+
+   use hydro_parameters, only: nvar, neul, nhydro, nener, smallr, smallc, gamma
+   use hydro_commons, only: uold
+
+   use constants, only: pi
+  
+   implicit none
+
+   integer :: ilevel
+   !! refinement level to work on
+   real(dp) :: local_dx
+   !! cell size at the level `ilevel`
+   real(dp) :: sink_dx
+   !! cell size at the level `nlevelmax_sink`; at the highest level
+   real(dp) :: factG
+   logical, dimension(1:ndim) :: period
+   real(dp), dimension(1:ndim) :: skip_loc
+   integer :: nx_loc
+   real(dp) :: scale
+
+   integer :: ind
+   integer :: igrid
+   integer :: irad
+   integer :: ncache
+   integer :: ngrid
+   integer, dimension(1:nvector) :: ind_grid
+   integer :: iskip
+   integer, dimension(1:nvector) :: ind_cell
+   integer, dimension(1:nvector,0:twondim) :: ind_nbor
+   logical, dimension(1:nvector) :: ok
+
+   real(dp) :: dens
+   real(dp) :: e_th
+   real(dp) :: c_s2
+   real(dp), dimension(1:twondim) :: dn
+   real(dp) :: sigma2
+   real(dp) :: sigma2_comp
+   real(dp) :: sigma2_sole
+
+   real(dp) :: ul
+   real(dp) :: ur
+
+   integer, parameter, dimension(1:6) :: cdir = [3, 2, 3, 1, 2, 1]
+   integer, parameter, dimension(1:6) :: ccmp = [2, 3, 1, 3, 1, 2]
+   integer :: idim
+   integer :: jdim
+
+   real(dp) :: local_LJ
+
+   real(dp), dimension(1:twotondim,1:ndim) :: xc
+   real(dp), dimension(1:nvector, 1:ndim) :: xx
+   real(dp), dimension(1:ndim) :: r_rel
+   real(dp) :: l_rel
+   
+   integer :: ix, iy, iz
+   integer :: i, j, k
+   integer :: num_flagged
+
+
+   if (numbtot(1, ilevel)==0) return
+
+   if (verbose) write(*,*) "Entering flag_formation_sites_simple"
+
+   num_flagged = 0
+
+   local_dx = boxlen * 0.5d0**ilevel
+
+   sink_dx = boxlen * 0.5d0**nlevelmax_sink
+   if (sink_constant_phys_radius) then
+      sink_dx = sink_dx/aexp
+   end if
+
+   factG = 1d0
+   if (cosmo) factG = 3d0/8d0/pi*omega_m*aexp
+
+   period(1) = (nx==1)
+   period(2) = (ny==1)
+   period(3) = (nz==1)
+
+   ! prepare cell position shifts with respect to the grid point
+   skip_loc = [0.0d0, 0.0d0, 0.0d0]
+   skip_loc(1) = dble(icoarse_min)
+   skip_loc(2) = dble(jcoarse_min)
+   skip_loc(3) = dble(kcoarse_min)
+
+   nx_loc = (icoarse_max-icoarse_min+1)
+   scale = boxlen/dble(nx_loc)
+
+   do ind = 1, twotondim
+      iz=(ind-1)/4
+      iy=(ind-1-4*iz)/2
+      ix=(ind-1-2*iy-4*iz)
+      xc(ind,1)=(dble(ix)-0.5D0)*local_dx
+      xc(ind,2)=(dble(iy)-0.5D0)*local_dx
+      xc(ind,3)=(dble(iz)-0.5D0)*local_dx
+   end do
+
+   ! main loop over AMR grids
+   ncache = active(ilevel)%ngrid
+
+   do igrid = 1, ncache, nvector
+      ngrid = min(nvector, ncache-igrid+1)
+      do i = 1, ngrid
+         ind_grid(i) = active(ilevel)%igrid(igrid+i-1)
+      end do
+
+      ! loop over AMR cells
+      do ind = 1, twotondim
+         iskip = ncoarse + (ind-1)*ngridmax
+
+         do i = 1, ngrid
+            ind_cell(i) = iskip + ind_grid(i)
+         end do
+
+         if (use_turbulent_jeans_length) then
+            call getnbor(ind_cell, ind_nbor, ngrid, ilevel)
+         end if
+
+         ! flag leaf cells
+         do i = 1, ngrid
+            ok(i) = son(ind_cell(i))==0
+         end do
+
+         ! density criterion
+         do i = 1, ngrid
+            dens = uold(ind_cell(i), 1)
+            if (dens<=d_sink) ok(i) = .false.
+         end do
+
+         ! thermal Jeans length criterion
+         do i = 1, ngrid
+            ! if the cell does not satisfy the criteria already, just skip
+            if (.not. ok(i)) cycle
+
+            dens = max(uold(ind_cell(i), 1), smallr)
+
+            ! total energy density
+            e_th = uold(ind_cell(i), neul)
+
+            ! subtract kinetic energy density
+            e_th = e_th - 0.5d0*uold(ind_cell(i), 2)**2/dens
+#if NDIM > 1
+            e_th = e_th - 0.5d0*uold(ind_cell(i), 3)**2/dens
+#endif
+#if NDIM > 2
+            e_th = e_th - 0.5d0*uold(ind_cell(i), 4)**2/dens
+#endif
+
+            ! subtract magnetic field energy density
+#ifdef SOLVERmhd
+            e_th = e_th - 0.125d0*(uold(ind_cell(i), 6) + uold(ind_cell(i), nvar+1))**2
+            e_th = e_th - 0.125d0*(uold(ind_cell(i), 7) + uold(ind_cell(i), nvar+2))**2
+            e_th = e_th - 0.125d0*(uold(ind_cell(i), 8) + uold(ind_cell(i), nvar+3))**2
+#endif
+
+            ! subtract extra radiation energy density
+#if NENER>0
+            do irad = 1, nener
+               e_th = e_th - uold(ind_cell(i), nhydro+irad)
+            end do
+#endif
+            
+            ! (local isothermal sound speed)^2
+            c_s2 = e_th/dens * (gamma - 1.0d0)
+
+            ! add turbulence support
+            ! this part copies calima/dust_utils.f90:cmp_sigma_turb
+            if (use_turbulent_jeans_length) then
+
+               do k = 1, twondim
+                  dn(k) = uold(ind_nbor(i, k), 1)
+               end do
+
+               sigma2 = 0d0
+               sigma2_comp = 0d0
+               sigma2_sole = 0d0
+               
+               ! divergence terms
+               do idim = 1, ndim
+                  ul = (uold(ind_nbor(i, 2*idim  ), 1+idim) + uold(ind_cell(i), 1+idim))/(dn(2*idim  )+dens)
+                  ur = (uold(ind_nbor(i, 2*idim-1), 1+idim) + uold(ind_cell(i), 1+idim))/(dn(2*idim-1)+dens)
+                  sigma2_comp = sigma2_comp + (ur-ul)**2
+               end do
+
+               ! curl terms
+               do k = 1, 6
+                  idim = cdir(k)
+                  jdim = ccmp(k)
+
+                  if (idim>ndim .or. jdim>ndim) cycle
+
+                  ul = (uold(ind_nbor(i, 2*idim  ), 1+jdim) + uold(ind_cell(i), 1+jdim))/(dn(2*idim  )+dens)
+                  ur = (uold(ind_nbor(i, 2*idim-1), 1+jdim) + uold(ind_cell(i), 1+jdim))/(dn(2*idim-1)+dens)
+                  sigma2_sole = sigma2_sole + (ur-ul)**2
+               end do
+
+               sigma2 = sigma2_comp + sigma2_sole
+
+               ! just add? divide by 3?
+               c_s2 = c_s2 + sigma2/3d0
+
+            end if
+            
+            ! just in case, prevent negative thermal pressure
+            c_s2 = max(c_s2, smallc**2)
+
+            ! local Jeans length
+            local_LJ = sqrt(pi * c_s2 / factG / dens)
+
+            ! flag to form sinks if the local Jeans length is small
+            ok(i) = ok(i) .and. (resolve_jeans_by*local_dx > local_LJ)
+
+         end do
+
+         ! check proximity to actively accreting sinks
+         do i = 1, ngrid
+            ! if the cell does not satisfy the previous criteria, just skip
+            if (.not. ok(i)) cycle
+
+            do idim = 1, ndim
+               xx(i,idim) = (xg(ind_grid(i), idim) + xc(ind, idim) - skip_loc(idim))*scale
+            end do
+
+            ! loop over sinks
+            ! ... loop over all cells and sinks, can be expensive
+            ! do we need any other clever way?
+            do j = 1, nsink
+               ! only block actively accreting sinks (pre-MS)
+#ifdef INDIVIDUAL_SINK_STARS
+               if (abs(evolution_flag(j)) /= 1) cycle
+#endif
+
+               ! relative position vector
+               r_rel = xsink(j, 1:ndim) - xx(i, 1:ndim)
+
+               ! adjust in case of periodic boundary conditions
+               do idim = 1, ndim
+                  if (period(idim) .and. r_rel(idim)>boxlen*(+0.5)) r_rel(idim) = r_rel(idim) - boxlen
+                  if (period(idim) .and. r_rel(idim)<boxlen*(-0.5)) r_rel(idim) = r_rel(idim) + boxlen
+               end do
+
+               ! distance
+               l_rel = sqrt(sum(r_rel**2))
+
+               ! if the cell is close to already-existing sink, unflag
+               if (l_rel < 2.0*ir_cloud*sink_dx) then
+                  ok(i) = .false.
+                  
+                  ! no need to check further, so break the loop over sink particles 
+                  exit
+               end if
+            
+            end do
+
+         end do
+
+         ! set flag2
+         ! different to the star_formation.f90, where flag2 is the number of stars,
+         ! flag2 here is merely just on/off
+         do i = 1, ngrid
+            if (ok(i)) then
+               flag2(ind_cell(i)) = 1
+               num_flagged = num_flagged + 1
+            end if
+         end do
+         ! loop over vectorization
+
+      end do
+      ! loop over 8 octants
+
+   end do
+   ! loop over grids
+
+   ! forming sink and cloud particles happens later
+   ! so different to star_formation.f90, we don't need to create particles here
+
+   write(*,*) "myid:", myid, "flagged", num_flagged, "cells"
+
+#endif
+! if NDIM==3
+end subroutine flag_formation_sites_simple
+!################################################################
+!################################################################
+!################################################################
+!################################################################
 #if NDIM==3
 subroutine compute_clump_properties_round2
   use amr_commons
