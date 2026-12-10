@@ -351,6 +351,8 @@ subroutine count_test_particle(xx,ilevel,nskip,action)
   use amr_commons
   use clfind_commons
   use mpi_mod
+  use hydro_commons
+  use constants, only: pi
   implicit none
   integer::ilevel,nskip,action
   real(dp),dimension(1:ncoarse+ngridmax*twotondim)::xx
@@ -368,8 +370,19 @@ subroutine count_test_particle(xx,ilevel,nskip,action)
   integer ,dimension(1:nvector)::ind_grid,ind_cell
   logical ,dimension(1:nvector)::ok
 
+  ! extra check: local Jeans length
+  integer :: irad
+  real(dp) :: dens, e_th, c_s2, factG, local_LJ, local_dx
 
   if(numbtot(1,ilevel)==0) return
+
+  ! skip levels below levelmax
+  if(clfind_only_levelmax .and. ilevel/=nlevelmax) return
+
+  local_dx = boxlen / (2d0**ilevel)
+
+  factG = 1d0
+  if (cosmo) factG = 3d0/8d0/pi*omega_m*aexp
 
   if(verbose .and. myid==1)then
      write(*,*)' Entering count test particle for level=',&
@@ -395,6 +408,50 @@ subroutine count_test_particle(xx,ilevel,nskip,action)
            ok(i)=son(ind_cell(i))==0 !check if leaf cell
            ok(i)=ok(i).and.xx(ind_cell(i))>density_threshold !check density
         end do
+
+        ! extra checks
+        if (jeans_clfind>0) then
+           do i=1,ngrid
+              dens = max(uold(ind_cell(i),1),smallr)
+              
+              ! total energy density
+              e_th = uold(ind_cell(i),neul)
+
+              ! subtract kinetic energy density
+              e_th = e_th - 0.5d0*uold(ind_cell(i),2)**2/dens
+#if NDIM > 1
+              e_th = e_th - 0.5d0*uold(ind_cell(i),3)**2/dens
+#endif
+#if NDIM > 2
+              e_th = e_th - 0.5d0*uold(ind_cell(i),4)**2/dens
+#endif
+
+              ! subtract magnetic field energy density
+#ifdef SOLVERmhd
+              e_th = e_th - 0.125*(uold(ind_cell(i),6)+uold(ind_cell(i),nvar+1))**2
+              e_th = e_th - 0.125*(uold(ind_cell(i),7)+uold(ind_cell(i),nvar+2))**2
+              e_th = e_th - 0.125*(uold(ind_cell(i),8)+uold(ind_cell(i),nvar+3))**2
+#endif
+
+              ! subtract radiation energy density
+#if NENER>0
+              do irad=1,nener
+                 e_th = e_th - uold(ind_cell(i),nhydro+irad)
+              end do
+#endif
+              
+              ! (local sound speed)^2
+              c_s2 = e_th/dens * (gamma - 1.0d0)
+
+              ! just in case, prevent negative thermal pressure
+              c_s2 = max(c_s2, smallc**2)
+
+              ! local Jeans length
+              local_LJ = sqrt(pi * c_s2 / factG / dens)
+
+              ok(i)=ok(i).and.(jeans_clfind*local_dx>local_LJ)
+           end do
+        end if
 
         select case (action)
         case (1) !count and flag
@@ -879,6 +936,7 @@ subroutine read_clumpfind_params()
 
   namelist/clumpfind_params/ivar_clump,&
        & relevance_threshold,density_threshold,&
+       & clfind_only_levelmax, jeans_clfind,&
        & saddle_threshold,mass_threshold,clinfo,&
        & n_clfind,rho_clfind,age_cut_clfind,output_clump_field
   real(dp)::scale_nH,scale_T2,scale_l,scale_d,scale_t,scale_v
