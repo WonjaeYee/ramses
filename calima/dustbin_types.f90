@@ -15,6 +15,9 @@ module dustbin_types
     integer, parameter :: GSD_XMAX = 19
     ! NGSD=1, process 3b: the charges of a bin's kept charge distribution P(Z), the growth's Coulomb factor
     integer, parameter :: GSD_NPZ = 1024
+    ! NGSD=1, the disruption law: the initial length per chain of the samples' step-rate buffer (gsd_xl; grown by the
+    ! precool where a cell needs more)
+    integer, parameter :: GSD_XL0 = 4096
 #endif
 
     ! ==== Dust table derived type ====
@@ -109,9 +112,14 @@ module dustbin_types
         real(dp),dimension(:),allocatable :: gsd_astar, gsd_w, gsd_to, gsd_s
         integer,dimension(:),allocatable :: gsd_ko
         ! NGSD=1 with the Coulomb explosion (gsd_precool -> gsd_cell_update): per chain ic, its gsd_xn(ic) rate
-        ! samples, radii gsd_xa(1:n, ic) [cm] increasing and rates gsd_xk(1:n, ic) [s^-1 per grain]
+        ! samples, radii gsd_xa(1:n, ic) [cm] increasing and rates gsd_xk(1:n, ic) [s^-1 per grain]. With the
+        ! disruption law (gsd_disruption_law 'seam') also per sample its top charge gsd_xz and channel gsd_xc
+        ! (dust_gsd_sinks' GSD_CH_*), and its steps: the rates k_n of the charges n = gsd_xf .. gsd_xf + gsd_xs - 1, as
+        ! ln max(k_n, 1e-300) in gsd_xl(gsd_xo + 1 .. gsd_xo + gsd_xs, ic)
         integer,dimension(:),allocatable :: gsd_xn
         real(dp),dimension(:,:),allocatable :: gsd_xa, gsd_xk
+        integer,dimension(:,:),allocatable :: gsd_xz, gsd_xc, gsd_xf, gsd_xs, gsd_xo
+        real(dp),dimension(:,:),allocatable :: gsd_xl
         ! NGSD=1 with the area-node charge: every bin's <Z> and sigma at its area node in the substep's main precool
         ! call (the collisions' charges; the T(1 +- 1e-5) calls do not change them)
         real(dp),dimension(:),allocatable :: gsd_zm, gsd_zs
@@ -672,6 +680,14 @@ contains
         allocate(this%gsd_xn(1:max(this%ndust,1)), this%gsd_xa(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)), &
                  this%gsd_xk(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)))
         this%gsd_xn = 0; this%gsd_xa = 0d0; this%gsd_xk = 0d0
+        if (allocated(this%gsd_xz)) deallocate(this%gsd_xz, this%gsd_xc, this%gsd_xf, this%gsd_xs, this%gsd_xo, this%gsd_xl)
+        allocate(this%gsd_xz(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)), &
+                 this%gsd_xc(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)), &
+                 this%gsd_xf(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)), &
+                 this%gsd_xs(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)), &
+                 this%gsd_xo(1:GSD_XMAX*max(this%ndust,1), 1:max(this%ndust,1)), &
+                 this%gsd_xl(1:GSD_XL0, 1:max(this%ndust,1)))
+        this%gsd_xz = 0; this%gsd_xc = 0; this%gsd_xf = 0; this%gsd_xs = 0; this%gsd_xo = 0; this%gsd_xl = 0d0
 #endif
 
         if (allocated(this%n_dust)) deallocate(this%n_dust)

@@ -35,6 +35,12 @@ module dust_interface
     end type RTGLast
     type(RTGLast), allocatable, save :: rtg_last(:)
     real(dp), allocatable, save :: rtg_Zguess(:)
+    ! NGSD=1, the disruption law's charge cap (gsd_charge_cap 'law'; charge_rtgroups): per bin whether the main call's
+    ! P(Z) was capped, the changes it made to <Z>, sigma, Gamma, Lambda + auto (cap_d; the T(1 +- 1e-5) calls add them
+    ! to their served or tabulated values, labelled) and its recombination parts (keep, alpha over the capped and the
+    ! exact P(Z): alpha = ac + keep (alpha - ae))
+    logical, allocatable, save :: cap_on(:)
+    real(dp), allocatable, save :: cap_d(:,:), cap_keep(:), cap_ac(:,:), cap_ae(:,:)
     ! compute_dust_update: the last accepted substep's recommended next-step size, the first guess of the
     ! next call (it skips the firstcall 1/kmax reduction at equilibrium for the explicit solvers)
     real(dp), save :: last_h_ode = 0.0_dp
@@ -616,7 +622,7 @@ contains
         ! the local field G0_total, the gas T).
         ! The cooling solver's T(1 +- 1e-5) calls (rtg_dT_calls) keep the substep's a*, w, T_d and emission; the charge
         ! is served (charge_rtgroups) and the collisional heating taken at their T_gas.
-        use dust_gsd_update, only: gsd_nchain, chains, chain_d1
+        use dust_gsd_update, only: gsd_nchain, chains, chain_d1, gsd_law_on, chain_law
         use dust_gsd_exchange, only: gsd_bare_fraction, gsd_growth_stick, gsd_growth_vbar
         use dust_gsd_pieces, only: gsd_pieces_t, gsd_pieces, GSD_NBMAX
         use dust_gsd_charging, only: gsd_area_nodes
@@ -656,7 +662,9 @@ contains
 #ifdef RTZ
         need_T = need_T .or. rtz_equilibrium_test > 0 .or. rtz_single_cell_test
 #endif
-        need_Z = need_T .or. dust_pe_heating .or. Coulomb_precompute .or. dust_ion_recombination
+        ! (the Coulomb explosion's samples take the substep's charge solve: review B1)
+        need_Z = need_T .or. dust_pe_heating .or. Coulomb_precompute .or. dust_ion_recombination .or. &
+            & gsd_coulomb_explosion
 
         ! 1. the area nodes (the substep's: kept in its derivative calls)
         if (.not. dT_call) then
@@ -713,7 +721,13 @@ contains
             dinfo%gsd_zm = dinfo%Z_dust(1:ndust)
             dinfo%gsd_zs = dinfo%Z_sigma(1:ndust)
         end if
-        if (gsd_coulomb_explosion .and. .not. dT_call) call explosion_samples()
+        if (gsd_coulomb_explosion .and. .not. dT_call) then
+            if (gsd_law_on) then
+                call disruption_samples()
+            else
+                call explosion_samples()
+            end if
+        end if
 
         ! 3. the Coulomb factors at a* (not in the derivative calls)
         if (.not. dT_call) then
@@ -891,6 +905,17 @@ contains
                 do ic = 1, gsd_nchain
                     write(*,'(A,2I4,*(ES25.16E3))') 'GSD5 expl ', ic, dinfo%gsd_xn(ic), &
                         dinfo%gsd_xa(1:dinfo%gsd_xn(ic), ic), dinfo%gsd_xk(1:dinfo%gsd_xn(ic), ic)
+                    ! the disruption law's samples: per sample its top, channel, first step charge and number of steps,
+                    ! then the steps' ln k_n
+                    if (gsd_law_on) then
+                        write(*,'(A,2I4,*(I12))') 'GSD5 xlaw ', ic, dinfo%gsd_xn(ic), &
+                            (dinfo%gsd_xz(j, ic), dinfo%gsd_xc(j, ic), dinfo%gsd_xf(j, ic), dinfo%gsd_xs(j, ic), &
+                            j = 1, dinfo%gsd_xn(ic))
+                        jd = 0
+                        if (dinfo%gsd_xn(ic) > 0) jd = dinfo%gsd_xo(dinfo%gsd_xn(ic), ic) + &
+                            dinfo%gsd_xs(dinfo%gsd_xn(ic), ic)
+                        write(*,'(A,2I8,*(ES25.16E3))') 'GSD5 xlnk ', ic, jd, dinfo%gsd_xl(1:jd, ic)
+                    end if
                 end do
             end if
             ! with growth (review P3), per RTG ion (RI_ATOMIC): the grain recombination rec_ion_rate after the release
@@ -900,6 +925,52 @@ contains
         end if
 #endif
     contains
+        subroutine disruption_samples()
+            ! The disruption law's samples of every chain (dust_gsd_charging's gsd_disruption_samples; the mirror's
+            ! gsd.cell._disruption_samples): the nodes' Z*, sigma from this cell's solve there (without local photons
+            ! from the table's <Z> - 1/2 and sigma, which only bound P(Z)'s window: the rates are P(Z)'s own, as
+            ! explosion_samples), every bin left at its area node; the steps' ln k_n into dinfo%gsd_xl (grown to fit)
+            use dust_gsd_charging, only: gsd_disruption_samples, gsd_smp_l
+            real(dp), dimension(1:GSD_NBMAX) :: zst, sgs
+            logical, dimension(1:GSD_NBMAX) :: filled
+            real(dp), allocatable :: tmp(:,:)
+            real(dp) :: nHp, nHepp
+            integer :: ns, nl, nb
+            logical :: no_photons
+            no_photons = all(Np .le. dinfo%smallNp)
+#ifdef RTZ
+            nHp = rtgroups_gsd_neff(nElement, xelem_ions)
+#else
+            nHp = nElement(1)*xelem_ions(1,2)
+#endif
+            nHepp = nElement(2)*xelem_ions(2,3)
+            do ic = 1, gsd_nchain
+                j = chain_d1(ic)
+                nb = chains(ic)%nb
+                do i = 1, nb
+                    ii = j + i - 1
+                    filled(i) = dinfo%gsd_nt(npah + ii) > 0d0
+                    if (no_photons) then
+                        zst(i) = dinfo%Z_dust(ii) - 0.5d0
+                        sgs(i) = dinfo%Z_sigma(ii)
+                    else
+                        zst(i) = rtg_last(ii)%r%Zstar
+                        sgs(i) = rtg_last(ii)%r%Zsigma
+                    end if
+                end do
+                call gsd_disruption_samples(chains(ic), chain_law(ic), j, filled, dinfo%gsd_astar(j:j + nb - 1), zst, sgs, Np, &
+                    & dinfo%group_eV, dinfo%local_c, Tk, ne, nHp, nHepp, dinfo%G0_background, ns, dinfo%gsd_xa(:, ic), &
+                    & dinfo%gsd_xk(:, ic), dinfo%gsd_xz(:, ic), dinfo%gsd_xc(:, ic), dinfo%gsd_xf(:, ic), &
+                    & dinfo%gsd_xs(:, ic), dinfo%gsd_xo(:, ic), nl)
+                dinfo%gsd_xn(ic) = ns
+                if (nl > size(dinfo%gsd_xl, 1)) then
+                    allocate(tmp(2*nl, size(dinfo%gsd_xl, 2)))
+                    tmp(1:size(dinfo%gsd_xl, 1), :) = dinfo%gsd_xl
+                    call move_alloc(tmp, dinfo%gsd_xl)
+                end if
+                if (nl > 0) dinfo%gsd_xl(1:nl, ic) = gsd_smp_l(1:nl)
+            end do
+        end subroutine disruption_samples
         subroutine explosion_samples()
             ! The mirror's gsd.cell._explosion_samples (explosion_refine, its default): per chain, the rate at every
             ! bin's area node (from this cell's solve there, empty bins included; without local photons from the
@@ -1051,8 +1122,10 @@ contains
                                  rtgroups_predict, rtgroups_coulomb_ratio, isrf_lookup, isrf_have, rtgroups_solve_lg, &
                                  rtgroups_lg_fits, compute_Coulomb_focusing_ions, ISRF_DCHARGE
 #if NGSD > 0
-        use dust_charging, only: rtgroups_gsd_node, rtgroups_gsd_pz
+        use dust_charging, only: rtgroups_gsd_node, rtgroups_gsd_pz, rtgroups_gsd_cap, rtgroups_gsd_pz_set
         use dust_gsd_isrf, only: gsd_isrf_lookup, gsd_isrf_mat
+        use dust_gsd_update, only: gsd_law_on, chain_law, chains, chain_d1, gsd_nchain
+        use dust_gsd_sinks, only: gsd_law_top, gsd_law_atoms
 #ifdef RTZ
         use dust_charging, only: rtgroups_gsd_neff
 #endif
@@ -1083,9 +1156,24 @@ contains
         logical :: gsd_bin
         type(RTGState) :: stc
         real(dp) :: zg
+        ! the disruption law's charge cap (NGSD=1; the mirror's ChargeState.capped, Composition.charge_cap 'law'): each
+        ! GSD bin's P(Z) at a* truncated at the law's top there, in the main call (rtgroups_gsd_cap: right after the
+        ! solve; a bin charged from the no-photon table takes its exact P(Z) at the table's <Z> - 1/2 and sigma,
+        ! rtgroups_gsd_pz_set); the derivative calls add the main call's changes (cap_d). The disruption samples take
+        ! the solve's own Z*, sigma (rtg_last: uncapped, as the mirror's rates)
+        logical :: cap_now, capped
+        real(dp) :: cz(4), ckeep, cac(RTG_NRI), cae(RTG_NRI)
+        integer :: clo, cn
+#if NGSD > 0
+        real(dp) :: cpz(GSD_NPZ)
+#endif
 
         co%has_pe = .true.
         co%has_alpha = .true.
+        cap_now = .false.
+#if NGSD > 0
+        cap_now = gsd_law_on .and. trim(gsd_charge_cap) == 'law'
+#endif
         ! Local-field charge balance on the RT photon groups (WDB06 yields),
         ! which also gives the PE heating, recombination cooling and the
         ! grain-assisted ion recombination (rr%alpha; dust_ion_recombination: dinfo%rec_ion_rate, for the RTZ chemistry)
@@ -1134,6 +1222,15 @@ contains
                                      n_Hp, rr%Zmean, rr%Zsigma, rr%Gamma, rr%Lambda, co%D(:, ii), co%alpha(:, ii))
                 co%Dmode(ii) = 2
                 if (gsd_growth .and. .not. rtg_dT_calls) dinfo%gsd_pz_kind(ii) = 0      ! no P(Z): the Gaussian
+                if (cap_now .and. .not. rtg_dT_calls) then
+                    call rtgroups_gsd_node(ii, dinfo%gsd_astar(ii))
+                    call rtgroups_gsd_pz_set(ii, Np, dinfo%group_eV, dinfo%local_c, Tk, ne, n_Hp, n_Hep, n_Hepp, &
+                                             dinfo%G0_background, rr%Zmean - 0.5d0, rr%Zsigma)
+                    call cap_bin(0d0, rr%Lambda)
+                end if
+                if (cap_now) then
+                    if (cap_on(ii)) co%alpha(:, ii) = cap_ac(:, ii) + cap_keep(ii)*(co%alpha(:, ii) - cap_ae(:, ii))
+                end if
             else if (no_local .and. .not. dust_ion_recombination .and. .not. gsd_bin) then
 #else
             if (no_local .and. .not. dust_ion_recombination .and. .not. gsd_bin) then
@@ -1255,13 +1352,26 @@ contains
                         co%Dmode(ii) = 1      ! a ratio (a solve's absolute factors are turned into one)
                     end if
 #if NGSD > 0
+                    ! the disruption law's charge cap at a*, right after the solve (cap_d: the changes it makes)
+                    capped = .false.
+                    if (cap_now .and. .not. rtg_dT_calls) call cap_bin(rr%Lambda_auto, rr%Lambda + rr%Lambda_auto)
                     ! the growth law's P(Z) at a* (RAMSES process 3b), right after the solve (the explosion samples
                     ! move the bin's cell later); none (wider than GSD_NPZ charges, sigma above about 69): the precool
                     ! takes the Gaussian at <Z>, sigma (counted in gsd_focus_nwide; the mirror has the same cap,
-                    ! pyCALIMA gsd.charging.NPZ_CAP)
+                    ! pyCALIMA gsd.charging.NPZ_CAP). A capped P(Z): the capped one (rtgroups_gsd_cap's, the exact
+                    ! P(Z) truncated, as the mirror's capped exact_distribution and model_distribution)
                     if (gsd_growth .and. .not. rtg_dT_calls) then
-                        call rtgroups_gsd_pz(ii, gsd_growth_focus == 'model', GSD_NPZ, dinfo%gsd_pz_lo(ii), &
-                                             dinfo%gsd_pz_n(ii), dinfo%gsd_pz(:, ii), pzok)
+                        if (capped) then
+                            pzok = cn > 0 .and. cn <= GSD_NPZ
+                            if (pzok) then
+                                dinfo%gsd_pz_lo(ii) = clo
+                                dinfo%gsd_pz_n(ii) = cn
+                                dinfo%gsd_pz(1:cn, ii) = cpz(1:cn)
+                            end if
+                        else
+                            call rtgroups_gsd_pz(ii, gsd_growth_focus == 'model', GSD_NPZ, dinfo%gsd_pz_lo(ii), &
+                                                 dinfo%gsd_pz_n(ii), dinfo%gsd_pz(:, ii), pzok)
+                        end if
                         dinfo%gsd_pz_kind(ii) = 0
                         if (pzok) then
                             dinfo%gsd_pz_kind(ii) = 1
@@ -1291,6 +1401,14 @@ contains
             end if
             paths(ii) = path
             if (dust_debug) call rtg_debug_check(ii, path, rr)
+            if (cap_now) then
+                if (cap_on(ii)) then
+                    rr%Zmean = rr%Zmean + cap_d(1, ii)
+                    rr%Zsigma = max(rr%Zsigma + cap_d(2, ii), 0d0)
+                    rr%Gamma = rr%Gamma + cap_d(3, ii)
+                    rr%Lambda = rr%Lambda + cap_d(4, ii)
+                end if
+            end if
             dinfo%Z_dust(ii) = rr%Zmean
             dinfo%Z_sigma(ii) = rr%Zsigma
             co%Pinj(ii) = rr%Gamma
@@ -1327,9 +1445,39 @@ contains
                 if (paths(ii) == 1) cycle         ! the no-photon table's (its lookup set it)
 #endif
                 if (paths(ii) >= 0 .and. rtg_last(ii)%valid) co%alpha(:, ii) = rtg_last(ii)%r%alpha
+                if (cap_now .and. paths(ii) >= 0) then
+                    if (cap_on(ii)) co%alpha(:, ii) = cap_ac(:, ii) + cap_keep(ii)*(co%alpha(:, ii) - cap_ae(:, ii))
+                end if
             end do
         end if
     contains
+#if NGSD > 0
+        subroutine cap_bin(auto, lam_tot)
+            ! bin ii's charge rr capped at the law's top at its area node (rtgroups_gsd_cap, after the solve or
+            ! rtgroups_gsd_pz_set), into cap_on, cap_d, cap_keep, cap_ac, cap_ae, and the capped P(Z) (clo, cn, cpz;
+            ! capped). auto: the solve's autoionisation, lam_tot its Lambda + auto (the table's Lambda)
+            real(dp), intent(in) :: auto, lam_tot
+            integer :: jc, zt, ch
+            real(dp) :: nat
+            cap_on(ii) = .false.
+            cap_d(:, ii) = 0d0
+            capped = .false.
+            do jc = 1, gsd_nchain
+                if (ii >= chain_d1(jc) .and. ii < chain_d1(jc) + chains(jc)%nb) exit
+            end do
+            if (jc > gsd_nchain) return
+            nat = gsd_law_atoms(chain_law(jc), dinfo%gsd_astar(ii), chains(jc)%rho)
+            call gsd_law_top(chain_law(jc), dinfo%gsd_astar(ii), nat, zt, ch)
+            cz = (/rr%Zmean, rr%Zsigma, rr%Gamma, lam_tot - auto/)
+            call rtgroups_gsd_cap(ii, zt, auto, cz(1), cz(2), cz(3), cz(4), capped, ckeep, cac, cae, clo, cn, cpz)
+            if (.not. capped) return
+            cap_on(ii) = .true.
+            cap_d(:, ii) = (/cz(1) - rr%Zmean, cz(2) - rr%Zsigma, cz(3) - rr%Gamma, cz(4) - lam_tot/)
+            cap_keep(ii) = ckeep
+            cap_ac(:, ii) = cac
+            cap_ae(:, ii) = cae
+        end subroutine cap_bin
+#endif
         subroutine rtg_debug_check(ib, path, rr)
             ! dust_debug: count the path, and check a served or predicted result against a full solve of
             ! the same inputs, from a cold state (st and rtg_last are left as they are)
@@ -1391,6 +1539,9 @@ contains
             integer :: ib
             allocate(rtg_warm(1:nvector + 1, 1:dinfo%ndust), rtg_last(1:dinfo%ndust), rtg_Zguess(1:dinfo%ndust))
             rtg_Zguess = -huge(1d0)
+            allocate(cap_on(1:dinfo%ndust), cap_d(4, 1:dinfo%ndust), cap_keep(1:dinfo%ndust), &
+                     cap_ac(RTG_NRI, 1:dinfo%ndust), cap_ae(RTG_NRI, 1:dinfo%ndust))
+            cap_on = .false.; cap_d = 0d0; cap_keep = 1d0; cap_ac = 0d0; cap_ae = 0d0
             do ib = 1, dinfo%ndust
                 allocate(rtg_last(ib)%Np(dinfo%nGroups), rtg_last(ib)%egy(dinfo%nGroups))
             end do
@@ -1566,12 +1717,13 @@ contains
         !    substep. The stages of every element an exchange took up are rewritten from n0 x0 + dS (the uptake by
         !    the flux shares, every return in the fractions x0); the others keep xelem_ions untouched.
         ! dUU is the larger of the ODE's and the operator's, each against its own start: the operator's from
-        ! the elements and the chains' total masses with the ODE's trace floors (gsd_chain_duu: not bin by bin).
+        ! the elements and the chains' total masses with the ODE's trace floors (gsd_chain_duu: not bin by bin;
+        ! neither counts the jump of a closure spike that leaves the chain: gsd_jump_m, gsd_jump_el).
         ! A NaN/Inf from the operator is a bug (the operator is exact at any dt): it stops.
         ! In the RTZ single-cell replay (rtz_single_cell_test) every call prints the operator's inputs and
         ! outputs (lines 'GSD3 in' and 'GSD3 out'), which tests/gsd_p3_onecell replays through the mirror; with
         ! growth, per chain 'GSD3b in' and 'GSD3b out' (gsd_exchange_chain) and per rewritten element 'GSD3b ions'.
-        use dust_gsd_update, only: gsd_cell_update, gsd_chain_duu, gsd_nchain, chains, chain_d1
+        use dust_gsd_update, only: gsd_cell_update, gsd_chain_duu, gsd_nchain, chains, chain_d1, gsd_jump_el
         use dust_gsd_collisions, only: gsd_gas_t
         use dust_gsd_exchange, only: gsd_grow_t, gsd_exchange_formula, GSD_NFORM, GSD_ZMAX
         use dust_gsd_charging, only: gsd_charge_focus
@@ -1616,7 +1768,7 @@ contains
                 dinfo%gsd_nt(k) = max(m1(k), 0d0)
             end if
         end do
-        if (.not. (gsd_sputtering .or. gsd_collisions .or. gsd_growth)) return
+        if (.not. (gsd_sputtering .or. gsd_collisions .or. gsd_growth .or. gsd_coulomb_explosion)) return
 
         ! 2. the cell operator
         n1 = nElement(1:n_elements)
@@ -1644,7 +1796,8 @@ contains
             dinfo%rho_dust(1:ndust), dinfo%gsd_nt(npah+1:npah+ndust)
 #endif
         call gsd_cell_update(dinfo%rho_dust, dinfo%gsd_nt(npah+1:npah+ndust), nElement, dinfo%local_Tk, dt, gas, cok, &
-            & trace, dinfo%gsd_xn, dinfo%gsd_xa, dinfo%gsd_xk, dinfo%gsd_astar, dinfo%gsd_zm, dinfo%gsd_zs, gr)
+            & trace, dinfo%gsd_xn, dinfo%gsd_xa, dinfo%gsd_xk, dinfo%gsd_astar, dinfo%gsd_zm, dinfo%gsd_zs, gr, &
+            & dinfo%gsd_xc, dinfo%gsd_xf, dinfo%gsd_xs, dinfo%gsd_xo, dinfo%gsd_xl)
         if (.not. cok) then
             step_ok = .false.
             return
@@ -1670,7 +1823,8 @@ contains
         end do
         do ii = 1, n_elements
             if (elements(ii)%atomic_number > 0) &
-                dUU = max(dUU, abs(nElement(ii) - n1(ii)) * mass_g(ii) / (n1(ii) * mass_g(ii) + y_min))
+                dUU = max(dUU, abs(nElement(ii) - gsd_jump_el(ii) - n1(ii)) * mass_g(ii) &
+                    & / (n1(ii) * mass_g(ii) + y_min))
         end do
         yg(:,1) = n1 * mass_g
         call trace_reference_masses(npah, yg, m1, m_el, m_bin)

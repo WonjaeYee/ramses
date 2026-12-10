@@ -3,6 +3,9 @@ module dust_charging
     use dust_commons
     use dust_utils
     use iso_c_binding, only: c_double
+#if NGSD > 0
+    use dust_gsd_sinks, only: gsd_law_t, gsd_law_top, gsd_law_atoms, GSD_CH_NONE
+#endif
 
     implicit none
     
@@ -309,7 +312,8 @@ module dust_charging
 #if NGSD > 0
     public :: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, rtgroups_gsd_radius, &
               rtgroups_gsd_as_bin
-    public :: rtgroups_gsd_material, rtgroups_gsd_bin_radii, rtgroups_gsd_explosion
+    public :: rtgroups_gsd_material, rtgroups_gsd_bin_radii, rtgroups_gsd_explosion, rtgroups_gsd_disruption
+    public :: rtgroups_gsd_cap, rtgroups_gsd_pz_set
     public :: rtgroups_gsd_pz, rtgroups_gsd_dz, rtgroups_gsd_jtilde
 #ifdef RTZ
     public :: rtgroups_gsd_neff, rtgroups_gsd_ions
@@ -5661,6 +5665,11 @@ module dust_charging
         real(dp), intent(out) :: r(:)
         integer :: j
         n = rtg(ii)%nr
+        if (n > size(r)) then
+            ! (review B3: gsd_charge_init limits the radii per bin to the callers' buffers)
+            write(*,'(A,I4,A,I4,A,I4)') ' CALIMA GSD: bin', ii, ' has', n, ' radius tables, more than its buffer ', size(r)
+            call clean_stop()
+        end if
         do j = 1, n
             r(j) = rtr(rtg(ii)%r1 + j - 1)%a
         end do
@@ -5740,6 +5749,309 @@ module dust_charging
         k = up*exp(lnP)
         if (present(diag)) diag(4:5) = (/up, 1d0/)
     end subroutine rtgroups_gsd_explosion
+
+    subroutine rtgroups_gsd_disruption(ii, a, law, rho, Np, egy, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, solve, &
+                                       Zstar, Zsigma, zt, ch, k, n_lo, n_hi, n_first, nk, kn, diag, Z_guess)
+        ! NGSD=1: the disruption law's rates for GSD bin ii's grains of radius a [cm], bulk density rho [g cm^-3]
+        ! (N = gsd_law_atoms(law, a, rho)), in this cell (the mirror: pyCALIMA gsd.charging.ChargeState.disruption_rates
+        ! and disruption_steps; CALIMA_GSD_dev studies/disruption_law_20261208):
+        !  - zt, ch: the law's top and channel (dust_gsd_sinks' gsd_law_top);
+        !  - k [s^-1]: the flux into zt + 1, Up(zt) P(zt), P the equilibrium truncated at zt + 1 (rtgroups_gsd_explosion's
+        !    first passage), 0 on 'none'. No field-emission exit: the law's 'em' channel replaces it. The window fixed:
+        !    lo = max(Zmin, n - 1 - 20000, min(n - 1 - ceiling(10 sigma + 10), floor(Z* - 10 sigma - 10))) for n = zt + 1
+        !    (the legacy min(n - 1, ...) drops most of P(Z) where Z* sits just above the top: a x2.15 jump);
+        !  - the steps (n_lo <= n_hi): k_n = Up(n - 1) P_n(n - 1), P_n truncated at n, for the n of n_lo .. n_hi P can
+        !    reach (n - 1 within the bin's charges and at most 40 max(sigma, 1/2) + 10 above Z*; 0 where ln P_n(n - 1)
+        !    < -700): n = n_first .. n_first + nk - 1 in kn(1:nk), from one walk of g over the window of n_first and a
+        !    running log-sum-exp (nk = 0, n_first = n_lo: none reachable); kn is grown to fit.
+        ! Rates 0 where n - 1 is outside the bin's charges or out of reach (as k). solve, Zstar, Zsigma, Z_guess: as
+        ! rtgroups_gsd_explosion (the solve at a, cold, no alpha; else this cell's Z*, sigma at a). One ud_int per charge
+        ! (Up(Z) kept for Z + 1: g_ud's numbers). diag (op 35): the window's lowest charge, ln P(zt), Up(zt), 1 where k
+        ! was evaluated. Bin ii is left at radius a.
+        implicit none
+        integer, intent(in) :: ii, n_lo, n_hi
+        real(dp), intent(in) :: a, rho, Np(:), egy(:), c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg
+        type(gsd_law_t), intent(in) :: law
+        logical, intent(in) :: solve
+        real(dp), intent(inout) :: Zstar, Zsigma
+        integer, intent(out) :: zt, ch, n_first, nk
+        real(dp), intent(out) :: k
+        real(dp), allocatable, intent(inout) :: kn(:)
+        real(dp), intent(out), optional :: diag(4)
+        real(dp), intent(in), optional :: Z_guess
+        real(dp), parameter :: LN_MIN = -700d0
+        integer, parameter :: MAX_WINDOW = 20000
+        type(CellState) :: cell
+        type(RTGState) :: st
+        type(RTGResult) :: rr
+        real(dp) :: Dcl(ISRF_ND), zg, up0, dn0, up1, dn1, lnf, lse, lnP, upz, reach, m, sm
+        real(dp), allocatable :: lf(:)
+        integer :: n, lo, first, last, z, zmn, zmx, j
+        logical :: dg, set
+        k = 0d0
+        nk = 0
+        n_first = n_lo
+        if (present(diag)) diag = 0d0
+        call rtgroups_gsd_node(ii, a)
+        if (solve) then
+            zg = -huge(1d0)
+            if (present(Z_guess)) zg = Z_guess
+            if (rtg_lattice .and. rtgroups_lg_fits(ii)) then
+                call rtgroups_solve_lg(ii, Np, egy, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, zg, 0d0, &
+                                       RTG_ALPHA_NONE, rr, Dcl, dg)
+            else
+                st = RTGState()
+                call rtgroups_solve_bin(ii, Np, egy, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, zg, st, 0d0, &
+                                        RTG_ALPHA_NONE, rr)
+            end if
+            Zstar = rr%Zstar
+            Zsigma = rr%Zsigma
+        end if
+        call gsd_law_top(law, a, gsd_law_atoms(law, a, rho), zt, ch)
+        zmn = nint(rtg(ii)%Zmin)
+        zmx = nint(rtg(ii)%Zmax)
+        reach = Zstar + 40d0*max(Zsigma, 0.5d0) + 10d0
+        set = .false.
+        ! the first passage into zt + 1 (the mirror's _first_passage: ln P from the window's maximum and sum)
+        n = zt + 1
+        if (ch /= GSD_CH_NONE .and. n - 1 <= zmx .and. n - 1 >= zmn .and. &
+            & dble(n - 1) - Zstar <= 40d0*max(Zsigma, 0.5d0) + 10d0) then
+            call prepare()
+            lo = window_lo(n)
+            allocate(lf(0:n - 1 - lo))
+            lf(0) = 0d0
+            call ud_int(cell, lo, up0, dn0)
+            do j = 1, n - 1 - lo
+                call ud_int(cell, lo + j, up1, dn1)
+                lf(j) = lf(j - 1) + (log(max(up0, RTG_TINY)) - log(max(dn1, RTG_TINY)))
+                up0 = up1
+            end do
+            m = maxval(lf)
+            sm = 0d0
+            do j = 0, n - 1 - lo
+                sm = sm + exp(lf(j) - m)
+            end do
+            lnP = lf(n - 1 - lo) - (m + log(sm))
+            deallocate(lf)
+            if (present(diag)) diag(1:2) = (/dble(lo), lnP/)
+            if (lnP >= LN_MIN) then
+                k = up0*exp(lnP)
+                if (present(diag)) diag(3:4) = (/up0, 1d0/)
+            end if
+        end if
+        ! the steps
+        if (n_hi < n_lo) return
+        first = max(n_lo, zmn + 1)
+        last = min(n_hi, zmx + 1)
+        if (reach < dble(huge(1)) - 2d0) last = min(last, floor(reach) + 1)
+        if (last < first) return
+        if (.not. allocated(kn)) allocate(kn(max(last - first + 1, 64)))
+        if (last - first + 1 > size(kn)) then
+            deallocate(kn)
+            allocate(kn(2*(last - first + 1)))
+        end if
+        call prepare()
+        lo = window_lo(first)
+        n_first = first
+        nk = last - first + 1
+        call ud_int(cell, lo, up0, dn0)
+        lnf = 0d0
+        lse = 0d0
+        do z = lo, last - 1
+            if (z > lo) then
+                call ud_int(cell, z, up1, dn1)
+                lnf = lnf + (log(max(up0, RTG_TINY)) - log(max(dn1, RTG_TINY)))
+                lse = max(lse, lnf) + log1p(exp(-abs(lse - lnf)))
+                up0 = up1
+            end if
+            if (z >= first - 1) then
+                ! k_n at n = z + 1: Up(z) P_n(z), ln P_n(z) = lnf(z) - ln sum_{lo..z} e^lnf
+                upz = up0
+                lnP = lnf - lse
+                kn(z + 2 - first) = 0d0
+                if (lnP >= LN_MIN) kn(z + 2 - first) = upz*exp(max(lnP, -745d0))
+            end if
+        end do
+    contains
+        subroutine prepare()
+            if (set) return
+            if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG))) call rtgroups_set_group_energies(ii, egy)
+            call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
+            set = .true.
+        end subroutine prepare
+        integer function window_lo(nn)
+            integer, intent(in) :: nn
+            window_lo = max(zmn, nn - 1 - MAX_WINDOW, &
+                            min(nn - 1 - ceiling(10d0*Zsigma + 10d0), floor(Zstar - 10d0*Zsigma - 10d0)))
+        end function window_lo
+    end subroutine rtgroups_gsd_disruption
+
+    subroutine rtgroups_gsd_cap(ii, zt, auto, Zmean, Zsigma, Gamma, Lambda, capped, keep, ac, ae, lo, n, P)
+        ! NGSD=1, the disruption law's charge cap (the mirror: pyCALIMA gsd.charging.ChargeState.capped): GSD bin ii's
+        ! charge after its last solve (call it right after the solve, as rtgroups_gsd_pz) with P(Z) truncated at zt.
+        ! Where the exact P(Z) (rtgroups_gsd_pz, model off) holds no charge above zt nothing changes (capped false).
+        ! Else, with Pe the exact P(Z), Pc the capped one (g on every charge from max(Zmin, min(zt - ceiling(10 sigma +
+        ! 10), floor(Z* - 8 sigma - 10))) to min(zt, Zmax), trimmed below 1e-12 of its maximum, normalised) and keep the
+        ! share of Pe at or below zt, each of <Z>, the variance, Gamma, Lambda and alpha becomes X = X_c + keep (X_in -
+        ! X_e): its value over Pc plus the solve's closure error over Pe in the share keep; the autoionisation auto (at
+        ! Zmin) scales by Pc(Zmin)/Pe(Zmin), and is added to Lambda (in: without it; out: with it). For the caller's
+        ! alpha = ac + keep (alpha - ae): ac, ae the recombination sum_{Z <= Zth_i} P(Z) pi a^2 v_i J~(Z, 1) / m_i^1/2
+        ! (as the solve's) over Pc and Pe. lo, n, P: the capped P(Z) on lo .. lo + n - 1 (the growth's record; n = 0
+        ! where it does not fit size(P)). rtgroups_gsd_pz_set gives a bin without a solve (the no-photon table) the
+        ! state this needs.
+        implicit none
+        integer, intent(in) :: ii, zt
+        real(dp), intent(in) :: auto
+        real(dp), intent(inout) :: Zmean, Zsigma, Gamma, Lambda
+        logical, intent(out) :: capped
+        real(dp), intent(out) :: keep, ac(RTG_NRI), ae(RTG_NRI)
+        integer, intent(out) :: lo, n
+        real(dp), intent(out) :: P(:)
+        real(dp), parameter :: LN_TAIL = log(1d-12)
+        real(dp), allocatable :: pe(:), pc(:), lnf(:)
+        integer :: elo, en, zt1, clo, j, k1, k2, nmax
+        real(dp) :: me, mc, ve, vc, ge, le, gc, lc, g1, l1, up0, dn0, up1, dn1, m, sm, pe0, pc0, au, z
+        logical :: ok
+        capped = .false.
+        keep = 1d0
+        ac = 0d0
+        ae = 0d0
+        lo = 0
+        n = 0
+        if (pz_bin /= ii .or. pz_gen /= rtg(ii)%gen) return
+        ! the exact P(Z): its highest charge is at most max(the discrete window's top, ceiling(Z* + 8 sigma + 10))
+        if (pz_kind == 1 .and. .not. rtg_lattice) then
+            if (pz_hi <= zt) return
+            nmax = pz_hi - pz_lo + 1
+        else
+            if (dble(zt) >= pz_zs + 8d0*pz_sg + 10d0) return
+            nmax = 2*ceiling(8d0*pz_sg + 10d0) + 3
+        end if
+        allocate(pe(nmax))
+        call rtgroups_gsd_pz(ii, .false., nmax, elo, en, pe, ok)
+        if (.not. ok .or. en == 0) then
+            deallocate(pe)
+            return
+        end if
+        if (elo + en - 1 <= zt) then
+            deallocate(pe)
+            return
+        end if
+        ! the capped P(Z)
+        zt1 = min(zt, nint(rtg(ii)%Zmax))
+        clo = max(nint(rtg(ii)%Zmin), min(zt1 - ceiling(10d0*pz_sg + 10d0), floor(pz_zs - 8d0*pz_sg - 10d0)))
+        if (zt1 < clo) then
+            clo = zt1
+            allocate(pc(1))
+            pc(1) = 1d0
+            k1 = 1; k2 = 1
+        else
+            allocate(lnf(0:zt1 - clo), pc(zt1 - clo + 1))
+            lnf(0) = 0d0
+            call ud_int(pz_cell, clo, up0, dn0)
+            do j = 1, zt1 - clo
+                call ud_int(pz_cell, clo + j, up1, dn1)
+                lnf(j) = lnf(j - 1) + (log(max(up0, RTG_TINY)) - log(max(dn1, RTG_TINY)))
+                up0 = up1
+            end do
+            m = maxval(lnf)
+            lnf = lnf - m
+            k1 = -1; k2 = -1
+            do j = 0, zt1 - clo
+                if (lnf(j) > LN_TAIL) then
+                    if (k1 < 0) k1 = j
+                    k2 = j
+                end if
+            end do
+            sm = 0d0
+            do j = k1, k2
+                pc(j - k1 + 1) = 0d0
+                if (lnf(j) > LN_TAIL) pc(j - k1 + 1) = exp(lnf(j))
+                sm = sm + pc(j - k1 + 1)
+            end do
+            pc(1:k2 - k1 + 1) = pc(1:k2 - k1 + 1)/sm
+            clo = clo + k1
+            k2 = k2 - k1 + 1
+            k1 = 1
+            deallocate(lnf)
+        end if
+        capped = .true.
+        ! the moments and rates over both
+        keep = 1d0
+        me = 0d0; ve = 0d0; ge = 0d0; le = 0d0; pe0 = 0d0; ae = 0d0
+        do j = 1, en
+            z = dble(elo + j - 1)
+            if (z > dble(zt)) keep = keep - pe(j)
+            me = me + pe(j)*z
+        end do
+        do j = 1, en
+            z = dble(elo + j - 1)
+            ve = ve + pe(j)*(z - me)**2
+            call heating_cooling(pz_cell, z, g1, l1)
+            ge = ge + pe(j)*g1
+            le = le + pe(j)*l1
+            if (z == rtg(ii)%Zmin) pe0 = pe0 + pe(j)
+        end do
+        call alpha_over(elo, en, pe, ae)
+        mc = 0d0; vc = 0d0; gc = 0d0; lc = 0d0; pc0 = 0d0
+        do j = 1, k2
+            mc = mc + pc(j)*dble(clo + j - 1)
+        end do
+        do j = 1, k2
+            z = dble(clo + j - 1)
+            vc = vc + pc(j)*(z - mc)**2
+            call heating_cooling(pz_cell, z, g1, l1)
+            gc = gc + pc(j)*g1
+            lc = lc + pc(j)*l1
+            if (z == rtg(ii)%Zmin) pc0 = pc0 + pc(j)
+        end do
+        call alpha_over(clo, k2, pc, ac)
+        Zmean = mc + keep*(Zmean - me)
+        Zsigma = sqrt(max(vc + keep*(Zsigma**2 - ve), 0d0))
+        Gamma = gc + keep*(Gamma - ge)
+        au = auto
+        if (au /= 0d0 .and. pe0 > 0d0) au = auto*pc0/pe0
+        Lambda = lc + keep*(Lambda - le) + au
+        if (k2 <= size(P)) then
+            lo = clo
+            n = k2
+            P(1:n) = pc(1:k2)
+        end if
+        deallocate(pe, pc)
+    contains
+        subroutine alpha_over(zlo, nz, pp, al)
+            integer, intent(in) :: zlo, nz
+            real(dp), intent(in) :: pp(:)
+            real(dp), intent(out) :: al(RTG_NRI)
+            integer :: jj, ri
+            real(dp) :: aa, zz
+            al = 0d0
+            do jj = 1, nz
+                if (.not. pp(jj) > 0d0) cycle
+                zz = dble(zlo + jj - 1)
+                aa = pz_cell%geoA*ds87_J_int(pz_cell, zz, abs(zlo + jj - 1), 1d0, pz_cell%tau_ion(1))
+                do ri = 1, RTG_NRI
+                    if (zz <= rtg(ii)%Zth(ri)) al(ri) = al(ri) + pp(jj)*aa
+                end do
+            end do
+            al = al/sqrt(RI_MASS)
+        end subroutine alpha_over
+    end subroutine rtgroups_gsd_cap
+
+    subroutine rtgroups_gsd_pz_set(ii, Np, egy, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, Zstar, Zsigma)
+        ! GSD bin ii (at its current radius) in this cell as rtgroups_gsd_pz and rtgroups_gsd_cap take it after a full
+        ! solve with mode Zstar and width Zsigma (the exact P(Z) within 8 sigma + 10 of Zstar): for a bin charged from
+        ! the no-photon table (dust_gsd_isrf), whose Z*, sigma are the table's
+        implicit none
+        integer, intent(in) :: ii
+        real(dp), intent(in) :: Np(:), egy(:), c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg, Zstar, Zsigma
+        type(CellState) :: cell
+        if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG))) call rtgroups_set_group_energies(ii, egy)
+        call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
+        call pz_keep_cell(cell, ii, 3)
+        pz_zs = Zstar
+        pz_sg = Zsigma
+    end subroutine rtgroups_gsd_pz_set
 
     integer function rtgroups_gsd_material(ii)
         ! GSD bin ii's material: its radius tables' code, 1 graphite or 2 silicate

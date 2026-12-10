@@ -35,16 +35,21 @@ module dust_gsd_remap
     private
 
     integer, parameter, public :: GSD_NTAB = 2000      ! the velocity table's radii (the mirror's table_points)
+    ! ... with the field emission (the mirror's cell.EMISSION_TABLE_POINTS): its rate is a sawtooth in a, one tooth per
+    ! step of Z_top, which 2000 points alias by up to 7 % in a bin's mass (graphite, 1e7 K)
+    integer, parameter, public :: GSD_NTAB_EM = 20000
     integer, parameter, public :: GSD_NPC = 4          ! sub-intervals per piece (the mirror's n_pieces)
     integer, parameter :: GSD_NSUB = GSD_KP * GSD_NBMAX * GSD_NPC          ! sub-intervals of a chain's pieces
     integer, parameter :: GSD_NNOD = GSD_KP * GSD_NBMAX * (GSD_NPC + 1)    ! their nodes (and the spikes')
 
-    ! A chain's velocity table: the radii ta and their logs (fixed), the law's values tf at the points a
-    ! step has visited (stamp(k) == now). Growth: G and E at the points visited in this substep
-    ! (gstamp(k) == gnow), the key density gn and the cap gcap (< 0: none) of the current velocity
+    ! A chain's velocity table of n radii (GSD_NTAB; the disruption law's field emission GSD_NTAB_EM): the radii ta and
+    ! their logs (fixed), the law's values tf at the points a step has visited (stamp(k) == now). Growth: G and E at
+    ! the points visited in this substep (gstamp(k) == gnow), the key density gn and the cap gcap (< 0: none) of the
+    ! current velocity
     type, public :: gsd_vtable_t
-        real(dp), dimension(1:GSD_NTAB) :: ta = 0d0, lnta = 0d0, tf = 0d0, tg = 0d0, te = 0d0
-        integer, dimension(1:GSD_NTAB) :: stamp = 0, gstamp = 0
+        integer :: n = 0
+        real(dp), dimension(:), allocatable :: ta, lnta, tf, tg, te
+        integer, dimension(:), allocatable :: stamp, gstamp
         integer :: now = 0, gnow = 0
         real(dp) :: gn = 0d0, gcap = -1d0
     end type gsd_vtable_t
@@ -91,22 +96,29 @@ module dust_gsd_remap
 contains
 
     !------------------------------------------------------------
-    ! vt <- the radii of the chain's velocity table: numpy.geomspace(0.3 a_min, 3 a_max, GSD_NTAB)
+    ! vt <- the radii of the chain's velocity table: numpy.geomspace(0.3 a_min, 3 a_max, n), n = npts (default
+    ! GSD_NTAB)
     !------------------------------------------------------------
-    subroutine gsd_vtable_init(vt, ch)
+    subroutine gsd_vtable_init(vt, ch, npts)
         type(gsd_vtable_t), intent(out) :: vt
         type(gsd_chain_t), intent(in) :: ch
+        integer, intent(in), optional :: npts
         real(dp) :: lo, hi, l0, l1, step
-        integer :: k
+        integer :: k, n
+        n = GSD_NTAB
+        if (present(npts)) n = npts
+        vt%n = n
+        allocate(vt%ta(n), vt%lnta(n), vt%tf(n), vt%tg(n), vt%te(n), vt%stamp(n), vt%gstamp(n))
+        vt%tf = 0d0; vt%tg = 0d0; vt%te = 0d0
         lo = ch%a_e(0) * 0.3d0
         hi = ch%a_e(ch%nb) * 3d0
         l0 = log10(lo); l1 = log10(hi)
-        step = (l1 - l0) / dble(GSD_NTAB - 1)
-        do k = 1, GSD_NTAB
+        step = (l1 - l0) / dble(n - 1)
+        do k = 1, n
             vt%ta(k) = 10d0**(dble(k - 1) * step + l0)
         end do
         vt%ta(1) = lo
-        vt%ta(GSD_NTAB) = hi
+        vt%ta(n) = hi
         vt%lnta = log(vt%ta)
         vt%stamp = 0
         vt%now = 0
@@ -156,7 +168,7 @@ contains
         integer :: k, lo, hi, mid, it, n
         real(dp) :: x, t, a0, a1, f0, f1, g, fx, target, ft, z, tau
         logical :: up
-        n = GSD_NTAB
+        n = vt%n
         x = x0; t = dt
         if (x < vt%ta(1)) then
             gsd_advance = 0d0
@@ -258,9 +270,10 @@ contains
     !------------------------------------------------------------
     ! The pieces P of the chain's bins carried over dt along law: N1, M1 (before the round-off clip),
     ! the number lost below the chain, the number and mass above it (the mirror's remap_pieces and
-    ! _remap_pieces)
+    ! _remap_pieces); lost_spm: the mass, at the start, of the spikes lost below the chain (each leaves whole,
+    ! at the moment it reaches the edge: a jump no shorter dt resolves, gsd_chain_duu)
     !------------------------------------------------------------
-    subroutine gsd_remap(ch, P, vt, law, dt, N1, M1, lost, oN, oM)
+    subroutine gsd_remap(ch, P, vt, law, dt, N1, M1, lost, oN, oM, lost_spm)
         type(gsd_chain_t), intent(in) :: ch
         type(gsd_pieces_t), intent(in) :: P
         type(gsd_vtable_t), intent(inout) :: vt
@@ -268,6 +281,7 @@ contains
         real(dp), intent(in) :: dt
         real(dp), dimension(:), intent(out) :: N1, M1
         real(dp), intent(out) :: lost, oN, oM
+        real(dp), intent(out), optional :: lost_spm
         real(dp), dimension(0:GSD_NPC) :: nodes, X, tq
         real(dp) :: aL, lo, hi, ratio, Ai, li, pa, qa, Xp, Xq, up_, uq_, n_piece, s, d1, c0, x_hi, u_hi, x_lo, u_lo
         real(dp) :: x1, x2, u1, u2, mfac, Xd
@@ -280,6 +294,7 @@ contains
         end do
         N1(1:nb) = 0d0; M1(1:nb) = 0d0
         lost = 0d0; oN = 0d0; oM = 0d0
+        if (present(lost_spm)) lost_spm = 0d0
         do i = 1, nb
             aL = ch%a_e(i-1)
             do jj = 1, GSD_KP
@@ -293,6 +308,7 @@ contains
                     j = gsd_bin_of(ch, Xd)
                     if (j < 1 .or. Xd <= 0d0) then
                         lost = lost + P%n(jj,i)
+                        if (present(lost_spm)) lost_spm = lost_spm + P%n(jj,i) * mfac * lo**3
                     else if (j > nb) then
                         oN = oN + P%n(jj,i)
                         oM = oM + P%n(jj,i) * mfac * Xd**3
@@ -404,7 +420,7 @@ contains
         real(dp), intent(in) :: lo, hi
         integer :: k
         gsd_vtable_max_v = 0d0
-        do k = 1, GSD_NTAB
+        do k = 1, vt%n
             if (vt%ta(k) < lo) cycle
             if (vt%ta(k) > hi) exit
             gsd_vtable_max_v = max(gsd_vtable_max_v, abs(tab_g(vt, ge, k)))
@@ -418,10 +434,10 @@ contains
         integer :: lo, hi, mid
         if (x < vt%ta(1)) then
             start_cell = 0
-        else if (x >= vt%ta(GSD_NTAB)) then
-            start_cell = GSD_NTAB
+        else if (x >= vt%ta(vt%n)) then
+            start_cell = vt%n
         else
-            lo = 1; hi = GSD_NTAB
+            lo = 1; hi = vt%n
             do while (hi - lo > 1)
                 mid = (lo + hi) / 2
                 if (vt%ta(mid) <= x) then
@@ -445,7 +461,7 @@ contains
         integer :: k, it, n
         real(dp) :: x, t, a0, a1, f0, f1, g, fx, target, ft, z, tau
         logical :: up
-        n = GSD_NTAB
+        n = vt%n
         x = x0; t = dt
         if (k0 < 1) then
             advance_g = 0d0

@@ -790,6 +790,9 @@ module dust_init
         gsd_coulomb_explosion = .false.
         gsd_charged_collisions = .false.
 #endif
+#else
+        ! no GSD: no cell operator (the operator's gate in rtz_cool_step reads the flag)
+        gsd_coulomb_explosion = .false.
 #endif
         if (ndust > 0) then
             if (dust_accretion .and. .not. gsd_growth) then
@@ -1663,6 +1666,8 @@ module dust_init
                 dust_tva, dust_radpressure, dust_drift_collisions, use_w_drift_test, w_drift_test,drag_coefficient,&
                 tva_wmax_cs,drag_model,gsd_drift_law,gsd_kernel_test,gsd_w_test_a0,gsd_w_test_offset,&
                 gsd_closure,gsd_tables_dir,gsd_update_test,gsd_coulomb_explosion,gsd_tensile_strength,&
+                gsd_disruption_law,gsd_s_inf,gsd_s_id,gsd_a_s,gsd_c_em,gsd_p_s,gsd_e_inf,gsd_q_th,gsd_nu_em,&
+                gsd_field_emission,gsd_charge_cap,gsd_explosion_cascade,&
                 gsd_growth_law,gsd_growth_sticking,gsd_growth_alpha,gsd_growth_scale,gsd_growth_ice,gsd_growth_sice0,&
                 gsd_growth_co,gsd_growth_co_density,gsd_growth_focus,&
                 ! Dust modelling options

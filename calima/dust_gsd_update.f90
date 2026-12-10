@@ -8,9 +8,15 @@
 !    exploded mass laid down as dN/da ~ a^-GSD_ALPHA_FRAG fragments from the chain's lowest edge up to
 !    the radius of half the exploded grains' mean mass, what falls below the chain to the gas. The rate
 !    samples come from the precool's area-node charge (dust_interface's gsd_precool; RAMSES process 5).
+!    With the disruption law (gsd_disruption_law 'seam', dust_gsd_sinks) the rate is k_{Z_top(a)+1}(a) from the
+!    samples' steps where the channel at a is catastrophic ('th', 'f'), zero on 'em'. With gsd_explosion_cascade
+!    (review P4) the fragments that land in bins where they explode (k dt > 1) are sunk again within the substep,
+!    until they carry < CASCADE_TOL of the exploded mass.
 ! 2. thermal sputtering (gsd_sputter): the bins carried along da/dt(a) < 0 by the remap
 !    (dust_gsd_remap), grains eroded below the chain lost; all the mass the grains lose goes back to the
-!    gas, every element of the chain's unit in its mass fraction (as the mirror's cell._to_gas).
+!    gas, every element of the chain's unit in its mass fraction (as the mirror's cell._to_gas). With the law's
+!    ion field emission (gsd_field_emission; the 'em' channel) the erosion -nu_em m_atom R(a) / (4 pi a^2 rho) joins
+!    sputtering's in the same remap, on a table of GSD_NTAB_EM radii (gsd_erode).
 ! 3. (process 3b, gsd_growth) accretion and sublimation, last, as the mirror's exchange (dust_gsd_exchange): the
 !    key element's backward-Euler root through the prepared remap, the partners and the ion stages, what grows
 !    past the chain's top into its top bin (gsd_top_deposit). Before it, what 0-2 returned goes to the gas (the
@@ -41,8 +47,10 @@ module dust_gsd_update
     use dust_gsd_pieces, only: gsd_chain_t, gsd_pieces_t, GSD_KP, GSD_NBMAX, gsd_chain_set, gsd_pieces, &
         & gsd_pieces_select, gsd_closure_id, GSD_CLOSURE_EA, gsd_np_interp, gsd_nodes
     use dust_gsd_remap, only: gsd_vtable_t, gsd_vtable_init, gsd_vtable_new_law, gsd_advance, gsd_remap, &
-        & gsd_realisable
-    use dust_gsd_sinks, only: GSD_NNODE, gsd_survival, gsd_sink_samples, gsd_deposit_power_law
+        & gsd_realisable, GSD_NTAB_EM
+    use dust_gsd_sinks, only: GSD_NNODE, gsd_survival, gsd_sink_samples, gsd_deposit_power_law, gsd_law_t, &
+        & gsd_law_nodes, gsd_law_rate, gsd_law_speed, gsd_law_top, gsd_law_atoms, GSD_LAW_SEAM, GSD_LAW_CONTINUUM, &
+        & GSD_CH_NONE, GSD_CH_TH, GSD_CH_F, GSD_CH_EM, GSD_M_C, GSD_M_SIL, GSD_RHO_PAH
     use dust_gsd_collisions, only: gsd_material_t, gsd_gas_t, GSD_NSPEED, GSD_NCH, gsd_quantile_set, &
         & gsd_coll_set, gsd_coll_nodes, gsd_coll_rates, gsd_coll_products, gsd_coll_fields, gsd_coll_ystar, &
         & gsd_coll_charges
@@ -80,6 +88,25 @@ module dust_gsd_update
     ! the chains' materials for the collisions (gsd_collisions_Chain_NN.dat)
     type(gsd_material_t), dimension(1:GSD_NCHAIN_MAX) :: cmats
 
+    ! The disruption law (gsd_disruption_law; dust_gsd_sinks): on ('seam') or the rule before it ('continuum'), each
+    ! chain's law (gsd_law_set, from its radius tables' material) and its velocity table for the field emission
+    logical, public :: gsd_law_on = .false.
+    type(gsd_law_t), dimension(1:GSD_NCHAIN_MAX), public :: chain_law
+    type(gsd_vtable_t), dimension(1:GSD_NCHAIN_MAX) :: vtabs_em
+    ! the explosion cascade (review P4; the mirror's cell.CASCADE_TOL, CASCADE_MAX)
+    real(dp), parameter :: CASCADE_TOL = 1d-8
+    integer, parameter :: CASCADE_MAX = 100
+    ! the channels the explosion's sink and the field emission take (gsd_law_rate's chans, GSD_CH_* = 0:3)
+    logical, dimension(0:3), parameter :: CH_CATASTROPHIC = (/.false., .true., .true., .false./)
+    logical, dimension(0:3), parameter :: CH_EMISSION = (/.false., .false., .false., .true./)
+    ! the erosion's law (em_law): the chain's law and samples, and whether sputtering's law joins it
+    type(gsd_law_t) :: em_lw
+    real(dp) :: em_rho = 0d0, em_amin = 0d0
+    integer :: em_ns = 0
+    logical :: em_sput = .false.
+    real(dp), allocatable :: em_a(:), em_la(:), em_lnk(:)
+    integer, allocatable :: em_nf(:), em_cnt(:), em_off(:)
+
     ! Collision diagnostics (per rank): operator calls, MPRK22 steps, forced steps, calls that hit the step
     ! limit (the substep is rejected), top-bin deposits, the largest deposit as a share of its chain
     integer(kind=8), public :: gsd_coll_ncall = 0, gsd_coll_nstep = 0, gsd_coll_nforced = 0, gsd_coll_nfail = 0
@@ -87,6 +114,11 @@ module dust_gsd_update
     real(dp), public :: gsd_top_share_max = 0d0
     integer :: top_nwarn = 0
     integer, parameter :: TOP_NWARN_MAX = 10
+    ! The last gsd_cell_update's jumps (gsd_chain_duu, and the elements' share of dUU in dust_interface): per chain
+    ! the mass [g cm^-3] of the closure's spikes the erosion carried below the chain, per element the number
+    ! density [cm^-3] that mass returned to the gas
+    real(dp), dimension(1:GSD_NCHAIN_MAX), public :: gsd_jump_m = 0d0
+    real(dp), allocatable, dimension(:), public :: gsd_jump_el
     real(dp), parameter :: TOP_WARN = 0.01d0
 
     ! McKinnon+18's test kernels (gsd_update_test only): the nodes, and the kernels' constants
@@ -96,7 +128,7 @@ module dust_gsd_update
         & tk_aref = 0d0
 
     public :: gsd_update_init, gsd_cell_update, gsd_explode, gsd_sputter, gsd_run_update_test, gsd_chain_duu, &
-        & gsd_top_deposit, gsd_chain_of
+        & gsd_top_deposit, gsd_chain_of, gsd_law_set, gsd_explode_k, gsd_erode
 
     ! gsd_update_test's operations from 15 on (process 5's: the charge, dust_gsd_charging, which comes after this
     ! module in the build): set by dust_init before the test runs
@@ -120,7 +152,7 @@ contains
     subroutine gsd_update_init(myid)
         use dust_commons, only: dustbins_props, istart_chemtype, dustbins_per_chemtype, gsd_closure, &
             & gsd_sputtering, gsd_tables_dir, gsd_collisions, dust_coagulation, dust_shattering, coagulation_model, &
-            & shattering_model, dust_drift_collisions, gsd_growth
+            & shattering_model, dust_drift_collisions, gsd_growth, gsd_disruption_law, gsd_charge_cap, gsd_field_emission
         integer, intent(in) :: myid
         integer :: jj, ii1, nbc, i, k, d1, nch_ct
         real(dp), dimension(0:GSD_NBMAX) :: m_e
@@ -157,6 +189,26 @@ contains
             if (i > 0) call close_chain(d1, i, m_e, rho)
         end do
         if (gsd_sputtering) call read_sputtering_tables(myid, gsd_tables_dir)
+        ! the disruption law: its rule and charge cap (each chain's law: gsd_law_set, once its material is known)
+        select case (trim(gsd_disruption_law))
+        case ('seam')
+            gsd_law_on = .true.
+        case ('continuum')
+            gsd_law_on = .false.
+        case default
+            if (myid == 1) write(*,*) 'ERROR: gsd_disruption_law must be seam or continuum, not ', &
+                & trim(gsd_disruption_law)
+            call clean_stop()
+        end select
+        if (trim(gsd_charge_cap) /= 'law' .and. trim(gsd_charge_cap) /= 'none') then
+            if (myid == 1) write(*,*) 'ERROR: gsd_charge_cap must be law or none, not ', trim(gsd_charge_cap)
+            call clean_stop()
+        end if
+        if (gsd_law_on .and. gsd_field_emission) then
+            do jj = 1, gsd_nchain
+                call gsd_vtable_init(vtabs_em(jj), chains(jj), GSD_NTAB_EM)
+            end do
+        end if
         if (gsd_collisions) then
             ! a chemtype whose bins make several chains would not collide, nor pass products, across the gap
             do jj = 1, ndchemtype
@@ -232,6 +284,62 @@ contains
         ch = chains(ic)
         d1 = chain_d1(ic)
     end subroutine gsd_chain_of
+
+    !------------------------------------------------------------
+    ! Chain ic's disruption law for its material mat (its radius tables' code: 1 graphite, the carbon law; 2 silicate)
+    ! from the namelist (dust_commons' gsd_s_inf ...; the mirror's disruption.for_material with the same changes):
+    ! carbon with the PAHs' radius convention for the field term (rho_em 2.24) and q_th, silicate with its own radius
+    ! and no thermodynamic limit. 'continuum': S_inf = gsd_tensile_strength, E_inf = 3e8 V/cm (the mirror's
+    ! disruption.continuum). Stops on parameters the mirror's DisruptionLaw refuses.
+    !------------------------------------------------------------
+    subroutine gsd_law_set(myid, ic, mat)
+        use dust_commons, only: gsd_s_inf, gsd_s_id, gsd_a_s, gsd_c_em, gsd_p_s, gsd_e_inf, gsd_q_th, gsd_nu_em, &
+            & gsd_tensile_strength
+        integer, intent(in) :: myid, ic, mat
+        type(gsd_law_t) :: lw
+        integer :: k
+        k = min(max(mat, 1), 2)
+        if (.not. gsd_law_on) then
+            lw%rule = GSD_LAW_CONTINUUM
+            lw%S_inf = gsd_tensile_strength
+            lw%S_id = gsd_tensile_strength
+            lw%a_S = 0d0
+            lw%E_inf = 3d8
+            lw%c_em = 0d0
+            lw%q_th = 0d0
+            lw%rho_em = -1d0
+            chain_law(ic) = lw
+            return
+        end if
+        lw%rule = GSD_LAW_SEAM
+        lw%S_inf = gsd_s_inf(k)
+        lw%S_id = gsd_s_id(k)
+        lw%a_S = gsd_a_s(k)
+        lw%p_S = gsd_p_s
+        lw%E_inf = gsd_e_inf
+        lw%c_em = gsd_c_em(k)
+        lw%nu_em = gsd_nu_em
+        if (k == 1) then
+            lw%q_th = gsd_q_th
+            lw%rho_em = GSD_RHO_PAH
+            lw%m_atom = GSD_M_C
+        else
+            lw%q_th = 0d0
+            lw%rho_em = -1d0
+            lw%m_atom = GSD_M_SIL
+        end if
+        if (.not. lw%S_inf > 0d0 .or. lw%S_id < lw%S_inf .or. lw%a_S < 0d0 .or. .not. lw%p_S > 0d0 .or. &
+            & lw%p_S > 4d0 .or. lw%E_inf < 0d0 .or. lw%c_em < 0d0 .or. lw%q_th < 0d0 .or. .not. lw%nu_em > 0d0 .or. &
+            & (lw%E_inf == 0d0 .and. lw%c_em == 0d0)) then
+            if (myid == 1) write(*,'(A,I3,A)') ' ERROR: the disruption law of chain', ic, ' needs 0 < S_inf <= S_id, '// &
+                & 'a_S >= 0, 0 < p_S <= 4, E_inf, c_em, q_th >= 0, nu_em > 0 and an emission term (gsd_s_inf ...)'
+            call clean_stop()
+        end if
+        chain_law(ic) = lw
+        if (myid == 1) write(*,'(A,I3,A,A,A,8ES11.3)') ' CALIMA GSD chain', ic, ': disruption law (', &
+            & trim(merge('carbon  ', 'silicate', k == 1)), ') S_inf S_id a_S p_S E_inf c_em q_th nu_em =', lw%S_inf, &
+            & lw%S_id, lw%a_S, lw%p_S, lw%E_inf, lw%c_em, lw%q_th, lw%nu_em
+    end subroutine gsd_law_set
 
     !------------------------------------------------------------
     ! gsd_sputtering_Chain_NN.dat of every chain: header lines (#), then nel nT na, rho, the elements'
@@ -476,13 +584,17 @@ contains
     ! element below zero (RTZ then halves its substep and redoes it from the cell's state). With trace (the
     ! single-cell replay), a line per chain's collisions, explosion and exchange.
     !------------------------------------------------------------
-    subroutine gsd_cell_update(rho_dust, nt_dust, nElement, T, dt, g, ok, trace, xn, xa, xk, za, zm, zs, gr)
+    subroutine gsd_cell_update(rho_dust, nt_dust, nElement, T, dt, g, ok, trace, xn, xa, xk, za, zm, zs, gr, &
+            & xc, xf, xs, xo, xl)
         ! xn, xa, xk: the Coulomb-explosion samples of the precool (gsd_coulomb_explosion: per chain ic, xn(ic)
         ! radii xa(:, ic) [cm], increasing, and rates xk(:, ic) [s^-1]); za, zm, zs: every dust bin's area node [cm]
         ! and its <Z> and sigma there (gsd_charged_collisions); gr: the growth's inputs, and its stage changes out
-        ! (dust_gsd_exchange's gsd_grow_t: every return adds n x0(e, :), an exchange its own)
+        ! (dust_gsd_exchange's gsd_grow_t: every return adds n x0(e, :), an exchange its own). With the disruption law
+        ! (gsd_law_on) xc, xf, xs, xo, xl: the samples' channels and steps (dustbin_types' gsd_xc ...): the explosion's
+        ! sink from them on the catastrophic channels, and with gsd_field_emission the 'em' channel's erosion with
+        ! sputtering's where a sample of that channel has a rate (the mirror's DisruptionSamples.has)
         use dust_commons, only: dustbins_props, gsd_sputtering, gsd_collisions, dust_coagulation, dust_shattering, &
-            & gsd_coulomb_explosion, gsd_charged_collisions, gsd_growth
+            & gsd_coulomb_explosion, gsd_charged_collisions, gsd_growth, gsd_explosion_cascade, gsd_field_emission
         real(dp), dimension(:), intent(inout) :: rho_dust, nt_dust, nElement
         real(dp), intent(in) :: T, dt
         type(gsd_gas_t), intent(in) :: g
@@ -492,14 +604,21 @@ contains
         real(dp), dimension(:,:), intent(in), optional :: xa, xk
         real(dp), dimension(:), intent(in), optional :: za, zm, zs
         type(gsd_grow_t), intent(inout), optional :: gr
+        integer, dimension(:,:), intent(in), optional :: xc, xf, xs, xo
+        real(dp), dimension(:,:), intent(in), optional :: xl
         real(dp), dimension(1:GSD_NBMAX) :: N, M, N0c, M0c
         real(dp), dimension(1:n_elements) :: n0
-        real(dp) :: dM, oN, oM, sinkM, worst, share, dn
-        integer :: ic, i, d, k, e, nb, nsteps, nforced, d1, zt
-        logical :: changed, cok, expl, grow, xch
+        real(dp), dimension(0:GSD_NNODE,1:GSD_NBMAX) :: knode
+        real(dp) :: dM, oN, oM, sinkM, worst, share, dn, jm
+        integer :: ic, i, d, k, e, nb, nsteps, nforced, d1, zt, ns
+        logical :: changed, cok, expl, grow, xch, lawx, emit
         ok = .true.
         expl = gsd_coulomb_explosion .and. present(xn)
+        lawx = expl .and. gsd_law_on .and. present(xl)
         grow = gsd_growth .and. present(gr)
+        if (.not. allocated(gsd_jump_el)) allocate(gsd_jump_el(1:n_elements))
+        gsd_jump_m = 0d0
+        gsd_jump_el = 0d0
         if (.not. (gsd_sputtering .or. gsd_collisions .or. expl .or. grow)) return
         n0 = nElement(1:n_elements)
         do ic = 1, gsd_nchain
@@ -533,25 +652,59 @@ contains
                 dM = sinkM
                 changed = any(N(1:nb) /= N0c(1:nb)) .or. any(M(1:nb) /= M0c(1:nb))
             end if
+            emit = .false.
             if (expl) then
-                if (xn(ic) > 0) then
+                ns = xn(ic)
+                if (ns > 0 .and. lawx) then
+                    ! the law: the rate at the sink's nodes from the samples' steps, the catastrophic channels only
+                    ! (skipped as below where max(k) dt <= 1e-20)
+                    call gsd_law_nodes(chains(ic), chain_law(ic), ns, xa(1:ns, ic), xf(1:ns, ic), xs(1:ns, ic), &
+                        & xo(1:ns, ic), xl(:, ic), CH_CATASTROPHIC, knode)
+                    if (maxval(knode(:, 1:nb)) * dt > 1d-20) then
+                        call gsd_explode_k(chains(ic), N, M, knode, dt, GSD_ALPHA_FRAG, gsd_explosion_cascade, sinkM)
+                        if (trace) write(*,'(A,I3,*(ES25.16E3))') 'GSD5 expl out ', ic, sinkM, N(1:nb), M(1:nb)
+                        dM = dM + sinkM
+                        changed = .true.
+                    end if
+                    if (gsd_field_emission) then
+                        do k = 1, ns
+                            if (xc(k, ic) /= GSD_CH_EM) cycle
+                            if (xk(k, ic) > 0d0) emit = .true.
+                            if (xs(k, ic) > 0) then
+                                if (maxval(xl(xo(k, ic) + 1:xo(k, ic) + xs(k, ic), ic)) > log(1d-300)) emit = .true.
+                            end if
+                        end do
+                    end if
+                else if (ns > 0) then
                     ! (the mirror explodes wherever a rate is > 0; at max(k) dt <= 1e-20 the sink and its fragments
                     ! change N and M by less than 1e-20 of themselves, below their round-off: skipped)
-                    if (maxval(xk(1:xn(ic), ic)) * dt > 1d-20) then
-                        call gsd_explode(chains(ic), N, M, xn(ic), xa(1:xn(ic), ic), xk(1:xn(ic), ic), dt, &
-                            & GSD_ALPHA_FRAG, sinkM)
+                    if (maxval(xk(1:ns, ic)) * dt > 1d-20) then
+                        call gsd_explode(chains(ic), N, M, ns, xa(1:ns, ic), xk(1:ns, ic), dt, &
+                            & GSD_ALPHA_FRAG, sinkM, gsd_explosion_cascade)
                         if (trace) write(*,'(A,I3,*(ES25.16E3))') 'GSD5 expl out ', ic, sinkM, N(1:nb), M(1:nb)
                         dM = dM + sinkM
                         changed = .true.
                     end if
                 end if
             end if
-            if (gsd_sputtering) then
-                call set_sputtering_law(ic, T, n0)
-                call gsd_sputter(chains(ic), vtabs(ic), N, M, dt, sinkM, cok)
+            if (emit) then
+                ! the field emission's erosion, with thermal sputtering's in the same remap (the mirror's one remap)
+                if (gsd_sputtering) call set_sputtering_law(ic, T, n0)
+                call gsd_erode(chains(ic), vtabs_em(ic), chain_law(ic), N, M, dt, xn(ic), xa(1:xn(ic), ic), &
+                    & xf(1:xn(ic), ic), xs(1:xn(ic), ic), xo(1:xn(ic), ic), xl(:, ic), gsd_sputtering, sinkM, cok, jm)
+                if (trace) write(*,'(A,I3,*(ES25.16E3))') 'GSD5 emit out ', ic, sinkM, N(1:nb), M(1:nb)
                 if (cok) then
                     dM = dM + sinkM
                     changed = .true.
+                    gsd_jump_m(ic) = jm
+                end if
+            else if (gsd_sputtering) then
+                call set_sputtering_law(ic, T, n0)
+                call gsd_sputter(chains(ic), vtabs(ic), N, M, dt, sinkM, cok, jm)
+                if (cok) then
+                    dM = dM + sinkM
+                    changed = .true.
+                    gsd_jump_m(ic) = jm
                 end if
             end if
             ! the lost mass back to the gas, every element of the unit in its mass fraction (and, with growth, into
@@ -563,6 +716,8 @@ contains
                         dn = dM * bin%el_mfractions(k) / bin%el_atomic_masses_g(k)
                         nElement(e) = nElement(e) + dn
                         if (grow) gr%dS(e,:) = gr%dS(e,:) + dn * gr%x0(e,:)
+                        gsd_jump_el(e) = gsd_jump_el(e) + gsd_jump_m(ic) * bin%el_mfractions(k) &
+                            & / bin%el_atomic_masses_g(k)
                     end do
                 end associate
             end if
@@ -628,6 +783,12 @@ contains
     ! substep, and a bin (or a nearly empty chain) whose grains sit at its lower edge empties at any dt,
     ! an O(1) change no shorter substep reduces; its coupling to the rest of the cell is the mass it
     ! returns, which the chains' totals and the elements measure.
+    ! Without the last gsd_cell_update's jumps (gsd_jump_m): a spike of the closure (a bin's grains at one
+    ! radius) that the erosion carries below the chain leaves whole at the moment it reaches the edge, a jump
+    ! of the chain's mass in whichever substep holds that moment. Counted, a shorter substep that stops
+    ! short of the edge is accepted and the next is rejected again, without end (the field emission's
+    ! erosion fronts at 1e7 K: substeps of 1e-4 s until loopcnt_limit). The elements it returns are left out
+    ! likewise (dust_interface).
     !------------------------------------------------------------
     real(dp) function gsd_chain_duu(rho0, rho1, floor)
         real(dp), dimension(:), intent(in) :: rho0, rho1, floor
@@ -635,7 +796,7 @@ contains
         gsd_chain_duu = 0d0
         do ic = 1, gsd_nchain
             d1 = chain_d1(ic); d2 = d1 + chains(ic)%nb - 1
-            gsd_chain_duu = max(gsd_chain_duu, abs(sum(rho1(d1:d2)) - sum(rho0(d1:d2))) &
+            gsd_chain_duu = max(gsd_chain_duu, abs(sum(rho1(d1:d2)) - sum(rho0(d1:d2)) + gsd_jump_m(ic)) &
                 & / (sum(rho0(d1:d2)) + floor(d1) + 1d-60))
         end do
     end function gsd_chain_duu
@@ -646,58 +807,87 @@ contains
     ! grain by more than 1e-14 of the chain's lowest edge (then N, M are left as they are; the mirror's
     ! remap returns them to round-off)
     !------------------------------------------------------------
-    subroutine gsd_sputter(ch, vt, N, M, dt, dMgas, changed)
+    subroutine gsd_sputter(ch, vt, N, M, dt, dMgas, changed, jumpM)
         type(gsd_chain_t), intent(in) :: ch
         type(gsd_vtable_t), intent(inout) :: vt
         real(dp), dimension(:), intent(inout) :: N, M
         real(dp), intent(in) :: dt
         real(dp), intent(out) :: dMgas
         logical, intent(out) :: changed
+        real(dp), intent(out), optional :: jumpM
         type(gsd_pieces_t) :: P
         real(dp), dimension(1:GSD_NBMAX) :: N1, M1
-        real(dp) :: lost, oN, oM, tiny
+        real(dp) :: lost, oN, oM, tiny, jm
         integer :: nb
         nb = ch%nb
         dMgas = 0d0
         changed = .false.
+        if (present(jumpM)) jumpM = 0d0
         if (law_n == 0) return
         if (maxval(abs(law_v(1:law_n))) * dt <= 1d-14 * ch%a_e(0)) return
         if (.not. any(N(1:nb) > 0d0)) return
         tiny = 1d-30 * max(sum(N(1:nb)), 1d-300)
         call gsd_pieces(ch, N(1:nb), M(1:nb), P)
         call gsd_vtable_new_law(vt)
-        call gsd_remap(ch, P, vt, sput_law, dt, N1, M1, lost, oN, oM)
+        call gsd_remap(ch, P, vt, sput_law, dt, N1, M1, lost, oN, oM, jm)
         call gsd_realisable(ch, N1, M1, tiny)
         dMgas = sum(M(1:nb)) - sum(M1(1:nb))
         N(1:nb) = N1(1:nb)
         M(1:nb) = M1(1:nb)
         changed = .true.
+        if (present(jumpM)) jumpM = jm
     end subroutine gsd_sputter
 
     !------------------------------------------------------------
     ! The Coulomb explosion of one chain over dt [s] at the rate k_s [s^-1] given at ns radii a_s [cm]
-    ! (increasing): the per-moment sink, then the exploded mass of each bin as a^-alpha fragments from the
-    ! chain's lowest edge to the radius of half the exploded grains' mean mass. N, M updated; to_gas the
-    ! mass [g cm^-3] that falls below the chain (the mirror's gsd.cell._explode, route 'fragments')
+    ! (increasing; log-linear between them, constant beyond: gsd_sink_samples): gsd_explode_k. N, M updated; to_gas
+    ! the mass [g cm^-3] that falls below the chain (the mirror's gsd.cell._explode, route 'fragments');
+    ! cascade (default false): the explosion cascade
     !------------------------------------------------------------
-    subroutine gsd_explode(ch, N, M, ns, a_s, k_s, dt, alpha, to_gas)
+    subroutine gsd_explode(ch, N, M, ns, a_s, k_s, dt, alpha, to_gas, cascade)
         type(gsd_chain_t), intent(in) :: ch
         real(dp), dimension(:), intent(inout) :: N, M
         integer, intent(in) :: ns
         real(dp), dimension(:), intent(in) :: a_s, k_s
         real(dp), intent(in) :: dt, alpha
         real(dp), intent(out) :: to_gas
-        type(gsd_pieces_t) :: P
+        logical, intent(in), optional :: cascade
         real(dp), dimension(0:GSD_NNODE,1:GSD_NBMAX) :: k
-        real(dp), dimension(1:GSD_NBMAX) :: fN, fM, dN, dM, fragN, fragM
-        real(dp) :: m_bar, a_hi, a_lo, below, above, pi
-        integer :: i, nb
-        nb = ch%nb
+        logical :: casc
         to_gas = 0d0
         if (.not. any(k_s(1:ns) > 0d0)) return
-        pi = acos(-1d0)
-        call gsd_pieces(ch, N(1:nb), M(1:nb), P)
+        casc = .false.
+        if (present(cascade)) casc = cascade
         call gsd_sink_samples(ch, ns, a_s, k_s, k)
+        call gsd_explode_k(ch, N, M, k, dt, alpha, casc, to_gas)
+    end subroutine gsd_explode
+
+    !------------------------------------------------------------
+    ! The Coulomb explosion of one chain over dt [s] at the rate k(0:GSD_NNODE, i) [s^-1] at bin i's sink nodes
+    ! (gsd_survival): the per-moment sink, then the exploded mass of each bin as a^-alpha fragments from the chain's
+    ! lowest edge to the radius of half the exploded grains' mean mass. N, M updated; to_gas the mass [g cm^-3] that
+    ! falls below the chain (or above it). With cascade (review P4; the mirror's Options.explosion_cascade) the
+    ! fragments that land in bins where they explode (their own surviving mass below e^-1, k dt > 1) are sunk again
+    ! at the same rates over the same dt, and their fragments in turn, until those carry at most CASCADE_TOL of the
+    ! exploded mass (or CASCADE_MAX generations); the fragments of the other bins and the survivors stay. Where no
+    ! fragment lands on an exploding grain the result is the single pass's, bit for bit.
+    !------------------------------------------------------------
+    subroutine gsd_explode_k(ch, N, M, k, dt, alpha, cascade, to_gas)
+        type(gsd_chain_t), intent(in) :: ch
+        real(dp), dimension(:), intent(inout) :: N, M
+        real(dp), dimension(0:,:), intent(in) :: k
+        real(dp), intent(in) :: dt, alpha
+        logical, intent(in) :: cascade
+        real(dp), intent(out) :: to_gas
+        type(gsd_pieces_t) :: P
+        real(dp), dimension(1:GSD_NBMAX) :: fN, fM, dN, dM, sN, sM, xN, xM, gN, gM
+        real(dp), dimension(1:GSD_NBMAX,1:GSD_NBMAX) :: partN, partM
+        logical, dimension(1:GSD_NBMAX) :: hot
+        real(dp) :: total, gas
+        integer :: i, j, nb, np, it
+        nb = ch%nb
+        to_gas = 0d0
+        call gsd_pieces(ch, N(1:nb), M(1:nb), P)
         call gsd_survival(ch, P, N(1:nb), k, dt, fN, fM)
         do i = 1, nb
             dN(i) = N(i) - N(i) * fN(i)
@@ -710,21 +900,150 @@ contains
                 dM(i) = 0d0
             end if
         end do
-        a_lo = ch%a_e(0)
-        do i = 1, nb
-            if (.not. dM(i) > 0d0) cycle
-            m_bar = min(max(dM(i) / dN(i), ch%m_e(i-1)), ch%m_e(i))
-            a_hi = (3d0 * (0.5d0 * m_bar) / (4d0 * pi * ch%rho))**(1d0/3d0)
-            if (a_hi <= a_lo) then
-                to_gas = to_gas + dM(i)
-                cycle
-            end if
-            call gsd_deposit_power_law(ch, dM(i), a_lo, a_hi, alpha, fragN, fragM, below, above)
-            N(1:nb) = N(1:nb) + fragN(1:nb)
-            M(1:nb) = M(1:nb) + fragM(1:nb)
-            to_gas = to_gas + below + above
+        call fragments(dN, dM, np, gas)
+        to_gas = to_gas + gas
+        if (cascade) then
+            total = sum(dM(1:nb))
+            do it = 1, CASCADE_MAX
+                if (np == 0) exit
+                gN(1:nb) = 0d0; gM(1:nb) = 0d0
+                do j = 1, np
+                    gN(1:nb) = gN(1:nb) + partN(1:nb, j)
+                    gM(1:nb) = gM(1:nb) + partM(1:nb, j)
+                end do
+                call gsd_pieces(ch, gN(1:nb), gM(1:nb), P)
+                call gsd_survival(ch, P, gN(1:nb), k, dt, fN, fM)
+                sN(1:nb) = gN(1:nb) * fN(1:nb)
+                sM(1:nb) = gM(1:nb) * fM(1:nb)
+                xN(1:nb) = gN(1:nb) - sN(1:nb)
+                xM(1:nb) = gM(1:nb) - sM(1:nb)
+                hot(1:nb) = gM(1:nb) > 0d0 .and. sM(1:nb) < exp(-1d0) * gM(1:nb)
+                if (sum(gM(1:nb), mask=hot(1:nb)) <= CASCADE_TOL * total) exit
+                ! the fragments of the other bins and the survivors of the hot ones stay; the rest explode again
+                do i = 1, nb
+                    if (hot(i)) then
+                        N(i) = N(i) + sN(i)
+                        M(i) = M(i) + sM(i)
+                        if (xM(i) > 0d0 .and. xN(i) <= 0d0) then
+                            M(i) = M(i) + xM(i)
+                            xM(i) = 0d0
+                        end if
+                    else
+                        N(i) = N(i) + gN(i)
+                        M(i) = M(i) + gM(i)
+                        xN(i) = 0d0
+                        xM(i) = 0d0
+                    end if
+                end do
+                call fragments(xN, xM, np, gas)
+                to_gas = to_gas + gas
+            end do
+        end if
+        do j = 1, np
+            N(1:nb) = N(1:nb) + partN(1:nb, j)
+            M(1:nb) = M(1:nb) + partM(1:nb, j)
         end do
-    end subroutine gsd_explode
+    contains
+        ! the fragments of the grains exploded in each bin (eN, eM) into partN/partM(:, 1:npart), the mass below and
+        ! above the chain in gas_out (the mirror's cell._fragments)
+        subroutine fragments(eN, eM, npart, gas_out)
+            real(dp), dimension(:), intent(in) :: eN, eM
+            integer, intent(out) :: npart
+            real(dp), intent(out) :: gas_out
+            real(dp) :: m_bar, a_hi, a_lo, below, above
+            integer :: ib
+            npart = 0
+            gas_out = 0d0
+            a_lo = ch%a_e(0)
+            do ib = 1, nb
+                if (.not. eM(ib) > 0d0) cycle
+                m_bar = min(max(eM(ib) / eN(ib), ch%m_e(ib-1)), ch%m_e(ib))
+                a_hi = (3d0 * (0.5d0 * m_bar) / (4d0 * acos(-1d0) * ch%rho))**(1d0/3d0)
+                if (a_hi <= a_lo) then
+                    gas_out = gas_out + eM(ib)
+                    cycle
+                end if
+                npart = npart + 1
+                call gsd_deposit_power_law(ch, eM(ib), a_lo, a_hi, alpha, partN(:, npart), partM(:, npart), below, &
+                    & above)
+                gas_out = gas_out + below + above
+            end do
+        end subroutine fragments
+    end subroutine gsd_explode_k
+
+    !------------------------------------------------------------
+    ! The ion field emission's erosion of one chain over dt [s], with thermal sputtering's (sput: the current law,
+    ! set_sputtering_law) in one remap (the mirror's cell.update: sputter with adot = erosion + _emission_speed, on
+    ! EMISSION_TABLE_POINTS radii): da/dt = v_sput(a) + gsd_law_speed(law, a, R(a), rho), R(a) the law's rate on the
+    ! 'em' channel from the ns samples (a_s, nf, cnt, off, lnk: gsd_law_rate). vt: the chain's table of GSD_NTAB_EM
+    ! radii. N, M updated, dMgas the mass the grains lost [g cm^-3], changed false if nothing moved (no grains).
+    !------------------------------------------------------------
+    subroutine gsd_erode(ch, vt, law, N, M, dt, ns, a_s, nf, cnt, off, lnk, sput, dMgas, changed, jumpM)
+        type(gsd_chain_t), intent(in) :: ch
+        type(gsd_vtable_t), intent(inout) :: vt
+        type(gsd_law_t), intent(in) :: law
+        real(dp), dimension(:), intent(inout) :: N, M
+        real(dp), intent(in) :: dt
+        integer, intent(in) :: ns
+        real(dp), dimension(:), intent(in) :: a_s, lnk
+        integer, dimension(:), intent(in) :: nf, cnt, off
+        logical, intent(in) :: sput
+        real(dp), intent(out) :: dMgas
+        logical, intent(out) :: changed
+        real(dp), intent(out), optional :: jumpM
+        type(gsd_pieces_t) :: P
+        real(dp), dimension(1:GSD_NBMAX) :: N1, M1
+        real(dp) :: lost, oN, oM, tiny, jm
+        integer :: nb, nl
+        nb = ch%nb
+        dMgas = 0d0
+        changed = .false.
+        if (present(jumpM)) jumpM = 0d0
+        if (.not. any(N(1:nb) > 0d0)) return
+        ! the erosion's law (em_law) from this chain's samples
+        if (.not. allocated(em_a)) allocate(em_a(1), em_la(1), em_nf(1), em_cnt(1), em_off(1), em_lnk(1))
+        if (size(em_a) < ns) then
+            deallocate(em_a, em_la, em_nf, em_cnt, em_off)
+            allocate(em_a(ns), em_la(ns), em_nf(ns), em_cnt(ns), em_off(ns))
+        end if
+        nl = 0
+        if (ns > 0) nl = maxval(off(1:ns) + cnt(1:ns))
+        if (size(em_lnk) < max(nl, 1)) then
+            deallocate(em_lnk)
+            allocate(em_lnk(max(nl, 1)))
+        end if
+        em_lw = law
+        em_rho = ch%rho
+        em_amin = ch%a_e(0)
+        em_ns = ns
+        em_a(1:ns) = a_s(1:ns)
+        em_la(1:ns) = log(a_s(1:ns))
+        em_nf(1:ns) = nf(1:ns)
+        em_cnt(1:ns) = cnt(1:ns)
+        em_off(1:ns) = off(1:ns)
+        if (nl > 0) em_lnk(1:nl) = lnk(1:nl)
+        em_sput = sput .and. law_n > 0
+        tiny = 1d-30 * max(sum(N(1:nb)), 1d-300)
+        call gsd_pieces(ch, N(1:nb), M(1:nb), P)
+        call gsd_vtable_new_law(vt)
+        call gsd_remap(ch, P, vt, em_law, dt, N1, M1, lost, oN, oM, jm)
+        call gsd_realisable(ch, N1, M1, tiny)
+        dMgas = sum(M(1:nb)) - sum(M1(1:nb))
+        N(1:nb) = N1(1:nb)
+        M(1:nb) = M1(1:nb)
+        changed = .true.
+        if (present(jumpM)) jumpM = jm
+    end subroutine gsd_erode
+
+    ! the erosion's velocity at radius a (gsd_erode): sputtering's (em_sput) plus the field emission's
+    real(dp) function em_law(a, lna)
+        real(dp), intent(in) :: a, lna
+        real(dp) :: r
+        em_law = 0d0
+        if (em_sput) em_law = sput_law(a, lna)
+        r = gsd_law_rate(em_lw, em_rho, em_amin, em_ns, em_a, em_la, em_nf, em_cnt, em_off, em_lnk, CH_EMISSION, a)
+        em_law = em_law + gsd_law_speed(em_lw, a, r, em_rho)
+    end function em_law
 
     !------------------------------------------------------------
     ! The parity test with the mirror (namelist gsd_update_test): reads cases from gsd_update_test.in,
@@ -760,6 +1079,18 @@ contains
     !             rewritten (n0 x + dS, normalised): a line 'ok changed key nev'; N; M; the gas (nf); x (nf lines)
     !  30 nset; nset lines 'i k t power heat T_cmb'  -> the dust temperature at the CMB of a redshift (dust_gsd_optics'
     !             gsd_optics_test_op, through dust_init's gsd_test_ops): per line T_d, Pe, Pc
+    ! The disruption law (dust_gsd_sinks; a law line: rule S_inf S_id a_S p_S E_inf c_em q_th nu_em rho_em m_atom, rule
+    ! 1 'seam' or 2 'continuum', rho_em <= 0 the particle's own radius):
+    !  31 npt; npt lines 'law line, a, N'          -> per line Z_top, the channel (GSD_CH_*: 0 none, 1 th, 2 f, 3 em)
+    !  32 ns dt alpha nrep  a_s(ns), k_s(ns)       -> the explosion (gsd_explode) without and with the cascade over dt,
+    !             then with the cascade and without it over nrep steps dt/nrep: per run a line N, M, the mass to the gas
+    !             (the state is left as it was)
+    !  33 dt alpha; a law line; 'ns nl'; a_s(ns); nf(ns); cnt(ns); lnk(nl) (the steps, offsets cumulative); 'na', a
+    !     sputtering law (as 3; na = 0: none); 'nq', radii(nq)
+    !                                              -> the law's rate at the sink nodes of every bin (catastrophic
+    !             channels; a line per bin), the 'em' rate and the field emission's da/dt at the radii (two lines),
+    !             the explosion with the cascade (N, M, to gas), then from its result the erosion (gsd_erode, the
+    !             sputtering law joined where na > 0): N, M, the mass to the gas (the state is left as it was)
     ! Operations 3, 4, 13, 25 and 27 advance the case's state (a time series); the others leave it.
     !------------------------------------------------------------
     subroutine gsd_run_update_test()
@@ -800,6 +1131,12 @@ contains
         real(dp) :: gnh, gdM, gdn
         integer :: gnf, gzt, gnx, gstep, ge
         logical :: gch, gok
+        ! operations 31-33 (the disruption law)
+        real(dp) :: lv(11)
+        type(gsd_law_t) :: tlaw
+        type(gsd_vtable_t) :: vtem
+        integer, allocatable :: tnf(:), tcnt(:), toff(:)
+        real(dp), allocatable :: tl(:)
 
         closure_save = gsd_closure_id
         inquire(file=trim(gsd_tables_dir)//'gsd_flux_quantile.dat', exist=qex)
@@ -809,6 +1146,10 @@ contains
         read(u_in,*) ncase
         do ic = 1, ncase
             read(u_in,*) icl, nb, rho
+            if (nb < 1 .or. nb > GSD_NBMAX) then
+                write(*,'(A,I6,A,I4,A)') ' gsd_update_test: case with ', nb, ' bins (1 to GSD_NBMAX = ', GSD_NBMAX, ')'
+                call clean_stop()
+            end if
             read(u_in,*) m_e(0:nb)
             read(u_in,*) N(1:nb)
             read(u_in,*) M(1:nb)
@@ -974,6 +1315,73 @@ contains
                     write(u_out,'(A,I3)') 'op', op
                     write(u_out,'(*(ES26.17E3))') 1d6 * dble(c1 - c0) / dble(crate) / dble(nrep), dble(nsteps), &
                         & dble(gsd_coll_nskip)
+                case (31)
+                    read(u_in,*) op, np
+                    write(u_out,'(A,I3)') 'op', op
+                    do i = 1, np
+                        read(u_in,*) lv(1:11), out1, mass
+                        call law_from(lv, tlaw)
+                        call gsd_law_top(tlaw, out1, mass, k, j)
+                        write(u_out,'(2I12)') k, j
+                    end do
+                case (32)
+                    read(u_in,*) op, ns, dt, alpha, nrep
+                    allocate(x(ns), y(ns))
+                    read(u_in,*) x
+                    read(u_in,*) y
+                    write(u_out,'(A,I3)') 'op', op
+                    do k = 1, 4
+                        Nc(1:nb) = N(1:nb); Mc(1:nb) = M(1:nb)
+                        if (k <= 2) then
+                            call gsd_explode(ch, Nc, Mc, ns, x, y, dt, alpha, out1, k == 2)
+                        else
+                            out1 = 0d0
+                            do rep = 1, nrep
+                                call gsd_explode(ch, Nc, Mc, ns, x, y, dt / dble(nrep), alpha, sinkM, k == 3)
+                                out1 = out1 + sinkM
+                            end do
+                        end if
+                        write(u_out,'(*(ES26.17E3))') Nc(1:nb), Mc(1:nb), out1
+                    end do
+                    deallocate(x, y)
+                case (33)
+                    read(u_in,*) op, dt, alpha
+                    read(u_in,*) lv(1:11)
+                    call law_from(lv, tlaw)
+                    read(u_in,*) ns, np
+                    allocate(x(ns), tnf(ns), tcnt(ns), toff(ns), tl(max(np, 1)))
+                    read(u_in,*) x
+                    read(u_in,*) tnf
+                    read(u_in,*) tcnt
+                    if (np > 0) read(u_in,*) tl(1:np)
+                    toff(1) = 0
+                    do i = 2, ns
+                        toff(i) = toff(i - 1) + tcnt(i - 1)
+                    end do
+                    read(u_in,*) na
+                    law_n = 0
+                    if (na > 0) call read_law(u_in, na)
+                    read(u_in,*) nq
+                    allocate(y(nq))
+                    read(u_in,*) y
+                    write(u_out,'(A,I3)') 'op', op
+                    call gsd_law_nodes(ch, tlaw, ns, x, tnf, tcnt, toff, tl, CH_CATASTROPHIC, kk)
+                    do i = 1, nb
+                        write(u_out,'(*(ES26.17E3))') kk(:, i)
+                    end do
+                    allocate(zz(ns))
+                    zz = log(x)
+                    write(u_out,'(*(ES26.17E3))') (gsd_law_rate(tlaw, ch%rho, ch%a_e(0), ns, x, zz, tnf, tcnt, toff, tl, &
+                        & CH_EMISSION, y(i)), i = 1, nq)
+                    write(u_out,'(*(ES26.17E3))') (gsd_law_speed(tlaw, y(i), gsd_law_rate(tlaw, ch%rho, ch%a_e(0), ns, &
+                        & x, zz, tnf, tcnt, toff, tl, CH_EMISSION, y(i)), ch%rho), i = 1, nq)
+                    Nc(1:nb) = N(1:nb); Mc(1:nb) = M(1:nb)
+                    call gsd_explode_k(ch, Nc, Mc, kk, dt, alpha, .true., out1)
+                    write(u_out,'(*(ES26.17E3))') Nc(1:nb), Mc(1:nb), out1
+                    call gsd_vtable_init(vtem, ch, GSD_NTAB_EM)
+                    call gsd_erode(ch, vtem, tlaw, Nc, Mc, dt, ns, x, tnf, tcnt, toff, tl, na > 0, out1, changed)
+                    write(u_out,'(*(ES26.17E3))') Nc(1:nb), Mc(1:nb), out1
+                    deallocate(x, y, zz, tnf, tcnt, toff, tl)
                 case (24, 25, 26, 29)
                     ! process 3b's: the growth law, the exchange, settle, the cost (dust_gsd_exchange)
                     call gsd_exchange_test_op(op, u_in, u_out, ch, N(1:nb), M(1:nb), vt)
@@ -1047,6 +1455,15 @@ contains
             read(u,*) law_la(1:n)
             read(u,*) law_v(1:n)
         end subroutine read_law
+
+        ! a test's law line (module doc, operations 31-33)
+        subroutine law_from(v, lw)
+            real(dp), intent(in) :: v(11)
+            type(gsd_law_t), intent(out) :: lw
+            lw%rule = nint(v(1))
+            lw%S_inf = v(2); lw%S_id = v(3); lw%a_S = v(4); lw%p_S = v(5); lw%E_inf = v(6); lw%c_em = v(7)
+            lw%q_th = v(8); lw%nu_em = v(9); lw%rho_em = v(10); lw%m_atom = v(11)
+        end subroutine law_from
 
         ! the current state's collision nodes, handed to the model (as gsd_coll_terms does)
         subroutine test_nodes(chn, Nn, Mn, npn, a, mm)

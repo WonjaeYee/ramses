@@ -103,6 +103,30 @@ module dust_commons
     ! (the mirror's Composition.s_max)
     logical ::gsd_coulomb_explosion=.true.
     real(dp)::gsd_tensile_strength=1d10
+    ! The disruption law (NGSD=1; the mirror's models.dust_charge.disruption, gsd.cell; CALIMA_GSD_dev
+    ! studies/disruption_law_20261208, the user's choices of 2026-12-09): 'seam' (default) the law of the grains' top
+    ! charge Z_top(a, N) = min(floor(q_th N), ceil(min(x_f, x_em)) - 1) with its channels (dust_gsd_sinks: past the top
+    ! a grain explodes, 'th' or 'f', or emits an ion and shrinks, 'em'); 'continuum' the rule before it, bit for bit
+    ! (gsd_tensile_strength at every size, none above 3e8 V/cm, the old window and samples, no cap, no emission).
+    ! Per material (1 carbon, 2 silicate): the bulk and ideal tensile strengths [erg cm^-3], the strengthening size a_S
+    ! [cm], the molecular emission coefficient c_em (C60's q = 14: 1.8095; Holm+11's barrier: 2.19); for both p_S, the
+    ! ion field-emission field E_inf [V/cm], the thermodynamic limit per carbon q_th (carbon only), nu_em the atoms per
+    ! emitted ion. gsd_field_emission: the 'em' channel erodes the grains (the remap, with thermal sputtering);
+    ! gsd_charge_cap 'law': every bin's P(Z) truncated at the law's top (charge, heating, cooling, recombination, the
+    ! growth's P(Z)), 'none' the solve's; gsd_explosion_cascade: fragments landing on exploding grains explode within
+    ! the substep (review P4; with 'continuum' too)
+    character(len=16)::gsd_disruption_law='seam'
+    real(dp),dimension(1:2)::gsd_s_inf=(/1d10, 1d10/)
+    real(dp),dimension(1:2)::gsd_s_id=(/1d12, 1.3d11/)
+    real(dp),dimension(1:2)::gsd_a_s=(/3d-7, 3d-7/)
+    real(dp),dimension(1:2)::gsd_c_em=(/1.8095032082378975d0, 0d0/)
+    real(dp)::gsd_p_s=4d0
+    real(dp)::gsd_e_inf=3d8
+    real(dp)::gsd_q_th=0.2d0
+    real(dp)::gsd_nu_em=1d0
+    logical ::gsd_field_emission=.true.
+    character(len=8)::gsd_charge_cap='law'
+    logical ::gsd_explosion_cascade=.true.
     ! set at init: the collisions see the grains' charges (the area-node charge: RT, WDB06rt or WDB06isrf; the
     ! mirror's charges whenever its precool has a charge state)
     logical ::gsd_charged_collisions=.false.

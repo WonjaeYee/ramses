@@ -922,7 +922,8 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       use rtz_coolrates_module, only: all_cooling, TIndepHeat
 #ifdef CALIMA
       use dust_commons, only: GD_solar,H2ondust,dust_ratd,dust_pe_heating,dust_solver_type,&
-                             &ndust_processes,npah_processes,gsd_sputtering,gsd_collisions,gsd_growth
+                             &ndust_processes,npah_processes,gsd_sputtering,gsd_collisions,gsd_growth,&
+                             &gsd_coulomb_explosion
       use dust_interface
 #endif
       implicit none
@@ -1990,9 +1991,11 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          dust_helper%w_drift = tva_wdrift_batch(icell,1:ntva,1:ndim)
          dust_helper%has_drift = .true.
       end if
-      ! (gsd_sputtering, gsd_collisions, gsd_growth: NGSD=1's thermal sputtering, coagulation/shattering and
-      ! accretion/sublimation, the GSD cell operator, outside the ODE's process list)
-      if (ndust_processes .gt. 0 .or. npah_processes .gt. 0 .or. gsd_sputtering .or. gsd_collisions .or. gsd_growth) then
+      ! (gsd_sputtering, gsd_collisions, gsd_growth, gsd_coulomb_explosion: NGSD=1's thermal sputtering,
+      ! coagulation/shattering, accretion/sublimation and the disruption law (Coulomb explosion, ion field emission),
+      ! the GSD cell operator, outside the ODE's process list)
+      if (ndust_processes .gt. 0 .or. npah_processes .gt. 0 .or. gsd_sputtering .or. gsd_collisions .or. gsd_growth &
+          .or. gsd_coulomb_explosion) then
 #ifdef DEBUG
          if (rtz_equilibrium_test.gt.0) then
             call cpu_time(t_sub_start)

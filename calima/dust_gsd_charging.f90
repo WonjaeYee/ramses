@@ -11,8 +11,9 @@
 ! for chain NN in the run's order (dust_gsd_update), WDB06rt tables of the chain's radii in increasing order, the
 ! bins' edges among them (neighbouring bins share theirs). gsd_charge_init reads every chain's and checks them: the
 ! first and last radius the chain's edges, each bin edge a radius (1e-7: the bins' masses carry constants.f90's
-! 8-digit pi, the tables pyCALIMA's), at least two radii per bin; the
-! chain's material (the tables' code, 1 graphite or 2 silicate) one for all its radii.
+! 8-digit pi, the tables pyCALIMA's), at least two radii per bin and at most GSD_XMAX - 2 (the explosion samples'
+! buffers, dustbin_types; review B3), the names _R00 to _R98; the chain's material (the tables' code, 1 graphite or
+! 2 silicate) one for all its radii.
 !
 ! Mirror: pyCALIMA gsd.closures.area_node (a*, w), gsd.charging.AreaNodeCharging (the tables, the blend at a*).
 ! Empty at NGSD=0. gsd_update_test's operations 15-23 (gsd_charge_test_op, through dust_gsd_update's gsd_test_op):
@@ -37,6 +38,19 @@
 !                                         line 'k D_1 .. D_zt' as the run takes them: k 1, the P(Z) within GSD_NPZ
 !                                         charges; k 2, wider, staging's Gaussian at the solve's <Z>, sigma
 !   23 nset; per line 'material a G0 T n_e n_eff'  -> the charge without local photons (dust_gsd_isrf_test_op)
+! The disruption law (a law line as dust_gsd_update's operations 31-33), after an op 16 of the case's chain:
+!   34 nset; a law line; op 17's cell sets      -> per set the precool's samples (gsd_disruption_samples) from the
+!                                         nodes' solves (LG5 where it fits and rtg_lattice, else the full solve; cold):
+!                                         a line 'ns nl', per sample a line 'a k zt ch nf cnt', a line of the nl ln k_n
+!   35 nset dlo dhi; a law line; op 17's cell sets  -> per set and bin, at a* (its own full solve, cold) and then at
+!                                         each of its radius tables: a line 'a zt ch k Z* sigma lo lnP Up flag nf nk',
+!                                         a line k_n (nk values) for n = zt + 1 + dlo .. zt + 1 + dhi
+!                                         (rtgroups_gsd_disruption)
+!   36 nset dz; op 17's cell sets               -> per set and bin, the full solve at a* (cold, the Gaussian alpha) and
+!                                         its P(Z) capped at floor(Z*) + dz (rtgroups_gsd_cap): a line 'capped keep',
+!                                         a line of the solve's <Z>, sigma, Gamma, Lambda, auto, then the capped <Z>,
+!                                         sigma, Gamma, Lambda + auto, a line ac(RTG_NRI), ae(RTG_NRI), a line 'lo n'
+!                                         and P(1:n)
 !
 ! The growth law's Coulomb factors (gsd_charge_focus, RAMSES process 3b): D_z,b = sum_Z P(Z) J~(Z, z; a*_b, T) over
 ! the precool's record of P(Z) at bin b's area node (dust_charging's rtgroups_gsd_pz, the solve's T), for the stages
@@ -63,7 +77,12 @@ module dust_gsd_charging
     ! every chain's radius tables in dust_charging's rtr: chain ic's are rtr(tab1(ic) .. tab1(ic) + ntab(ic) - 1)
     integer, dimension(1:max(ndust,1)) :: tab1 = 0, ntab = 0
 
-    public :: gsd_charge_init, gsd_area_nodes, gsd_charge_test_op, gsd_charge_focus
+    public :: gsd_charge_init, gsd_area_nodes, gsd_charge_test_op, gsd_charge_focus, gsd_disruption_samples
+
+    ! the disruption samples' step rates of the last chain (gsd_disruption_samples: ln max(k_n, 1e-300)), and a
+    ! sample's work buffer
+    real(dp), allocatable, public :: gsd_smp_l(:)
+    real(dp), allocatable :: smp_kn(:)
 
 contains
 
@@ -74,9 +93,10 @@ contains
     !------------------------------------------------------------
     subroutine gsd_charge_init(myid, groupL0, groupL1, nGroups)
         use dust_commons, only: gsd_tables_dir, dust_ion_recombination
-        use dust_gsd_update, only: gsd_nchain, gsd_chain_of
+        use dust_gsd_update, only: gsd_nchain, gsd_chain_of, gsd_law_set
         use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_radius, rtgroups_gsd_material
         use dust_gsd_isrf, only: gsd_isrf_init
+        use dustbin_types, only: GSD_XMAX
         integer, intent(in) :: myid, nGroups
         real(dp), intent(in) :: groupL0(nGroups), groupL1(nGroups)
         character(len=512), allocatable :: files(:)
@@ -98,6 +118,13 @@ contains
                 write(fname, '(A,A,I2.2,A,I2.2,A)') trim(gsd_tables_dir), 'gsd_charging_Chain_', ic, '_R', j, '.dat'
                 inquire(file=trim(fname), exist=ex)
                 if (.not. ex) exit
+                if (j == 99) then
+                    ! (review B3) the names stop at _R99: more tables could not be named, and would be ignored
+                    if (myid == 1) write(*,'(A,I3,A,A)') ' CALIMA GSD: chain', ic, ' has a radius table _R99 in ', &
+                        & trim(gsd_tables_dir)//': the names allow _R00 to _R98 at most (widen the index together '// &
+                        & 'with the mirror''s writer)'
+                    call clean_stop()
+                end if
                 if (n >= GSD_NRMAX) then
                     if (myid == 1) write(*,*) 'CALIMA GSD: more than ', GSD_NRMAX, ' radius tables'
                     call clean_stop()
@@ -136,9 +163,24 @@ contains
                 ib(k) = d1 + i - 1
                 r1(k) = tab1(ic) + ir - 1
                 nr(k) = n
+                ! (review B3) the explosion samples take every radius of a refined bin: at most GSD_XMAX - 2 per bin
+                ! (dustbin_types), and 64 (their radius buffer)
+                if (n > min(64, GSD_XMAX - 2)) then
+                    if (myid == 1) write(*,'(A,I3,A,I3,A,I4,A,I3,A)') ' CALIMA GSD: bin', i, ' of chain', ic, ' has', &
+                        & n, ' radius tables; the explosion samples hold at most', min(64, GSD_XMAX - 2), &
+                        & ' per bin (GSD_XMAX in dustbin_types.f90)'
+                    call clean_stop()
+                end if
                 ir = ir + n - 1                 ! the upper edge is the next bin's lower one
             end do
             if (ir /= ntab(ic)) call misfit(ic, nb, ch%a_e(nb))
+            ! every node, the lower edge and every radius of every bin: the chain's sample buffer (review B3)
+            if (nb + 1 + sum(nr(k - nb + 1:k)) > GSD_XMAX * max(ndust, 1)) then
+                if (myid == 1) write(*,'(A,I3,A,I6,A,I6,A)') ' CALIMA GSD: chain', ic, ' would take', &
+                    & nb + 1 + sum(nr(k - nb + 1:k)), ' explosion samples; the buffer holds', GSD_XMAX * max(ndust, 1), &
+                    & ' (GSD_XMAX in dustbin_types.f90)'
+                call clean_stop()
+            end if
             deallocate(rad)
         end do
         call rtgroups_gsd_bins(k, ib(1:k), r1(1:k), nr(1:k))
@@ -147,6 +189,11 @@ contains
         mats = 0
         do i = 1, k
             mats(ib(i)) = rtgroups_gsd_material(ib(i))
+        end do
+        ! each chain's disruption law, from its material (dust_gsd_update)
+        do ic = 1, gsd_nchain
+            call gsd_chain_of(ic, ch, d1)
+            call gsd_law_set(myid, ic, mats(d1))
         end do
         call gsd_isrf_init(myid, mats, merge(18, 8, dust_ion_recombination))
         if (myid == 1) then
@@ -219,6 +266,155 @@ contains
     end subroutine gsd_charge_focus
 
     !------------------------------------------------------------
+    ! The disruption law's samples of one chain ch_ of law law (gsd_precool, with gsd_disruption_law 'seam'; the mirror:
+    ! pyCALIMA gsd.cell._disruption_samples with explosion_refine): its GSD bins d1 .. d1 + nb - 1 (filled: N > 0) with area
+    ! nodes astar and this cell's Z*, sigma there (zst, sgs: the node solve's, or without local photons the table's).
+    !  1. the law's rate at every area node (empty bins included);
+    !  2. refined: the filled bins whose node has a rate (k > K_EXPLODE_MIN, either channel) and the bin above any such
+    !     node, filled or not, if filled (the refinement fix: the threshold can lie between two nodes); the lowest bin
+    !     when filled, not refined, and its lower edge (its first radius table, one solve) has a rate;
+    !  3. the samples: the nodes, that edge, the radius tables of the refined filled bins (a solve at each: cold, from
+    !     the bin's node Z* at the same potential, Z* a / a*), sorted by radius, the first of equal radii kept;
+    !  4. per sample its top and channel, the rate k into zt + 1, and its steps (rtgroups_gsd_disruption): the k_n of
+    !     the charges n from its left neighbour's top + 1 to its right neighbour's top + 1 (the chain's edges' tops at
+    !     the ends: min(a_e(0), first sample), max(a_e(nb), last sample)).
+    ! Out: ns samples xa (increasing), xk, xz, xc, xf, xs, xo (dustbin_types' gsd_x*), and nl ln max(k_n, 1e-300) in
+    ! gsd_smp_l(1:nl). Every bin is left at its area node.
+    !------------------------------------------------------------
+    subroutine gsd_disruption_samples(ch_, law, d1, filled, astar, zst, sgs, Np, egy, c_red, T, ne, n_Hp, n_Hepp, &
+            & G0_bg, ns, xa, xk, xz, xc, xf, xs, xo, nl)
+        use dust_gsd_sinks, only: gsd_law_t, gsd_law_top, gsd_law_atoms
+        use dust_charging, only: rtgroups_gsd_disruption, rtgroups_gsd_bin_radii, rtgroups_gsd_node
+        use dustbin_types, only: GSD_XMAX
+        type(gsd_chain_t), intent(in) :: ch_
+        type(gsd_law_t), intent(in) :: law
+        integer, intent(in) :: d1
+        logical, dimension(:), intent(in) :: filled
+        real(dp), dimension(:), intent(in) :: astar, zst, sgs, Np, egy
+        real(dp), intent(in) :: c_red, T, ne, n_Hp, n_Hepp, G0_bg
+        integer, intent(out) :: ns, nl
+        real(dp), dimension(:), intent(out) :: xa, xk
+        integer, dimension(:), intent(out) :: xz, xc, xf, xs, xo
+        real(dp), parameter :: K_EXPLODE_MIN = 1d-20
+        real(dp), dimension(1:GSD_XMAX*GSD_NBMAX) :: ca, cz, cs, cg
+        integer, dimension(1:GSD_XMAX*GSD_NBMAX) :: cb, idx
+        logical, dimension(1:GSD_XMAX*GSD_NBMAX) :: csolve
+        real(dp), dimension(1:GSD_NBMAX) :: kstar
+        logical, dimension(1:GSD_NBMAX) :: lit, refine
+        real(dp) :: rr(64), zs, sg, rho, k, aend
+        integer :: nc, i, ii, q, nr, j, jb, tc, zt, ch, nf, nk, zl, zr, chx, left, right, nb
+        nb = ch_%nb
+        rho = ch_%rho
+        nc = 0
+        ! 1. the nodes
+        do i = 1, nb
+            ii = d1 + i - 1
+            zs = zst(i); sg = sgs(i)
+            call rtgroups_gsd_disruption(ii, astar(i), law, rho, Np, egy, c_red, T, ne, n_Hp, 0d0, n_Hepp, &
+                & G0_bg, .false., zs, sg, zt, ch, kstar(i), 0, -1, nf, nk, smp_kn)
+            call add(astar(i), ii, zst(i), sgs(i), .false., 0d0)
+        end do
+        ! 2. the refinement
+        lit(1:nb) = kstar(1:nb) > K_EXPLODE_MIN
+        refine(1:nb) = lit(1:nb) .and. filled(1:nb)
+        if (nb > 1) refine(2:nb) = refine(2:nb) .or. lit(1:nb - 1)
+        if (filled(1) .and. .not. refine(1)) then
+            call rtgroups_gsd_bin_radii(d1, nr, rr)
+            zs = zst(1); sg = sgs(1)
+            call rtgroups_gsd_disruption(d1, rr(1), law, rho, Np, egy, c_red, T, ne, n_Hp, 0d0, n_Hepp, &
+                & G0_bg, .true., zs, sg, zt, ch, k, 0, -1, nf, nk, smp_kn, Z_guess=zst(1)*rr(1)/astar(1))
+            call add(rr(1), d1, zs, sg, .false., 0d0)
+            refine(1) = k > K_EXPLODE_MIN
+        end if
+        do i = 1, nb
+            if (.not. (refine(i) .and. filled(i))) cycle
+            ii = d1 + i - 1
+            call rtgroups_gsd_bin_radii(ii, nr, rr)
+            do q = 1, nr
+                call add(rr(q), ii, 0d0, 0d0, .true., zst(i)*rr(q)/astar(i))
+            end do
+        end do
+        ! 3. sorted (stable insertion sort of the indices), the first of equal radii kept
+        do j = 1, nc
+            idx(j) = j
+        end do
+        do j = 2, nc
+            tc = idx(j)
+            jb = j - 1
+            do while (jb >= 1)
+                if (ca(idx(jb)) <= ca(tc)) exit
+                idx(jb + 1) = idx(jb)
+                jb = jb - 1
+            end do
+            idx(jb + 1) = tc
+        end do
+        ns = 0
+        do j = 1, nc
+            if (ns > 0) then
+                if (ca(idx(j)) == xa(ns)) cycle
+            end if
+            ns = ns + 1
+            xa(ns) = ca(idx(j))
+            xo(ns) = idx(j)               ! (the candidate, until step 4)
+        end do
+        ! 4. the tops, then each sample's rate and steps
+        do j = 1, ns
+            call gsd_law_top(law, xa(j), gsd_law_atoms(law, xa(j), rho), xz(j), xc(j))
+        end do
+        aend = min(ch_%a_e(0), xa(1))
+        call gsd_law_top(law, aend, gsd_law_atoms(law, aend, rho), zl, chx)
+        aend = max(ch_%a_e(nb), xa(ns))
+        call gsd_law_top(law, aend, gsd_law_atoms(law, aend, rho), zr, chx)
+        nl = 0
+        do j = 1, ns
+            tc = xo(j)
+            left = zl + 1
+            if (j > 1) left = xz(j - 1) + 1
+            right = zr + 1
+            if (j < ns) right = xz(j + 1) + 1
+            zs = cz(tc); sg = cs(tc)
+            if (csolve(tc)) then
+                call rtgroups_gsd_disruption(cb(tc), xa(j), law, rho, Np, egy, c_red, T, ne, n_Hp, 0d0, &
+                    & n_Hepp, G0_bg, .true., zs, sg, zt, ch, xk(j), left, right, nf, nk, smp_kn, Z_guess=cg(tc))
+            else
+                call rtgroups_gsd_disruption(cb(tc), xa(j), law, rho, Np, egy, c_red, T, ne, n_Hp, 0d0, &
+                    & n_Hepp, G0_bg, .false., zs, sg, zt, ch, xk(j), left, right, nf, nk, smp_kn)
+            end if
+            xf(j) = nf
+            xs(j) = nk
+            xo(j) = nl
+            if (nk > 0) then
+                if (.not. allocated(gsd_smp_l)) allocate(gsd_smp_l(4096))
+                if (size(gsd_smp_l) < nl + nk) call grow(nl + nk)
+                gsd_smp_l(nl + 1:nl + nk) = log(max(smp_kn(1:nk), 1d-300))
+                nl = nl + nk
+            end if
+        end do
+        do i = 1, nb
+            call rtgroups_gsd_node(d1 + i - 1, astar(i))
+        end do
+    contains
+        subroutine add(a, bin, z0, s0, solve, zguess)
+            real(dp), intent(in) :: a, z0, s0, zguess
+            integer, intent(in) :: bin
+            logical, intent(in) :: solve
+            if (nc >= min(size(ca), size(xa))) then
+                write(*,'(A,I6,A)') ' CALIMA GSD: more than ', min(size(ca), size(xa)), ' disruption samples in a chain'
+                call clean_stop()
+            end if
+            nc = nc + 1
+            ca(nc) = a; cb(nc) = bin; cz(nc) = z0; cs(nc) = s0; csolve(nc) = solve; cg(nc) = zguess
+        end subroutine add
+        subroutine grow(need)
+            integer, intent(in) :: need
+            real(dp), allocatable :: tmp(:)
+            allocate(tmp(max(2*need, 2*size(gsd_smp_l))))
+            tmp(1:nl) = gsd_smp_l(1:nl)
+            call move_alloc(tmp, gsd_smp_l)
+        end subroutine grow
+    end subroutine gsd_disruption_samples
+
+    !------------------------------------------------------------
     ! gsd_update_test's operations 15-17, 19, 22 and 23 (module header) on the case's chain ch and state (N, M)
     !------------------------------------------------------------
     subroutine gsd_charge_test_op(op, u_in, u_out, ch, N, M)
@@ -227,8 +423,10 @@ contains
         use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, &
             & rtgroups_solve_lg, rtgroups_solve_bin, rtgroups_lg_fits, RTGState, RTGResult, RTG_ALPHA_NONE, ISRF_ND, &
             & rtgroups_gsd_explosion, rtgroups_gsd_bin_radii, rtgroups_gsd_pz, rtgroups_gsd_dz, &
-            & compute_Coulomb_focusing_ions
-        use dustbin_types, only: GSD_NPZ
+            & compute_Coulomb_focusing_ions, rtgroups_gsd_disruption, rtgroups_gsd_cap, RTG_ALPHA_GAUSS, RTG_NRI
+        use dust_commons, only: rtg_lattice
+        use dust_gsd_sinks, only: gsd_law_t
+        use dustbin_types, only: GSD_NPZ, GSD_XMAX
         use amr_commons, only: myid
         integer, intent(in) :: op, u_in, u_out
         type(gsd_chain_t), intent(in) :: ch
@@ -248,6 +446,14 @@ contains
         real(dp) :: pzt(NPZT), dz(64), dg(-1:64)
         integer :: zt, nrep, rep, lo, npz, iopt, z
         integer(kind=8) :: c0, c1, crate
+        ! operations 34-36 (the disruption law)
+        real(dp) :: lv(11), zsn(GSD_NBMAX), sgn(GSD_NBMAX), c4(4), ckeep, cac(RTG_NRI), cae(RTG_NRI)
+        real(dp) :: sxa(GSD_XMAX*GSD_NBMAX), sxk(GSD_XMAX*GSD_NBMAX)
+        integer :: sxz(GSD_XMAX*GSD_NBMAX), sxc(GSD_XMAX*GSD_NBMAX), sxf(GSD_XMAX*GSD_NBMAX), sxs(GSD_XMAX*GSD_NBMAX), &
+            & sxo(GSD_XMAX*GSD_NBMAX)
+        logical :: fil(GSD_NBMAX)
+        integer :: nsmp, nl, dlo, dhi, dz36
+        type(gsd_law_t) :: tlaw
         nb = ch%nb
         pi = acos(-1d0)
         call gsd_pieces(ch, N(1:nb), M(1:nb), P)
@@ -386,6 +592,78 @@ contains
                     end do
                 end do
             end do
+        case (34)
+            read(u_in,*) i, nset
+            read(u_in,*) lv
+            call law_from(lv, tlaw)
+            write(u_out,'(A,I3)') 'op', op
+            do iset = 1, nset
+                read(u_in,*) cin
+                read(u_in,*) Ng
+                read(u_in,*) egy
+                do i = 1, nb
+                    call rtgroups_gsd_node(i, astar(i))
+                    st = RTGState()
+                    if (rtg_lattice .and. rtgroups_lg_fits(i)) then
+                        call rtgroups_solve_lg(i, Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), cin(7), &
+                            & -huge(1d0), 0d0, RTG_ALPHA_NONE, rr, Dcl, dgs)
+                    else
+                        call rtgroups_solve_bin(i, Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), cin(7), &
+                            & -huge(1d0), st, 0d0, RTG_ALPHA_NONE, rr)
+                    end if
+                    zsn(i) = rr%Zstar
+                    sgn(i) = rr%Zsigma
+                    fil(i) = N(i) > 0d0
+                end do
+                call gsd_disruption_samples(ch, tlaw, 1, fil, astar, zsn, sgn, Ng, egy, cin(6), cin(1), cin(2), &
+                    & cin(3), cin(5), cin(7), nsmp, sxa, sxk, sxz, sxc, sxf, sxs, sxo, nl)
+                write(u_out,'(2I8)') nsmp, nl
+                do j = 1, nsmp
+                    write(u_out,'(2ES26.17E3,4I12)') sxa(j), sxk(j), sxz(j), sxc(j), sxf(j), sxs(j)
+                end do
+                write(u_out,'(*(ES26.17E3))') gsd_smp_l(1:nl)
+            end do
+        case (35)
+            read(u_in,*) i, nset, dlo, dhi
+            read(u_in,*) lv
+            call law_from(lv, tlaw)
+            write(u_out,'(A,I3)') 'op', op
+            do iset = 1, nset
+                read(u_in,*) cin
+                read(u_in,*) Ng
+                read(u_in,*) egy
+                do i = 1, nb
+                    call one35(i, astar(i))
+                end do
+                do i = 1, nb
+                    call rtgroups_gsd_bin_radii(i, nrr, rad19)
+                    do j = 1, nrr
+                        call one35(i, rad19(j))
+                    end do
+                end do
+            end do
+        case (36)
+            read(u_in,*) i, nset, dz36
+            write(u_out,'(A,I3)') 'op', op
+            do iset = 1, nset
+                read(u_in,*) cin
+                read(u_in,*) Ng
+                read(u_in,*) egy
+                do i = 1, nb
+                    call rtgroups_gsd_node(i, astar(i))
+                    st = RTGState()
+                    call rtgroups_solve_bin(i, Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), cin(7), &
+                        & -huge(1d0), st, 0d0, RTG_ALPHA_GAUSS, rr)
+                    c4 = (/rr%Zmean, rr%Zsigma, rr%Gamma, rr%Lambda/)
+                    call rtgroups_gsd_cap(i, floor(rr%Zstar) + dz36, rr%Lambda_auto, c4(1), c4(2), c4(3), c4(4), &
+                        & pzok, ckeep, cac, cae, lo, npz, pzt)
+                    write(u_out,'(I3,ES26.17E3)') merge(1, 0, pzok), ckeep
+                    write(u_out,'(*(ES26.17E3))') rr%Zmean, rr%Zsigma, rr%Gamma, rr%Lambda, rr%Lambda_auto, c4
+                    write(u_out,'(*(ES26.17E3))') cac, cae
+                    write(u_out,'(2I8)') lo, npz
+                    write(u_out,'(*(ES26.17E3))') pzt(1:npz)
+                end do
+            end do
         case (23)
             ! the charge without local photons (dust_gsd_isrf): both materials' tables in gsd_tables_dir, with alpha
             call gsd_isrf_init(myid, (/1, 2/), 18)
@@ -395,6 +673,28 @@ contains
             if (myid == 1) write(*,*) 'gsd_update_test: unknown operation ', op
             call clean_stop()
         end select
+    contains
+        subroutine law_from(v, lw)
+            real(dp), intent(in) :: v(11)
+            type(gsd_law_t), intent(out) :: lw
+            lw%rule = nint(v(1))
+            lw%S_inf = v(2); lw%S_id = v(3); lw%a_S = v(4); lw%p_S = v(5); lw%E_inf = v(6); lw%c_em = v(7)
+            lw%q_th = v(8); lw%nu_em = v(9); lw%rho_em = v(10); lw%m_atom = v(11)
+        end subroutine law_from
+        subroutine one35(ib, a)
+            integer, intent(in) :: ib
+            real(dp), intent(in) :: a
+            real(dp) :: z35, s35, k35, d35(4)
+            integer :: zt35, ch35, nf35, nk35
+            real(dp), allocatable, save :: kn35(:)
+            ! the top first (rtgroups_gsd_disruption's own), for the step range
+            call rtgroups_gsd_disruption(ib, a, tlaw, ch%rho, Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), &
+                & cin(7), .true., z35, s35, zt35, ch35, k35, 0, -1, nf35, nk35, kn35, d35)
+            call rtgroups_gsd_disruption(ib, a, tlaw, ch%rho, Ng, egy, cin(6), cin(1), cin(2), cin(3), cin(4), cin(5), &
+                & cin(7), .false., z35, s35, zt35, ch35, k35, zt35 + 1 + dlo, zt35 + 1 + dhi, nf35, nk35, kn35, d35)
+            write(u_out,'(ES26.17E3,2I12,7ES26.17E3,2I12)') a, zt35, ch35, k35, z35, s35, d35, nf35, nk35
+            write(u_out,'(*(ES26.17E3))') kn35(1:nk35)
+        end subroutine one35
     end subroutine gsd_charge_test_op
 
 #endif
