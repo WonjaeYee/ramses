@@ -86,7 +86,7 @@ subroutine create_sink
         flag2 = 0
 
         ! flag only the cells on the maximum level
-        call flag_formation_sites_simple(nlevelmax)
+        call flag_formation_sites_simple(nlevelmax_sink)
 
         ! create new sink particles based on the flag2
         do ilevel=levelmin,nlevelmax

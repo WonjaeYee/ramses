@@ -330,6 +330,8 @@ subroutine flag_formation_sites_simple(ilevel)
 
    integer :: ilevel
    !! refinement level to work on
+   real(dp) :: dx
+   !! cell size at the level `ilevel`, in a unit of grids
    real(dp) :: local_dx
    !! cell size at the level `ilevel`
    real(dp) :: sink_dx
@@ -385,13 +387,6 @@ subroutine flag_formation_sites_simple(ilevel)
 
    num_flagged = 0
 
-   local_dx = boxlen * 0.5d0**ilevel
-
-   sink_dx = boxlen * 0.5d0**nlevelmax_sink
-   if (sink_constant_phys_radius) then
-      sink_dx = sink_dx/aexp
-   end if
-
    factG = 1d0
    if (cosmo) factG = 3d0/8d0/pi*omega_m*aexp
 
@@ -408,13 +403,21 @@ subroutine flag_formation_sites_simple(ilevel)
    nx_loc = (icoarse_max-icoarse_min+1)
    scale = boxlen/dble(nx_loc)
 
+   dx = 0.5d0**ilevel
+   local_dx = scale * dx
+
+   sink_dx = scale * 0.5d0**nlevelmax_sink
+   if (sink_constant_phys_radius) then
+      sink_dx = sink_dx/aexp
+   end if
+
    do ind = 1, twotondim
       iz=(ind-1)/4
       iy=(ind-1-4*iz)/2
       ix=(ind-1-2*iy-4*iz)
-      xc(ind,1)=(dble(ix)-0.5D0)*local_dx
-      xc(ind,2)=(dble(iy)-0.5D0)*local_dx
-      xc(ind,3)=(dble(iz)-0.5D0)*local_dx
+      xc(ind,1)=(dble(ix)-0.5D0)*dx
+      xc(ind,2)=(dble(iy)-0.5D0)*dx
+      xc(ind,3)=(dble(iz)-0.5D0)*dx
    end do
 
    ! main loop over AMR grids
