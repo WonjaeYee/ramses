@@ -63,6 +63,12 @@ subroutine init_sink
   allocate(delta_mass(1:nsinkmax))
 
   allocate(tsink(1:nsinkmax))
+  ! Sinks not born by sink_formation_fine (restart, ic_sink, clump path) count as having existed
+  ! for the whole of every level step: lifetime fraction 1 in accrete_sink
+  allocate(t_birth(1:nsinkmax))
+  allocate(r_absorb(1:nsinkmax))
+  r_absorb=-1d0
+  t_birth=-1d30 ! not -huge: (t-t_birth)/dtnew must not overflow (Intel -fpe0 traps it)
   allocate(vsold(1:nsinkmax,1:ndim,levelmin:nlevelmax))
   allocate(vsnew(1:nsinkmax,1:ndim,levelmin:nlevelmax))
   allocate(fsink_partial(1:nsinkmax,1:ndim,levelmin:nlevelmax))

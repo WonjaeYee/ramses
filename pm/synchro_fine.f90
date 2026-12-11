@@ -504,6 +504,10 @@ subroutine sync(ind_grid,ind_part,ind_grid_part,ng,np,ilevel)
      end do
   end if
 
+  ! sink_formation_fine: only the force on newborn clouds is wanted, the particles themselves
+  ! (velocity, levelp) must not be touched a second time this step
+  if(sync_force_only)return
+
   ! Compute individual time steps
   do j=1,np
      if(levelp(ind_part(j))>=ilevel)then

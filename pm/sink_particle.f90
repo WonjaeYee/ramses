@@ -38,7 +38,8 @@ subroutine create_sink
 #endif
 
   ! DO NOT MODIFY FLAG2 BETWEEN CLUMP_FINDER AND MAKE_SINK_FROM_CLUMP
-  if (create_sinks)then
+  ! With sink_formation='cell' sinks are made every fine step by sink_formation_fine, not here
+  if (create_sinks .and. sink_formation=='clump')then
 
      ! Run the clump finder,(produce no output, keep clump arrays allocated)
      call clump_finder(.false.,.true.)
@@ -92,17 +93,24 @@ subroutine create_sink
   end do
 
   ! Gather particles to levelmin
-  do ilevel=nlevelmax,levelmin,-1
-     if(hydro)call set_unew_sink(ilevel)
-  end do
+  ! The creation accretion (seed mass mass_sink_seed onto new_born sinks) belongs to the 'clump' path.
+  ! In 'cell' mode no sink is made here, and a sink born by sink_formation_fine on the last fine
+  ! substep would still be new_born at this point: it must keep its host-cell seed, so skip it.
+  if(sink_formation=='clump')then
+     do ilevel=nlevelmax,levelmin,-1
+        if(hydro)call set_unew_sink(ilevel)
+     end do
+  end if
   do ilevel=nlevelmax,levelmin,-1
      ! Perform first accretion with seed mass
-     if(hydro)call grow_sink(ilevel,.true.)
+     if(hydro.and.sink_formation=='clump')call grow_sink(ilevel,.true.)
      call merge_tree_fine(ilevel)
   end do
-  do ilevel=nlevelmax,levelmin,-1
-     if(hydro)call set_uold_sink(ilevel)
-  end do
+  if(sink_formation=='clump')then
+     do ilevel=nlevelmax,levelmin,-1
+        if(hydro)call set_uold_sink(ilevel)
+     end do
+  end if
 
   ! Update hydro quantities for split cells
   if(hydro)then
@@ -909,7 +917,7 @@ subroutine grow_sink(ilevel,on_creation)
            ms_lifetime = get_stellar_lifetime_low_mass(star_met,msink_actual(isink) * scale_m/M_sun)
 
            ! Stochastically sample SNIa
-           is_sn = get_SNIa_prob(imf_m0,imf_m1,imf_m2,imf_a1,imf_a2,group_mass,star_age_Myr,ms_lifetime,isink)   
+           is_sn = get_SNIa_prob(imf_m0,imf_m1,imf_m2,imf_a1,imf_a2,group_mass,star_age_Myr,ms_lifetime,idsink(isink))   
 
            if (is_sn) then 
               if (myid.eq.1) then
@@ -1063,6 +1071,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
   real(dp),dimension(1:ndim)::cone_dir
   real(dp)::acc_ratio,v_AGN
   real(dp):: d_sink_loc
+  real(dp):: life_frac
 
 #ifdef INDIVIDUAL_SINK_STARS
   real(dp),dimension(1:20)::mist_prop
@@ -1207,17 +1216,33 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
               m_acc     =0d0
               m_acc_smbh=0d0
               if (bondi_accretion.or.flux_accretion)then
-                 m_acc      = dMsink_overdt(isink)*dtnew(ilevel)*weight/volume
-                 m_acc_smbh = dMsmbh_overdt(isink)*dtnew(ilevel)*weight/volume
+                 ! A sink born during this level's step (sink_formation_fine, mid coarse step) has only
+                 ! existed for part of dtnew(ilevel): t is now the end of this level's interval and
+                 ! dtnew(ilevel) its length (amr_step.f90 resets it to the sum of the finer substeps).
+                 ! For every other sink t-t_birth >= dtnew(ilevel) and the fraction is 1.
+                 life_frac = min(1d0, max(0d0, (t-t_birth(isink))/dtnew(ilevel)))
+                 m_acc      = dMsink_overdt(isink)*dtnew(ilevel)*life_frac*weight/volume
+                 m_acc_smbh = dMsmbh_overdt(isink)*dtnew(ilevel)*life_frac*weight/volume
               end if
 
               if (threshold_accretion.and.d_sink>0.0)then
                  m_acc=c_acc*weight*(d-d_sink)
+#ifdef INDIVIDUAL_SINK_STARS
+                 ! Accretion only onto pre main-sequence stars (the Bondi/flux path does this through
+                 ! dMsink_overdt in compute_accretion_rate; threshold accretion does not use it)
+                 if(abs(evolution_flag(isink)).ne.1) m_acc=0d0
+#endif
               end if
 
               if (agn_acc_method=='mass') then
                  m_acc      = m_acc * (d/density)
                  m_acc_smbh = m_acc_smbh * (d/density)
+              endif
+
+              ! no accretion onto an emptied (merged or absorbed) sink before clean_merged_sinks
+              if (msink(isink)<=0d0) then
+                 m_acc      = 0d0
+                 m_acc_smbh = 0d0
               endif
 
               if(agn.and.msink(isink).gt.0)then
@@ -1390,7 +1415,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                        is_sn = .true.
 
                        ! Get the energy of the SN
-                       sn_e = get_popIII_sn_energy(msink_actual(isink),isink)
+                       sn_e = get_popIII_sn_energy(msink_actual(isink),idsink(isink))
 
                        ! Is this a hypernova
                        ! ?? inconsistent with the method in `grow_sink`?
@@ -1494,7 +1519,7 @@ subroutine accrete_sink(ind_grid,ind_part,ind_grid_part,ng,np,ilevel,on_creation
                  ms_lifetime = get_stellar_lifetime_low_mass(star_met,msink_actual(isink) * scale_m/M_sun)
 
                  ! Stochastically sample SNIa
-                 is_sn = get_SNIa_prob(imf_m0,imf_m1,imf_m2,imf_a1,imf_a2,group_mass,star_age_Myr,ms_lifetime,isink)
+                 is_sn = get_SNIa_prob(imf_m0,imf_m1,imf_m2,imf_a1,imf_a2,group_mass,star_age_Myr,ms_lifetime,idsink(isink))
 
                  if (is_sn) then 
                     ! Get the energy of the SN -- defaulted to 10^51 ergs for SNIa
@@ -2141,7 +2166,6 @@ subroutine make_sink_from_clump(ilevel)
 #endif
 #ifdef INDIVIDUAL_SINK_STARS
   integer:: im
-  real(dp):: star_met
 #endif
 
 #if NDIM==3
@@ -2235,8 +2259,8 @@ subroutine make_sink_from_clump(ilevel)
      endif
   end if
 
-  ! Check wether max number of sink is reached
-  ok_free=(nsink+ntot_all<=nsinkmax)
+  ! Check wether max number of sink is reached (nsink already includes the ntot_all new sinks)
+  ok_free=(nsink<=nsinkmax)
   if(.not. ok_free)then
      if(myid==1)write(*,*)'global list of sink particles is too long'
      if(myid==1)write(*,*)'New sink particles',ntot_all
@@ -2422,22 +2446,9 @@ subroutine make_sink_from_clump(ilevel)
 #ifdef INDIVIDUAL_SINK_STARS        
         ! Get the metallicity of the sink
         sink_metallicity(isink,:) = sink_metallicity_all(isink,:)
-        star_met = 12.d0 + LOG10((sink_metallicity(isink,5)+1.d-40)/(sink_metallicity(isink,1) * 15.9994d0))
 
-        ! Use the metallicity to draw a final mass from the IMF
-        if (star_met.lt.z_crit_pop3) then ! Pop III case
-           msink_actual(isink) = sample_IMF_pop3(isink) * M_sun / (scale_d*scale_l**ndim)
-        else ! Pop II case
-           ! If we return a negative number, than we set the sink mass to the group mass and the particle is degenerate
-           msink_actual(isink) = sample_IMF_pop2(imf_m0,imf_m1,imf_m2,imf_a1,imf_a2,group_mass,lp_mass,isink) * M_sun / (scale_d*scale_l**ndim)
-           if (msink_actual(isink).lt.0.d0) then
-              ! Flag the particles as degenerate
-              evolution_flag(isink) = -1
-              ! Set the sink mass to the lp_mass
-              msink_actual(isink) = lp_mass * M_sun / (scale_d*scale_l**ndim)
-           end if
-
-        end if
+        ! Use the metallicity to draw a final mass from the IMF (pm/sink_formation_fine.f90)
+        call draw_sink_final_mass(isink)
 #endif
      endif
   end do
@@ -2745,6 +2756,14 @@ subroutine update_sink(ilevel)
      end if
   end do
 #endif
+
+  ! Absorption of young sinks (sink_absorb): a sink j younger than t_absorb merges into
+  ! the earliest-born accreting sink i within sink_absorb_racc*r_acc that has room for
+  ! it (INDIVIDUAL_SINK_STARS: msink(i)+msink(j) <= msink_actual(i)). The decision never
+  ! uses j's drawn final mass or evolution state, so the discarded IMF draws are a random
+  ! subset and the surviving draws still sample the IMF (provided no newborn reaches the
+  ! IMF lower mass within t_absorb; the log line reports j's mass and state to check).
+  if(sink_absorb)call absorb_young_sinks
 
   ! Store old xsink and fsink for the gradient descent timestep
   xsinkold=0.0
@@ -3054,8 +3073,20 @@ subroutine clean_merged_sinks
            new_born(j)=new_born(j+1)
            tsink(j)=tsink(j+1)
            idsink(j)=idsink(j+1)
+           t_birth(j)=t_birth(j+1)
+           r_absorb(j)=r_absorb(j+1)
            msum_overlap(j)=msum_overlap(j+1)
            delta_mass(j)=delta_mass(j+1)
+           vsnew(j,:,:)=vsnew(j+1,:,:)
+           vsold(j,:,:)=vsold(j+1,:,:)
+           fsink_partial(j,:,:)=fsink_partial(j+1,:,:)
+           sink_jump(j,:,:)=sink_jump(j+1,:,:)
+#ifdef INDIVIDUAL_SINK_STARS
+           msink_actual(j)=msink_actual(j+1)
+           evolution_flag(j)=evolution_flag(j+1)
+           main_sequence_time(j)=main_sequence_time(j+1)
+           sink_metallicity(j,:)=sink_metallicity(j+1,:)
+#endif
         end do
 
         ! Whipe last position in the sink list
@@ -3068,8 +3099,16 @@ subroutine clean_merged_sinks
         new_born(nsink+1)=.false.
         tsink(nsink+1)=0d0
         idsink(nsink+1)=0
+        t_birth(nsink+1)=-1d30
+        r_absorb(nsink+1)=-1d0
         msum_overlap(nsink+1)=0d0
         delta_mass(nsink+1)=0d0
+#ifdef INDIVIDUAL_SINK_STARS
+        msink_actual(nsink+1)=0d0
+        evolution_flag(nsink+1)=1
+        main_sequence_time(nsink+1)=0d0
+        sink_metallicity(nsink+1,:)=0d0
+#endif
      else
         i=i+1
      end if
@@ -3371,9 +3410,9 @@ subroutine read_sink_params()
        epsilon_kin,AGN_fbk_mode_switch_threshold,kin_mass_loading,bondi_use_vrel,smbh,agn,max_mass_nsc,&
        agn_acc_method,agn_inj_method,sink_descent,gamma_grad_descent,fudge_graddescent, &
        sink_constant_phys_radius,&
+       sink_formation,sf_jeans_turb,sink_excl_racc,sink_seed_frac,resolve_jeans_by,sink_virial_check,sink_conv3d,sink_phimin,sink_tidal,sink_absorb,sink_absorb_tff,sink_absorb_racc,sink_absorb_rjeans,&
 #ifdef INDIVIDUAL_SINK_STARS
        p3_mchar,z_crit_pop3,uniform_rand_seed, &
-       resolve_jeans_by, &
 #endif
        use_bondi_correction
   real(dp)::scale_nH,scale_T2,scale_l,scale_d,scale_t,scale_v
@@ -3418,9 +3457,45 @@ subroutine read_sink_params()
      call clean_stop
   end if
 
-  if (create_sinks .and. mass_sink_seed <= 0)then
+  if (sink_formation/='clump' .and. sink_formation/='cell')then
+     if(myid==1)write(*,*)'sink_formation must be ''clump'' or ''cell'', got: ',trim(sink_formation)
+     call clean_stop
+  end if
+
+  ! The 'cell' path seeds from the host cell (sink_seed_frac); mass_sink_seed is only used by 'clump'
+  if (create_sinks .and. sink_formation=='clump' .and. mass_sink_seed <= 0)then
      if(myid==1)write(*,*)'Sink seed mass is not specified. Exiting.'
      call clean_stop
+  end if
+
+  if (create_sinks .and. sink_formation=='cell')then
+     if (sink_seed_frac<=0d0 .or. sink_seed_frac>=1d0)then
+        if(myid==1)write(*,*)'sink_seed_frac must be in (0,1), got: ',sink_seed_frac
+        call clean_stop
+     end if
+     if (sink_excl_racc<=0d0)then
+        if(myid==1)write(*,*)'sink_excl_racc must be > 0 (0 lets a sink re-form in the same cell every step), got: ',sink_excl_racc
+        call clean_stop
+     end if
+     if (n_sink<=0d0 .and. rho_sink<=0d0 .and. d_sink<=0d0)then
+        if(myid==1)write(*,*)'sink_formation=''cell'' needs a density threshold: set n_sink, rho_sink or d_sink'
+        call clean_stop
+     end if
+     if (sink_absorb .and. (sink_absorb_tff<=0d0 .or. sink_absorb_racc<=0d0))then
+        if(myid==1)write(*,*)'sink_absorb needs sink_absorb_tff > 0 and sink_absorb_racc > 0'
+        call clean_stop
+     end if
+     if(myid==1)then
+        write(*,*)'Sink formation: per cell at nlevelmax_sink, every fine step (sink_formation=''cell'')'
+        write(*,*)'  d_sink set below; resolve_jeans_by =',resolve_jeans_by,' sf_jeans_turb =',sf_jeans_turb
+        write(*,*)'  exclusion radius [r_acc] =',sink_excl_racc,' seed fraction =',sink_seed_frac
+        write(*,*)'  virial check (sf_model=3 of star_formation) =',sink_virial_check
+        write(*,*)'  converging along all three principal axes   =',sink_conv3d
+        write(*,*)'  local minimum of the potential               =',sink_phimin
+        write(*,*)'  compressive tidal tensor                     =',sink_tidal
+        write(*,*)'  absorb young sinks =',sink_absorb,' age < [t_ff(d_sink)]',sink_absorb_tff, &
+             & ' radius [r_acc]',sink_absorb_racc,' radius [lambda_J(d_sink)]',sink_absorb_rjeans
+     end if
   end if
 
 
@@ -3852,6 +3927,15 @@ subroutine synchronize_sink_info
   call MPI_BCAST(idsink,     nsinkmax, MPI_INTEGER,          0, MPI_COMM_WORLD, info)
   call MPI_BCAST(tsink,      nsinkmax, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, info)
   call MPI_BCAST(new_born,   nsinkmax, MPI_LOGICAL,          0, MPI_COMM_WORLD, info)
+  call MPI_BCAST(t_birth,    nsinkmax, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, info)
+#ifdef INDIVIDUAL_SINK_STARS
+  ! Stellar state: every rank updates it from the replicated msink (grow_sink), so keep it
+  ! identical across ranks like the core arrays above
+  call MPI_BCAST(msink_actual,       nsinkmax, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, info)
+  call MPI_BCAST(evolution_flag,     nsinkmax, MPI_INTEGER,          0, MPI_COMM_WORLD, info)
+  call MPI_BCAST(main_sequence_time, nsinkmax, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, info)
+  call MPI_BCAST(sink_metallicity,   nsinkmax*NMETALS, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, info)
+#endif
 
 end subroutine synchronize_sink_info
 #endif

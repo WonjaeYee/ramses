@@ -41,6 +41,10 @@ module pm_commons
   logical,allocatable,dimension(:)     ::direct_force_sink
   logical,allocatable,dimension(:)     ::new_born,new_born_all,new_born_new
   integer,allocatable,dimension(:)     ::idsink_sort
+  real(dp),allocatable,dimension(:)    ::r_absorb  ! absorption radius set at birth (sink_absorb_rjeans); -1: none
+  real(dp),allocatable,dimension(:)    ::t_birth   ! code time t at birth ('cell' formation); -1d30 for others
+  real(dp),dimension(1:MAXLEVEL)::t_level_start=0d0 ! t at entry of the current amr_step of each level
+  logical::sync_force_only=.false.  ! sync (synchro_fine.f90) only accumulates fsink_new, no particle update
   integer::ncloud_sink,ncloud_sink_massive
   integer::nindsink=0
   integer::sinkint_level=0         ! maximum level currently active is where the global sink variables are updated
