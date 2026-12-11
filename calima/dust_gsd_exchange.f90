@@ -13,9 +13,14 @@
 !   dust_gsd_charging's gsd_charge_focus; neutral grains: D = 1) and the node rate
 !   G_e,b = (V_F / nu_e) alpha_e,b s_b vbar_e coul_e,b / 4 at the bin's area node a*_b. 'lebourlot12': S(T) on every
 !   element, no focusing.
-! - G_k(a): log-log between the nodes, constant beyond them, 0 below 1e-280. E(a) = V_u J(T_d(a))
-!   exp(min(theta N_u^-1/3 / T_d, 700)) with the file's vapour (J the channels' Hertz-Knudsen flux), T_d linear in
-!   ln a through the bins' centres; 0 when every T_d is below the file's gate.
+! - G_k(a): log-log between the nodes, constant beyond them, 0 below 1e-280. E(a) = V_F J(T_d(a))
+!   exp(min(theta_F N_F^-1/3 / T_d, 700)) with the file's vapour (J the channels' Hertz-Knudsen flux), T_d linear in
+!   ln a through the bins' centres; 0 when every T_d is below the file's gate. The sublimation is per formula unit
+!   (the user's decision of 2026-12-10, review P5; the mirror's CellLaw.E): each unit the flux J carries away takes
+!   one formula unit V_F of the grain, N_F = max(4/3 pi a^3 / V_F, 1), theta_F = theta (V_F / V_u)^(2/3) (theta per
+!   vapour unit V_u: the Kelvin term 2 V_F sigma / (k a)). Growth and sublimation then balance at the vapour's
+!   saturation for every material whose vapour unit carries one key atom (before, per vapour unit V_u, silicate
+!   balanced at V_u / V_F = 0.82 of it).
 ! - The key: 'reactants' argmin_e n_e sum_b area_b G_e,b (area_b = int a^2 dN of the current pieces), else (and when
 !   nothing sticks) RAMSES's limit_rate argmin_e n_e / (nu_e sqrt(m_e)).
 ! The exchange (gsd_exchange_chain): backward Euler in n_k. With total = n_k + per_gram_k M, the root of
@@ -75,8 +80,8 @@ module dust_gsd_exchange
     ! One chain's constants (gsd_exchange_Chain_NN.dat): the formula (element indices iel into nElement, atomic
     ! numbers Z, nu, masses [amu] and [g], atoms per gram pg), the formula unit's volume V_F [cm^3], the ramp [K],
     ! Esmerian+26's fits (T range, b0..b4 per element), the chemtype's sticking scale, the vapour (unit [amu], theta
-    ! [K], V_u [cm^3], per channel A10, B10 [K], mass [amu], units, alpha0, alpha_T [K]) and the gate [K]. Slot 0:
-    ! gsd_update_test's chain
+    ! [K], V_u [cm^3], per channel A10, B10 [K], mass [amu], units, alpha0, alpha_T [K]), theta_F [K] (theta per formula
+    ! unit, theta (V_F / V_u)^(2/3)) and the gate [K]. Slot 0: gsd_update_test's chain
     type xconst_t
         logical :: have = .false.
         integer :: nf = 0, nvap = 0
@@ -84,7 +89,7 @@ module dust_gsd_exchange
         real(dp), dimension(GSD_NFORM) :: nu = 0d0, m_amu = 0d0, m_g = 0d0, pg = 0d0
         real(dp) :: rho = 0d0, V_F = 0d0, T_lo = 0d0, T_hi = 0d0, esm_lo = 3d0, esm_hi = 1d4, scale = 1d0
         real(dp), dimension(0:4,GSD_NFORM) :: esm = 0d0
-        real(dp) :: m_unit = 0d0, theta = 0d0, V_u = 0d0, T_gate = 0d0
+        real(dp) :: m_unit = 0d0, theta = 0d0, V_u = 0d0, T_gate = 0d0, theta_F = 0d0
         real(dp), dimension(GSD_NVAP) :: A10 = 0d0, B10 = 0d0, mch = 0d0, units = 0d0, a0 = 0d0, aT = 0d0
     end type xconst_t
     type(xconst_t), dimension(0:NCH) :: xc
@@ -266,6 +271,7 @@ contains
             end associate
             xc(ic)%V_F = mF * amu2g / rho
             xc(ic)%V_u = xc(ic)%m_unit * AMU_V / rho
+            xc(ic)%theta_F = xc(ic)%theta * (xc(ic)%V_F / xc(ic)%V_u)**(2d0/3d0)
             xc(ic)%scale = 1d0
             do jj = 1, ndchemtype
                 if (d1 >= istart_chemtype(jj) .and. d1 <= istart_chemtype(jj) + dustbins_per_chemtype(jj) - 1) &
@@ -789,15 +795,16 @@ contains
     subroutine law_ge(a, lna, G, E)
         real(dp), intent(in) :: a, lna
         real(dp), intent(out) :: G, E
-        real(dp) :: Tl, am, Nu
+        real(dp) :: Tl, am, NF
         G = exp(gsd_np_interp(lna, cl_lan(1:cl_nb), cl_lG(1:cl_nb), cl_nb))
         if (.not. G > 1d-280) G = 0d0
         E = 0d0
         if (cl_gated) return
         Tl = gsd_np_interp(lna, cl_lac(1:cl_nb), cl_Td(1:cl_nb), cl_nb)
         am = max(a, 1d-30)
-        Nu = max((4d0 / 3d0) * PI * am**3 / xc(cl_ic)%V_u, 1d0)
-        E = xc(cl_ic)%V_u * vap_flux(cl_ic, Tl) * exp(min(xc(cl_ic)%theta * Nu**(-1d0/3d0) / Tl, 700d0))
+        ! per formula unit (the header)
+        NF = max((4d0 / 3d0) * PI * am**3 / xc(cl_ic)%V_F, 1d0)
+        E = xc(cl_ic)%V_F * vap_flux(cl_ic, Tl) * exp(min(xc(cl_ic)%theta_F * NF**(-1d0/3d0) / Tl, 700d0))
     end subroutine law_ge
 
     !------------------------------------------------------------
@@ -1115,6 +1122,7 @@ contains
         end do
         xc(0)%V_F = mF * amu2g / rho
         xc(0)%V_u = xc(0)%m_unit * AMU_V / rho
+        xc(0)%theta_F = xc(0)%theta * (xc(0)%V_F / xc(0)%V_u)**(2d0/3d0)
         xc(0)%scale = sc
         xc(0)%have = .true.
         call set_options(law, sticking, ice, co, alpha, sice0, cod, cap)
