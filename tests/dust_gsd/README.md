@@ -58,7 +58,8 @@ mirror is `pycalima.gsd.drift` (branch `feature/gsd`).
     exactly); and `amr_mc` (interpol_type=2, invariants only).
 
   PASS if:
-  - N and M agree with the mirror's to 1e-11;
+  - N and M agree with the mirror's to 1e-10, relative to the bin's largest value (1e-11 before the user's `fexp`, which
+    is up to 656 ulp off exp: about 1.9e-11 over 128 steps);
   - nothing is clipped, and every state is inside its bounds;
   - the box N and M are constant to 1e-12.
 

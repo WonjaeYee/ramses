@@ -26,8 +26,12 @@ only changes through the drift's enthalpy flux) and the mirror's own dust. Each 
 from near a bin's lower edge to near its upper edge (in log mass), in a smooth profile and in steps.
 
 PASS (tolerances set before the run):
-- mirror: every bin's N and M within 1e-11 of the mirror's, relative to the bin's largest value, at every checked
-  output (not for amr_mc);
+- mirror: every bin's N and M within 1e-10 of the mirror's, relative to the bin's largest value, at every checked
+  output (not for amr_mc). 1e-10 since the user's flog/fexp (2026-12-10; calima/dust_gsd_closure.f90): fexp is up to
+  656 ulp (1.5e-13) off exp per call, a bias that the drift adds up step by step, about 1.9e-11 over the 128 steps of
+  uniform_A_cubic_smooth_slope2 (the worst case; 1.1e-12 with the double-double pow before) and at most
+  182 x 1.5e-13 = 2.7e-11 over the longest runs; 1e-10 keeps a 5x margin over the worst measured and 3.7x over that
+  bound. It was 1e-11;
 - realisable: no bin clipped by RAMSES ('GSD check'), and every cell's M/Ntilde inside the bin's bounds (1e-12);
 - conserved: each bin's box N and M (leaf cells) constant to 1e-12.
 
@@ -53,7 +57,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "passive_scalars", "common"))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "visu"))
 import ps_cases as C  # noqa: E402
 
-TOL_MIRROR, TOL_REAL, TOL_CONS = 1e-11, 1e-12, 1e-12
+TOL_MIRROR, TOL_REAL, TOL_CONS = 1e-10, 1e-12, 1e-12
 VLAWS = {"A": (1e-4, 0.0), "B": (1e-4, 0.1)}        # (a0 [cm], offset)
 PHYS = {"phys": 250.0, "physcap": 25.0}              # rho of the physical-drift runs
 UNIT_L, UNIT_D, GAMMA, WMAX_CS = 3.0857e18, 1.66e-24, 1.4, 1.0     # drift.nml's units, gamma; tva_wmax_cs's default
