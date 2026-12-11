@@ -41,7 +41,8 @@
 !      gas(nf); n_O G0; npts; radii(npts)
 !      -> the bare fraction at (n_O, T, G0, Td); s; vbar; alpha, coul, G (nb lines); the key, gated, T_gate;
 !         area; shares (nf lines); G(radii), E(radii); per bin cond_alpha(max(Td,1)) and J(Td); per bin
-!         gsd_growth_stick of each formula element (nb lines)
+!         gsd_growth_stick of each formula element (nb lines); the bare fraction of an F22 cell (dark: no
+!         photodesorption) at (n_O, T, G0, Td)
 !   25 law block; T n_H dt; Td; f_bare; a_node; charged zt; x; D; gas(nf)
 !      -> key nroot R tol nev skip ok rejected; N1, M1 (before the top deposit); oN oM dM; gas after (nf);
 !         the stage changes (nf lines, 0:zt). The case's state advances (top deposit) if ok
@@ -593,13 +594,24 @@ contains
     !------------------------------------------------------------
     ! The ice-free fraction of a grain's surface (the mirror's bare_fraction_h09: Hollenbach+09's coverage as RAMSES's
     ! Hollenbach2009_icemodel without its 0.1 floor): exp(-2 n_O v_O T^1/2 / (max(G0, 1e-5) F0 Y)), 1 at T_d >= 100 K.
-    ! n_O [cm^-3] the gas O not in CO, T [K] the gas temperature, G0 [Habing] the local field
+    ! n_O [cm^-3] the gas O not in CO, T [K] the gas temperature, G0 [Habing] the local field.
+    ! dark (F22, the user's decision of 2026-12-10: a cell without RT photons and without a UV background): no
+    ! photodesorption, so no ice-free surface below 100 K where there is O to freeze out (0; the G0 floor 1e-5 is not
+    ! applied; without O, 1 as without dark). H09 is an equilibrium coverage: without photodesorption it puts a full
+    ! mantle even where the freeze-out would take longer than a Hubble time (low-density gas before reionisation), a
+    ! known limit of the ice default kept until process 9 (the effective ice model). Staging's Hollenbach2009_icemodel
+    ! and its floor are unchanged.
     !------------------------------------------------------------
-    real(dp) function gsd_bare_fraction(n_O, T, G0, Td)
+    real(dp) function gsd_bare_fraction(n_O, T, G0, Td, dark)
         real(dp), intent(in) :: n_O, T, G0, Td
+        logical, intent(in), optional :: dark
         if (Td >= H09_T_ICE) then
             gsd_bare_fraction = 1d0
         else
+            gsd_bare_fraction = 0d0
+            if (present(dark)) then
+                if (dark .and. n_O > 0d0) return
+            end if
             gsd_bare_fraction = exp(-(H09_LAYERS * n_O * (H09_V_O * sqrt(T)) / (max(G0, 1d-5) * H09_F0_Y)))
         end if
     end function gsd_bare_fraction
@@ -1227,6 +1239,8 @@ contains
                 do i = 1, nb
                     write(u_out,'(*(ES25.16E3))') (gsd_growth_stick(0, xc(0)%Z(k), T, Td(i), fb(i)), k = 1, nf)
                 end do
+                ! F22: the bare fraction of a cell without photons (no photodesorption)
+                write(u_out,'(*(ES25.16E3))') (gsd_bare_fraction(nO, T, G0, Td(i), dark=.true.), i = 1, nb)
                 deallocate(radii, t1, t2)
                 return
             end if

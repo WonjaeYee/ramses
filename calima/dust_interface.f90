@@ -622,6 +622,13 @@ contains
         ! the local field G0_total, the gas T).
         ! The cooling solver's T(1 +- 1e-5) calls (rtg_dT_calls) keep the substep's a*, w, T_d and emission; the charge
         ! is served (charge_rtgroups) and the collisional heating taken at their T_gas.
+        ! F22 (the user's decision of 2026-12-10; notes/staging_findings.md F22): a cell without RT photons (every group
+        ! at or below dinfo%smallNp) and without a UV background (G0_background 0) has no photoprocess. Its charge is
+        ! collisional only: charge_rtgroups solves it with no photons (Npc = 0), not from the compact table, so it has
+        ! no photoemission and no photoelectric heating (Gamma = 0), and its P(Z), cap and samples are the solve's;
+        ! the Coulomb-explosion samples take no photons; the bare fraction has no photodesorption (gsd_bare_fraction's
+        ! dark: no ice-free surface below 100 K). T_d keeps the CMB (and the groups' absorbed power, at most smallNp's).
+        ! With a UV background and no RT photons the charge is the compact table at the background's G0, as before.
         use dust_gsd_update, only: gsd_nchain, chains, chain_d1, gsd_law_on, chain_law
         use dust_gsd_exchange, only: gsd_bare_fraction, gsd_growth_stick, gsd_growth_vbar
         use dust_gsd_pieces, only: gsd_pieces_t, gsd_pieces, GSD_NBMAX
@@ -650,10 +657,15 @@ contains
         real(dp) :: power, pbg, ubg, Td, Pe, Pc, flux_bh80, d1, Zeff, nHI
         real(dp), dimension(1:size(nElement)) :: n_z1, m_z1
         integer :: ic, i, j, g, jc, jd, ii
-        logical :: need_T, need_Z, dT_call
+        logical :: need_T, need_Z, dT_call, f22
         real(dp), dimension(-1:1) :: dg1
+        real(dp), dimension(1:dinfo%nGroups) :: Npc
 
         dT_call = rtg_dT_calls
+        ! F22: no RT photons and no UV background -> the photon groups of the charge and the samples are empty
+        f22 = all(Np .le. dinfo%smallNp) .and. dinfo%G0_background <= 0d0
+        Npc = Np
+        if (f22) Npc = 0d0
         do ii = 1, ndust
             dinfo%n_dust(ii) = dinfo%rho_dust(ii) / dustbins_props(ii)%mgrain
         end do
@@ -691,7 +703,7 @@ contains
         co%Prec = 0d0
         if (need_Z) then
             if (.not. associated(charge_with_Np)) call charge_select()
-            call charge_with_Np(dinfo, G0_total, Tk, ne, nElement, xelem_ions, Np, co)
+            call charge_with_Np(dinfo, G0_total, Tk, ne, nElement, xelem_ions, Npc, co)
         end if
         if (gsd_growth .and. .not. dT_call) then
             ! the growth law's charge record: the bins whose charge left no P(Z) (charge_rtgroups: kind 1 from a solve,
@@ -806,7 +818,7 @@ contains
         ! 5b. the bare fraction at every bin's T_d (growth)
         if (gsd_growth .and. .not. dT_call) then
             do ii = 1, ndust
-                dinfo%gsd_fbare(ii) = gsd_bare_fraction(max(nElement(8), 0d0), Tk, G0_total, dinfo%T_dust(ii))
+                dinfo%gsd_fbare(ii) = gsd_bare_fraction(max(nElement(8), 0d0), Tk, G0_total, dinfo%T_dust(ii), dark=f22)
             end do
         end if
 
@@ -937,7 +949,8 @@ contains
             real(dp) :: nHp, nHepp
             integer :: ns, nl, nb
             logical :: no_photons
-            no_photons = all(Np .le. dinfo%smallNp)
+            ! the bins' charge from the compact table: no RT photons and a UV background (F22's cells were solved)
+            no_photons = all(Np .le. dinfo%smallNp) .and. .not. f22
 #ifdef RTZ
             nHp = rtgroups_gsd_neff(nElement, xelem_ions)
 #else
@@ -958,7 +971,7 @@ contains
                         sgs(i) = rtg_last(ii)%r%Zsigma
                     end if
                 end do
-                call gsd_disruption_samples(chains(ic), chain_law(ic), j, filled, dinfo%gsd_astar(j:j + nb - 1), zst, sgs, Np, &
+                call gsd_disruption_samples(chains(ic), chain_law(ic), j, filled, dinfo%gsd_astar(j:j + nb - 1), zst, sgs, Npc, &
                     & dinfo%group_eV, dinfo%local_c, Tk, ne, nHp, nHepp, dinfo%G0_background, ns, dinfo%gsd_xa(:, ic), &
                     & dinfo%gsd_xk(:, ic), dinfo%gsd_xz(:, ic), dinfo%gsd_xc(:, ic), dinfo%gsd_xf(:, ic), &
                     & dinfo%gsd_xs(:, ic), dinfo%gsd_xo(:, ic), nl)
@@ -988,7 +1001,8 @@ contains
             real(dp) :: rr(64), zs, sg, nHp, nHepp, sa, sk     ! (sa, sk: not ta, tk, which would hide Tk)
             integer :: ns, nr, q, ib, jb, kb, p
             logical :: no_photons
-            no_photons = all(Np .le. dinfo%smallNp)
+            ! the bins' charge from the compact table: no RT photons and a UV background (F22's cells were solved)
+            no_photons = all(Np .le. dinfo%smallNp) .and. .not. f22
             ! the solve's ions (charge_rtgroups): every singly charged ion as one effective H+, and He++
 #ifdef RTZ
             nHp = rtgroups_gsd_neff(nElement, xelem_ions)
@@ -1010,7 +1024,7 @@ contains
                         sg = rtg_last(ii)%r%Zsigma
                     end if
                     zst(i) = zs
-                    call rtgroups_gsd_explosion(ii, dinfo%gsd_astar(ii), Np, dinfo%group_eV, dinfo%local_c, Tk, ne, &
+                    call rtgroups_gsd_explosion(ii, dinfo%gsd_astar(ii), Npc, dinfo%group_eV, dinfo%local_c, Tk, ne, &
                         nHp, 0d0, nHepp, dinfo%G0_background, gsd_tensile_strength, .false., zs, sg, kstar(i))
                     ns = ns + 1
                     xa(ns) = dinfo%gsd_astar(ii)
@@ -1024,7 +1038,7 @@ contains
                     call rtgroups_gsd_bin_radii(j, nr, rr)
                     ns = ns + 1
                     xa(ns) = rr(1)
-                    call rtgroups_gsd_explosion(j, xa(ns), Np, dinfo%group_eV, dinfo%local_c, Tk, ne, nHp, 0d0, nHepp, &
+                    call rtgroups_gsd_explosion(j, xa(ns), Npc, dinfo%group_eV, dinfo%local_c, Tk, ne, nHp, 0d0, nHepp, &
                         dinfo%G0_background, gsd_tensile_strength, .true., zs, sg, xk(ns), &
                         Z_guess=zst(1)*xa(ns)/dinfo%gsd_astar(j))
                     refine(1) = xk(ns) > K_EXPLODE_MIN
@@ -1036,7 +1050,7 @@ contains
                     do q = 1, nr
                         ns = ns + 1
                         xa(ns) = rr(q)
-                        call rtgroups_gsd_explosion(ii, rr(q), Np, dinfo%group_eV, dinfo%local_c, Tk, ne, nHp, 0d0, &
+                        call rtgroups_gsd_explosion(ii, rr(q), Npc, dinfo%group_eV, dinfo%local_c, Tk, ne, nHp, 0d0, &
                             nHepp, dinfo%G0_background, gsd_tensile_strength, .true., zs, sg, xk(ns), &
                             Z_guess=zst(i)*rr(q)/dinfo%gsd_astar(ii))
                     end do
@@ -1070,11 +1084,11 @@ contains
 #ifdef RTZ
         function rtg_last_out(ib) result(v)
             ! bin ib's charge at its area node in this call: <Z>, sigma, Gamma, Lambda + auto (per grain), and the
-            ! last solve's discrete flag (-1: from the no-photon table, WDB06isrf or no local photons)
+            ! last solve's discrete flag (-1: from the no-photon table or WDB06isrf; F22's cells are solved)
             integer, intent(in) :: ib
             real(dp) :: v(5)
             v = (/dinfo%Z_dust(ib), dinfo%Z_sigma(ib), co%Pinj(ib), co%Prec(ib), -1d0/)
-            if (trim(charging_model) == 'WDB06rt' .and. .not. all(Np .le. dinfo%smallNp)) &
+            if (trim(charging_model) == 'WDB06rt' .and. (f22 .or. .not. all(Np .le. dinfo%smallNp))) &
                 v(5) = merge(1d0, 0d0, rtg_last(ib)%r%discrete)
         end function rtg_last_out
 #endif
@@ -1214,9 +1228,11 @@ contains
             rr = RTGResult()
             ok = .false.
 #if NGSD > 0
-            if (no_local) then
-                ! NGSD=1 without local photons: the compact table at a* (dust_gsd_isrf; the effective ion), with its
-                ! Coulomb factors (absolute) and alpha; every call (no serving)
+            if (no_local .and. dinfo%G0_background > 0d0) then
+                ! NGSD=1 without local photons, with a UV background: the compact table at a* (dust_gsd_isrf; the
+                ! effective ion) at the background's G0, with its Coulomb factors (absolute) and alpha; every call (no
+                ! serving). Without a background either (F22, the user's decision of 2026-12-10) the bin takes the
+                ! solve below with no photons (gsd_precool passes them as 0): collisional charging only
                 path = 1
                 call gsd_isrf_lookup(gsd_isrf_mat(ii), dinfo%gsd_astar(ii), dinfo%G0_background, Tk, ne, &
                                      n_Hp, rr%Zmean, rr%Zsigma, rr%Gamma, rr%Lambda, co%D(:, ii), co%alpha(:, ii))
