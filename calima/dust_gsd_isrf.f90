@@ -79,25 +79,27 @@ contains
                     call clean_stop
                 end if
                 do
-                    read(u, '(A)') line
+                    read(u, '(A)', err=91, end=91) line
                     if (line(1:1) /= '#') exit
                 end do
-                read(line, *) ib
+                read(line, *, err=91, end=91) ib
             end if
             call node_bcast_i(ib, 9)
             ver = ib(1); mat = ib(2); nQf = ib(7)
-            if (ver /= 1 .or. mat /= m .or. nQf < nq_want) then
-                if (myid == 1) write(*,'(A,A,A,3I4,A,I3,A)') ' CALIMA GSD: ', trim(fname), ' has format, material, ', &
-                    'planes ', ver, mat, nQf, '; expected 1, the material, ', nq_want, ' planes (re-export it)'
+            if (ver /= 1 .or. mat /= m .or. nQf < nq_want .or. ib(6) /= 3) then
+                ! (the lookup's y interpolation takes exactly three y nodes: merged audit CODE B9 b)
+                if (myid == 1) write(*,'(A,A,A,4I4,A,I3,A)') ' CALIMA GSD: ', trim(fname), ' has format, material, ', &
+                    'planes, y nodes ', ver, mat, nQf, ib(6), '; expected 1, the material, ', nq_want, &
+                    ' planes, 3 y nodes (re-export it)'
                 call clean_stop
             end if
             associate (tb => tm(m))
             tb%nR = ib(3); tb%nT = ib(4); tb%nX = ib(5); tb%nY = ib(6); tb%nQ = nq_want; tb%iT = ib(8); tb%jX = ib(9)
             allocate(tb%radii(tb%nR), tb%ly(tb%nY), lT(tb%nT), lX(tb%nX), y(tb%nY))
-            if (node_reader()) read(u, *) tb%radii
-            if (node_reader()) read(u, *) lT
-            if (node_reader()) read(u, *) lX
-            if (node_reader()) read(u, *) y
+            if (node_reader()) read(u, *, err=91, end=91) tb%radii
+            if (node_reader()) read(u, *, err=91, end=91) lT
+            if (node_reader()) read(u, *, err=91, end=91) lX
+            if (node_reader()) read(u, *, err=91, end=91) y
             call node_bcast_r8(tb%radii, tb%nR)
             call node_bcast_r8(lT, tb%nT)
             call node_bcast_r8(lX, tb%nX)
@@ -112,14 +114,14 @@ contains
                 do k = 1, tb%nR
                     do p = 1, nQf
                         do i = 1, tb%nT
-                            read(u, *) v
+                            read(u, *, err=91, end=91) v
                             if (p <= tb%nQ) tb%q(p, :, i, k) = v
                         end do
                     end do
                     do mm = 1, tb%nY - 1
                         do p = 1, nQf
                             do i = 1, tb%iT
-                                read(u, *) v(1:tb%nX - tb%jX)
+                                read(u, *, err=91, end=91) v(1:tb%nX - tb%jX)
                                 if (p <= tb%nQ) tb%qb(p, :, i, (k - 1)*(tb%nY - 1) + mm) = v(1:tb%nX - tb%jX)
                             end do
                         end do
@@ -135,6 +137,9 @@ contains
             deallocate(lT, lX, y)
         end do
         call node_publish()
+        return
+91      write(*,*) 'CALIMA GSD: cannot read ', trim(fname), ' (truncated or malformed: merged audit CODE B9 c)'
+        call clean_stop
     end subroutine gsd_isrf_init
 
     !------------------------------------------------------------

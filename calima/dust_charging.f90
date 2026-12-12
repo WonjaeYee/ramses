@@ -204,6 +204,10 @@ module dust_charging
     logical, allocatable, save :: gsd_photo_active(:)
     real(dp), parameter :: GSD_PD_BAND_LO = 5.6d0
     integer, parameter :: GSD_PHOTO_SCAN = 256
+    ! the explosion and disruption windows' ln f (rtgroups_gsd_explosion, rtgroups_gsd_disruption: at most
+    ! GSD_WINDOW_MAX + 1 charges), allocated once (merged audit CODE B9 a; was allocated per call)
+    integer, parameter :: GSD_WINDOW_MAX = 20000
+    real(dp), allocatable, save :: gsd_lnf_w(:)
 #endif
     real(dp), save :: exp_m745 = -1d0                 ! exp(-745d0) (run time, first use), the clamp of the repulsive Coulomb terms (P8)
     real(dp), save :: ri_hlnm(RTG_NRI) = 0d0          ! 0.5 ln(RI_MASS), set at init
@@ -5042,11 +5046,11 @@ module dust_charging
                     call clean_stop
                 end if
                 do
-                    read(iu, '(A)') line
+                    read(iu, '(A)', err=91, end=91) line
                     if (line(1:1) /= '#') exit
                 end do
-                read(line, *) ver, t%material, t%a, t%W, t%Zmin, t%Zmax
-                read(iu, *) t%nG, t%nU, t%nTs, t%nTh
+                read(line, *, err=91, end=91) ver, t%material, t%a, t%W, t%Zmin, t%Zmax
+                read(iu, *, err=91, end=91) t%nG, t%nU, t%nTs, t%nTh
             end if
             ibuf = (/ver, t%material, t%nG, t%nU, t%nTs, t%nTh/)
             rbuf = (/t%a, t%W, t%Zmin, t%Zmax/)
@@ -5066,33 +5070,33 @@ module dust_charging
             call node_alloc_r8_3(t%hT, 4, t%nTh, t%nU)
             allocate(t%KgT(t%nG,t%nU), t%HgT(t%nG,t%nU), t%egy_used(t%nG), t%Kbg(t%nU), t%Hbg(t%nU), col(t%nU))
             if (node_reader()) then
-                read(iu, *) t%L0
-                read(iu, *) t%L1
-                read(iu, *) t%U
-                read(iu, *) t%lTs
+                read(iu, *, err=91, end=91) t%L0
+                read(iu, *, err=91, end=91) t%L1
+                read(iu, *, err=91, end=91) t%U
+                read(iu, *, err=91, end=91) t%lTs
                 do g = 1, t%nG
-                    read(iu, *) t%egy(:,g)
+                    read(iu, *, err=91, end=91) t%egy(:,g)
                 end do
                 do g = 1, t%nG
                     do it = 1, t%nTs
-                        read(iu, *) t%K(:,it,g)
+                        read(iu, *, err=91, end=91) t%K(:,it,g)
                     end do
                 end do
                 do g = 1, t%nG
                     do it = 1, t%nTs
-                        read(iu, *) t%H(:,it,g)
+                        read(iu, *, err=91, end=91) t%H(:,it,g)
                     end do
                 end do
-                read(iu, *) t%lTh
+                read(iu, *, err=91, end=91) t%lTh
                 do q = 1, 4
                     do it = 1, t%nTh
-                        read(iu, *) col
+                        read(iu, *, err=91, end=91) col
                         t%hT(q,it,:) = col
                     end do
                 end do
-                read(iu, *) t%Kbg
-                read(iu, *) t%Hbg
-                read(iu, *) t%Zth
+                read(iu, *, err=91, end=91) t%Kbg
+                read(iu, *, err=91, end=91) t%Hbg
+                read(iu, *, err=91, end=91) t%Zth
                 close(iu)
             end if
             deallocate(col)
@@ -5119,6 +5123,10 @@ module dust_charging
             t%nZ = nint(t%Zmax - t%Zmin) + 1
             end associate
         end do
+        return
+91      write(*,*) 'CALIMA GSD: cannot read the radius table ', trim(fname(ir)), &
+            & ' (truncated or malformed: merged audit CODE B9 c)'
+        call clean_stop
     end subroutine rtgroups_gsd_read
 
     real(dp) function rtgroups_gsd_radius(ir)
@@ -5756,12 +5764,11 @@ module dust_charging
         real(dp), intent(out), optional :: diag(5)   ! L2 op 19: Z_c, the window's lowest charge, ln P(Z_c - 1), Up(Z_c - 1), 1
         real(dp), intent(in), optional :: Z_guess
         real(dp), parameter :: E_IFE = 3d8, E_STATC = 4.8032047d-10, LN_MIN = -700d0
-        integer, parameter :: MAX_WINDOW = 20000
+        integer, parameter :: MAX_WINDOW = GSD_WINDOW_MAX
         type(CellState) :: cell
         type(RTGState) :: st
         type(RTGResult) :: rr
-        real(dp) :: Dcl(ISRF_ND), zife, m, sm, lnP, up, dn, zg
-        real(dp), allocatable :: lnf(:)
+        real(dp) :: Dcl(ISRF_ND), zife, m, sm, lnP, up, dn, zg, zcr
         integer :: izc, lo, n, j
         logical :: dg
         k = 0d0
@@ -5780,8 +5787,15 @@ module dust_charging
             Zstar = rr%Zstar
             Zsigma = rr%Zsigma
         end if
-        izc = ceiling(a*a*sqrt(4d0*acos(-1d0)*S_max)/E_STATC)
+        zcr = a*a*sqrt(4d0*acos(-1d0)*S_max)/E_STATC
         zife = a*a*(E_IFE/299.792458d0)/E_STATC
+        if (zcr > 2d9) then
+            ! Z_c past any integer charge (a >~ 10 um at a huge S_max): beyond every bin's charges, no rate (merged
+            ! audit CODE B9 a: ceiling overflowed the integer)
+            if (present(diag)) diag = (/zcr, 0d0, 0d0, 0d0, 0d0/)
+            return
+        end if
+        izc = ceiling(zcr)
         if (present(diag)) diag = (/dble(izc), 0d0, 0d0, 0d0, 0d0/)
         if (dble(izc) > zife .or. dble(izc - 1) > rtg(ii)%Zmax .or. dble(izc - 1) < rtg(ii)%Zmin) return
         if (dble(izc - 1) - Zstar > 40d0*max(Zsigma, 0.5d0) + 10d0) return
@@ -5789,18 +5803,17 @@ module dust_charging
         if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG))) call rtgroups_set_group_energies(ii, egy)
         call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
         n = izc - 1 - lo
-        allocate(lnf(0:n))
-        lnf(0) = 0d0
+        if (.not. allocated(gsd_lnf_w)) allocate(gsd_lnf_w(0:GSD_WINDOW_MAX))
+        gsd_lnf_w(0) = 0d0
         do j = 1, n
-            lnf(j) = lnf(j - 1) + g_ud(cell, lo + j - 1)
+            gsd_lnf_w(j) = gsd_lnf_w(j - 1) + g_ud(cell, lo + j - 1)
         end do
-        m = maxval(lnf)
+        m = maxval(gsd_lnf_w(0:n))
         sm = 0d0
         do j = 0, n
-            sm = sm + exp(lnf(j) - m)
+            sm = sm + exp(gsd_lnf_w(j) - m)
         end do
-        lnP = lnf(n) - (m + log(sm))
-        deallocate(lnf)
+        lnP = gsd_lnf_w(n) - (m + log(sm))
         if (present(diag)) diag(2:3) = (/dble(lo), lnP/)
         if (lnP < LN_MIN) return
         call ud_int(cell, izc - 1, up, dn)
@@ -5838,12 +5851,11 @@ module dust_charging
         real(dp), intent(out), optional :: diag(4)
         real(dp), intent(in), optional :: Z_guess
         real(dp), parameter :: LN_MIN = -700d0
-        integer, parameter :: MAX_WINDOW = 20000
+        integer, parameter :: MAX_WINDOW = GSD_WINDOW_MAX
         type(CellState) :: cell
         type(RTGState) :: st
         type(RTGResult) :: rr
         real(dp) :: Dcl(ISRF_ND), zg, up0, dn0, up1, dn1, lnf, lse, lnP, upz, reach, m, sm
-        real(dp), allocatable :: lf(:)
         integer :: n, lo, first, last, z, zmn, zmx, j
         logical :: dg, set
         k = 0d0
@@ -5876,21 +5888,20 @@ module dust_charging
             & dble(n - 1) - Zstar <= 40d0*max(Zsigma, 0.5d0) + 10d0) then
             call prepare()
             lo = window_lo(n)
-            allocate(lf(0:n - 1 - lo))
-            lf(0) = 0d0
+            if (.not. allocated(gsd_lnf_w)) allocate(gsd_lnf_w(0:GSD_WINDOW_MAX))
+            gsd_lnf_w(0) = 0d0
             call ud_int(cell, lo, up0, dn0)
             do j = 1, n - 1 - lo
                 call ud_int(cell, lo + j, up1, dn1)
-                lf(j) = lf(j - 1) + (log(max(up0, RTG_TINY)) - log(max(dn1, RTG_TINY)))
+                gsd_lnf_w(j) = gsd_lnf_w(j - 1) + (log(max(up0, RTG_TINY)) - log(max(dn1, RTG_TINY)))
                 up0 = up1
             end do
-            m = maxval(lf)
+            m = maxval(gsd_lnf_w(0:n - 1 - lo))
             sm = 0d0
             do j = 0, n - 1 - lo
-                sm = sm + exp(lf(j) - m)
+                sm = sm + exp(gsd_lnf_w(j) - m)
             end do
-            lnP = lf(n - 1 - lo) - (m + log(sm))
-            deallocate(lf)
+            lnP = gsd_lnf_w(n - 1 - lo) - (m + log(sm))
             if (present(diag)) diag(1:2) = (/dble(lo), lnP/)
             if (lnP >= LN_MIN) then
                 k = up0*exp(lnP)
@@ -6042,6 +6053,7 @@ module dust_charging
             if (z > dble(zt)) keep = keep - pe(j)
             me = me + pe(j)*z
         end do
+        keep = max(0d0, keep)               ! (round-off left -6e-17 where P(Z) lies wholly above zt: CODE B9 j)
         do j = 1, en
             z = dble(elo + j - 1)
             ve = ve + pe(j)*(z - me)**2

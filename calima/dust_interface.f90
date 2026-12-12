@@ -664,6 +664,7 @@ contains
         logical :: need_T, need_Z, dT_call, f22
         real(dp), dimension(-1:1) :: dg1
         real(dp), dimension(1:dinfo%nGroups) :: Npc
+        real(dp), dimension(-1:dinfo%nion_charges) :: cfb   ! a bin's Coulomb factors (contiguous: CODE B9 d)
 
         dT_call = rtg_dT_calls
         ! F22: no RT photons in the photo-active groups and no UV background -> every photon group of the charge and
@@ -759,8 +760,10 @@ contains
                 jc = max(-1, min(dinfo%nion_charges, coulomb_jmax))
                 do ii = 1, ndust
                     if (.not. dustbins_props(ii)%need_coulomb) cycle
-                    call compute_Coulomb_focusing_ions(ii, Tk, dinfo%Z_dust(ii), dinfo%Z_sigma(ii), jc, &
-                                                       dinfo%Coulomb_factor(ii,-1:jc), a_cm=dinfo%gsd_astar(ii))
+                    cfb(-1:jc) = dinfo%Coulomb_factor(ii,-1:jc)
+                    call compute_Coulomb_focusing_ions(ii, Tk, dinfo%Z_dust(ii), dinfo%Z_sigma(ii), jc, cfb(-1:jc), &
+                                                       a_cm=dinfo%gsd_astar(ii))
+                    dinfo%Coulomb_factor(ii,-1:jc) = cfb(-1:jc)
                     do jd = 1, ISRF_ND
                         if (ISRF_DCHARGE(jd) > jc) cycle
                         if (co%Dmode(ii) == 1) then

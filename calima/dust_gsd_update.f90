@@ -369,10 +369,10 @@ contains
                     call clean_stop()
                 end if
                 do
-                    read(u,'(A)') line
+                    read(u, '(A)', err=91, end=91) line
                     if (line(1:1) /= '#') exit
                 end do
-                read(line,*) nbuf(1:3)
+                read(line, *, err=91, end=91) nbuf(1:3)
             end if
             call node_bcast_i(nbuf, 3)
             stabs(ic)%nel = nbuf(1); stabs(ic)%nT = nbuf(2); stabs(ic)%na = nbuf(3)
@@ -384,13 +384,13 @@ contains
                 & stabs(ic)%iel(stabs(ic)%nel), zr(stabs(ic)%nel), ar(stabs(ic)%na))
             call node_alloc_r8_3(stabs(ic)%v, stabs(ic)%na, stabs(ic)%nT, stabs(ic)%nel)
             if (node_reader()) then
-                read(u,*) rho_t(1)
-                read(u,*) zr
-                read(u,*) stabs(ic)%lT
-                read(u,*) ar
+                read(u, *, err=91, end=91) rho_t(1)
+                read(u, *, err=91, end=91) zr
+                read(u, *, err=91, end=91) stabs(ic)%lT
+                read(u, *, err=91, end=91) ar
                 do ie = 1, stabs(ic)%nel
                     do it = 1, stabs(ic)%nT
-                        read(u,*) stabs(ic)%v(:, it, ie)
+                        read(u, *, err=91, end=91) stabs(ic)%v(:, it, ie)
                     end do
                 end do
                 close(u)
@@ -432,6 +432,10 @@ contains
             deallocate(zr, ar)
         end do
         call node_publish()
+        return
+91      write(*,*) 'ERROR: cannot read the GSD table ', trim(fname), &
+            & ' (truncated or malformed: merged audit CODE B9 c)'
+        call clean_stop()
     end subroutine read_sputtering_tables
 
     !------------------------------------------------------------
@@ -458,11 +462,11 @@ contains
                     call clean_stop()
                 end if
                 do
-                    read(u,'(A)') line
+                    read(u, '(A)', err=91, end=91) line
                     if (line(1:1) /= '#') exit
                 end do
                 nm = adjustl(line)
-                read(u,*) c
+                read(u, *, err=91, end=91) c
                 close(u)
             end if
             call node_bcast_r8(c, 9)
@@ -477,6 +481,10 @@ contains
             end if
         end do
         call read_quantile_row(dir)
+        return
+91      write(*,*) 'ERROR: cannot read the GSD table ', trim(fname), &
+            & ' (truncated or malformed: merged audit CODE B9 c)'
+        call clean_stop()
     end subroutine read_collision_tables
 
     ! gsd_flux_quantile.dat in dir (read_collision_tables; gsd_update_test)
@@ -496,22 +504,26 @@ contains
                 call clean_stop()
             end if
             do
-                read(u,'(A)') line
+                read(u, '(A)', err=91, end=91) line
                 if (line(1:1) /= '#') exit
             end do
-            read(line,*) nbuf(1)
+            read(line, *, err=91, end=91) nbuf(1)
         end if
         call node_bcast_i(nbuf, 1)
         allocate(uq(nbuf(1)))
         if (node_reader()) then
-            read(u,*) zr
-            read(u,*) uq
+            read(u, *, err=91, end=91) zr
+            read(u, *, err=91, end=91) uq
             close(u)
         end if
         call node_bcast_r8(zr, 3)
         call node_bcast_r8(uq, nbuf(1))
         call gsd_quantile_set(nbuf(1), zr(1), zr(2), zr(3), uq)
         deallocate(uq)
+        return
+91      write(*,*) 'ERROR: cannot read the GSD table ', trim(fname), &
+            & ' (truncated or malformed: merged audit CODE B9 c)'
+        call clean_stop()
     end subroutine read_quantile_row
 
     !------------------------------------------------------------

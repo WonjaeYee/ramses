@@ -221,7 +221,8 @@ contains
             call node_bcast_r8(buf, XB)
             if (buf(12) /= 1d0) then
                 if (say) write(*,*) 'ERROR: cannot read the GSD exchange constants ', trim(fname), ' (gsd_tables_dir): ', &
-                    & 'missing, or more than', GSD_NFORM, ' elements or', GSD_NVAP, ' vapour channels'
+                    & 'missing, truncated or malformed, or more than', GSD_NFORM, ' elements or', GSD_NVAP, &
+                    & ' vapour channels'
                 call clean_stop()
             end if
             call unpack_xconst(buf, xc(ic))
@@ -385,50 +386,50 @@ contains
                 if (index(line, '# material') == 1) mat = trim(line(12:))
                 cycle
             end if
-            read(line,*) key
+            read(line, *, err=91, end=91) key
             select case (trim(key))
             case ('rho')
-                read(line,*) key, buf(1)
+                read(line, *, err=91, end=91) key, buf(1)
             case ('formula')
-                read(line,*) key, n
+                read(line, *, err=91, end=91) key, n
                 if (n > GSD_NFORM .or. n < 1) then
                     bad = .true.
                     exit
                 end if
                 buf(2) = dble(n)
                 do k = 1, n
-                    read(u,'(A)') line
-                    read(line,*) sym, v1, v2
+                    read(u, '(A)', err=91, end=91) line
+                    read(line, *, err=91, end=91) sym, v1, v2
                     buf(16 + 8*(k-1) + 1) = dble(symbol_z(sym))
                     buf(16 + 8*(k-1) + 2) = v1
                     buf(16 + 8*(k-1) + 3) = v2
                 end do
             case ('m_F')
-                read(line,*) key, buf(3)
+                read(line, *, err=91, end=91) key, buf(3)
             case ('ramp')
-                read(line,*) key, buf(4), buf(5)
+                read(line, *, err=91, end=91) key, buf(4), buf(5)
             case ('esm26')
-                read(line,*) key, buf(6), buf(7)
+                read(line, *, err=91, end=91) key, buf(6), buf(7)
                 do k = 1, nint(buf(2))
-                    read(u,'(A)') line
-                    read(line,*) sym, b
+                    read(u, '(A)', err=91, end=91) line
+                    read(line, *, err=91, end=91) sym, b
                     do j = 1, nint(buf(2))
                         if (nint(buf(16 + 8*(j-1) + 1)) == symbol_z(sym)) buf(16 + 8*(j-1) + 4:16 + 8*(j-1) + 8) = b
                     end do
                 end do
             case ('vapour')
-                read(line,*) key, vname, buf(8), buf(9), n
+                read(line, *, err=91, end=91) key, vname, buf(8), buf(9), n
                 if (n > GSD_NVAP .or. n < 1) then
                     bad = .true.
                     exit
                 end if
                 buf(10) = dble(n)
                 do c = 1, n
-                    read(u,'(A)') line
-                    read(line,*) buf(16 + 8*GSD_NFORM + 6*(c-1) + 1:16 + 8*GSD_NFORM + 6*(c-1) + 6)
+                    read(u, '(A)', err=91, end=91) line
+                    read(line, *, err=91, end=91) buf(16 + 8*GSD_NFORM + 6*(c-1) + 1:16 + 8*GSD_NFORM + 6*(c-1) + 6)
                 end do
             case ('gate')
-                read(line,*) key, buf(11)
+                read(line, *, err=91, end=91) key, buf(11)
             case default
                 ! gd89 (the mirror's parity law): read, unused
                 v3 = 0d0
@@ -436,6 +437,8 @@ contains
         end do
         close(u)
         if (.not. bad .and. buf(1) > 0d0 .and. buf(2) >= 1d0 .and. buf(10) >= 1d0) buf(12) = 1d0
+        return
+91      close(u)                    ! a read error: an incomplete file, buf(12) stays 0 (merged audit CODE B9 c)
     end subroutine read_xfile
 
     subroutine unpack_xconst(buf, c)
