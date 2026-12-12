@@ -216,6 +216,11 @@ contains
                 return
             end if
             z = g * (target - x) / fx
+            if (z <= -1d0) then
+                ! the node's velocity is below round-off of x's: the edge is not reached (merged audit CODE B5)
+                gsd_advance = x + fx * t * phi1(g * t)
+                return
+            end if
             if (abs(z) < 1d-8) then
                 tau = (target - x) / fx
             else
@@ -494,6 +499,11 @@ contains
                 return
             end if
             z = g * (target - x) / fx
+            if (z <= -1d0) then
+                ! the node's velocity is below round-off of x's: the edge is not reached (merged audit CODE B5)
+                advance_g = x + fx * t * phi1(g * t)
+                return
+            end if
             if (abs(z) < 1d-8) then
                 tau = (target - x) / fx
             else

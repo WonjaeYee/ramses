@@ -538,8 +538,10 @@ contains
             qR = 0d0; qL = 0d0
             if (i < nb) qR = (N(i+1) / ch%da(i+1)) / dens
             if (i > 1) qL = (N(i-1) / ch%da(i-1)) / dens
-            eR_(i) = max(0d0, 1d0 - qR / GSD_EPS)
-            eL_(i) = max(0d0, 1d0 - qL / GSD_EPS)
+            ! (tested before dividing: q ~ 1e302 next to a bin that survived an explosion with N ~ 1e-300 would
+            ! overflow q / GSD_EPS; the same values: merged audit CODE B5)
+            if (qR < GSD_EPS) eR_(i) = 1d0 - qR / GSD_EPS
+            if (qL < GSD_EPS) eL_(i) = 1d0 - qL / GSD_EPS
         end do
         do i = 1, nb
             if (N(i) <= 0d0) cycle
