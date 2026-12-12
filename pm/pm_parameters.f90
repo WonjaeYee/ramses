@@ -79,7 +79,7 @@ module pm_parameters
   ! 'clump': PHEW clump finder + flag_formation_sites, once per coarse step (create_sink)
   ! 'cell' : per-cell criteria at nlevelmax_sink, every fine step (sink_formation_fine)
   character(LEN=15)::sink_formation='clump'
-  logical::sf_jeans_turb=.true.             ! 'cell': Jeans length with c_s^2 and the cell-scale velocity
+  logical::sf_jeans_turb=.false.            ! 'cell': Jeans length with c_s^2 and the cell-scale velocity
                                             ! dispersion (Federrath & Klessen 2012 eq. 36); .false.: thermal only
   real(dp)::sink_excl_racc=2.0d0            ! 'cell': no formation within this many accretion radii
                                             ! (ir_cloud*dx_min) of an accreting sink or of another newborn
