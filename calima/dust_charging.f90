@@ -198,6 +198,12 @@ module dust_charging
 #if NGSD > 0
     type(RTGroupTable), allocatable, save :: rtr(:)   ! NGSD=1: the radius tables of the GSD chains (rtgroups_gsd_read)
     integer, save :: gsd_gen = 0                      ! ... and the fills' generation counter (one per set_cell)
+    ! F22 on the photo-active groups (rtgroups_gsd_photo): the photo-threshold [eV] and the groups above it (not
+    ! allocated: every group); the photodesorption band's lower edge [eV] and the scan's radii per bin
+    real(dp), save :: gsd_photo_e = 0d0
+    logical, allocatable, save :: gsd_photo_active(:)
+    real(dp), parameter :: GSD_PD_BAND_LO = 5.6d0
+    integer, parameter :: GSD_PHOTO_SCAN = 256
 #endif
     real(dp), save :: exp_m745 = -1d0                 ! exp(-745d0) (run time, first use), the clamp of the repulsive Coulomb terms (P8)
     real(dp), save :: ri_hlnm(RTG_NRI) = 0d0          ! 0.5 ln(RI_MASS), set at init
@@ -314,6 +320,7 @@ module dust_charging
               rtgroups_gsd_as_bin
     public :: rtgroups_gsd_material, rtgroups_gsd_bin_radii, rtgroups_gsd_explosion, rtgroups_gsd_disruption
     public :: rtgroups_gsd_cap, rtgroups_gsd_pz_set
+    public :: rtgroups_gsd_photo, gsd_photo_e, gsd_photo_active, GSD_PD_BAND_LO, GSD_PHOTO_SCAN
     public :: rtgroups_gsd_pz, rtgroups_gsd_dz, rtgroups_gsd_jtilde
 #ifdef RTZ
     public :: rtgroups_gsd_neff, rtgroups_gsd_ions
@@ -5216,6 +5223,57 @@ module dust_charging
         ri_hlnm = 0.5d0*log(RI_MASS)
         call node_publish()   ! the radius tables are filled
     end subroutine rtgroups_gsd_bins
+
+    subroutine rtgroups_gsd_photo(nb, ib, ebin)
+        ! F22 on the photo-active groups (the UV groups, the user's choice of 2026-12-11): gsd_photo_e [eV], the
+        ! photo-threshold, and gsd_photo_active(1:nG), the groups whose upper bound L1 exceeds it (dust_interface's
+        ! gsd_precool: a cell is F22 when these groups are empty and G0_background <= 0). gsd_photo_e is the smaller of
+        ! the photodesorption band's lower edge GSD_PD_BAND_LO (RTZ's G0_total sums the groups whose mean energy lies
+        ! in (5.6, 13.6) eV) and the photoemission threshold of a neutral grain, IP(Z = 0, a) = W + e^2/a (1/2 +
+        ! 2 (3 A)/a) (WDB06 eq. 2 with the size term of the tables' kernels), minimised per GSD bin ib(1:nb)
+        ! (ebin(k), if given) over GSD_PHOTO_SCAN radii from its lower to its upper edge table (uniform in ln a,
+        ! both edges exact). The mirror computes the same (pyCALIMA gsd.charging.photo_threshold,
+        ! AreaNodeCharging.photo_threshold; gsd.cell.photo_active). Called once, after rtgroups_gsd_bins.
+        ! Photodetachment from Z < 0 is left out (the user's decision of 2026-12-11): from the most negative charge
+        ! the solver allows, Zmin, it needs only ~0.85 eV on silicate near 1.1 nm (Zmin = -3), which would keep the IR
+        ! group (0.1-1 eV) active in every layout (s14, carbon7, the p5 bench). In cold and hot cells without UV its
+        ! effect is nil: with only the IR group filled (N_1 = 1e-2 and 1e2 cm^-3) against no photons, on s14's
+        ! silicate bin 0 at 1.05-1.6 nm (this U grid), <Z> and Gamma are identical in double precision at 15 K (n_e
+        ! 1e-3 cm^-3), 80 K (0.024), 3e5 K, 1e6 K and 1e7 K, as P(Zmin) underflows. In warm ionised gas, where
+        ! electron capture takes the small grains to Zmin, it is not: at a ~ 1.1 nm, |d<Z>| is 7.5e-3 (N_1 = 1) and
+        ! 0.16 (N_1 = 1e2) at 8e3 K (n_e 0.1), 1.5e-3 and 0.12 at 3e4 K, 1e-5 and 1.28 at 1e5 K (n_e 1), Gamma below
+        ! 3e-19 erg/s per grain: such a cell with IR photons only and no UV background is F22, its IR group zeroed in
+        ! the charge (CALIMA_GSD_dev studies/decisions_20261210, the follow-up of 2026-12-11).
+        implicit none
+        integer, intent(in) :: nb, ib(nb)
+        real(dp), intent(out), optional :: ebin(nb)
+        integer :: k, j
+        real(dp) :: la, lb, a, e2a, eb
+        gsd_photo_e = GSD_PD_BAND_LO
+        do k = 1, nb
+            associate (t => rtg(ib(k)))
+            la = log(rtr(t%r1)%a)
+            lb = log(rtr(t%r1 + t%nr - 1)%a)
+            eb = huge(1d0)
+            do j = 0, GSD_PHOTO_SCAN - 1
+                if (j == 0) then
+                    a = rtr(t%r1)%a
+                else if (j == GSD_PHOTO_SCAN - 1) then
+                    a = rtr(t%r1 + t%nr - 1)%a
+                else
+                    a = exp(la + dble(j) * ((lb - la) / dble(GSD_PHOTO_SCAN - 1)))
+                end if
+                e2a = RTG_ESTATC**2 / a / RTG_EV2ERG
+                eb = min(eb, t%W + 0.5d0 * e2a + 2d0 * e2a * (0.3d-8 / a))
+            end do
+            if (present(ebin)) ebin(k) = eb
+            gsd_photo_e = min(gsd_photo_e, eb)
+            end associate
+        end do
+        if (allocated(gsd_photo_active)) deallocate(gsd_photo_active)
+        allocate(gsd_photo_active(rtg(ib(1))%nG))
+        gsd_photo_active = rtg(ib(1))%L1 > gsd_photo_e
+    end subroutine rtgroups_gsd_photo
 
     subroutine rtgroups_gsd_as_bin(ii, ir)
         ! Bin ii becomes an ordinary (staging) bin on radius table ir: the table at its own radius, with the start-up

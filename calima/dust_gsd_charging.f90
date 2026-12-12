@@ -16,7 +16,8 @@
 ! 2 silicate) one for all its radii.
 !
 ! Mirror: pyCALIMA gsd.closures.area_node (a*, w), gsd.charging.AreaNodeCharging (the tables, the blend at a*).
-! Empty at NGSD=0. gsd_update_test's operations 15-23 (gsd_charge_test_op, through dust_gsd_update's gsd_test_op):
+! Empty at NGSD=0. gsd_update_test's operations 15-23 and 37 (gsd_charge_test_op, through dust_gsd_update's
+! gsd_test_op):
 !   15                                 -> per bin: a*, w, the area pi w a*^2
 !   16 nfile; nfile lines, one radius table each; the radii per bin (nb)   -> per bin: dust_charging's node set-up at
 !                                         a* (rtgroups_gsd_info: the bracket, w_ln, cl, ch, W, Zmin, Zmax, the
@@ -38,6 +39,8 @@
 !                                         line 'k D_1 .. D_zt' as the run takes them: k 1, the P(Z) within GSD_NPZ
 !                                         charges; k 2, wider, staging's Gaussian at the solve's <Z>, sigma
 !   23 nset; per line 'material a G0 T n_e n_eff'  -> the charge without local photons (dust_gsd_isrf_test_op)
+!   37                                 -> after an op 16 of the case's chain: F22's photo-threshold [eV] and each
+!                                         bin's (rtgroups_gsd_photo), a line; the photo-active groups (1/0), a line
 ! The disruption law (a law line as dust_gsd_update's operations 31-33), after an op 16 of the case's chain:
 !   34 nset; a law line; op 17's cell sets      -> per set the precool's samples (gsd_disruption_samples) from the
 !                                         nodes' solves (LG5 where it fits and rtg_lattice, else the full solve; cold):
@@ -94,7 +97,8 @@ contains
     subroutine gsd_charge_init(myid, groupL0, groupL1, nGroups)
         use dust_commons, only: gsd_tables_dir, dust_ion_recombination
         use dust_gsd_update, only: gsd_nchain, gsd_chain_of, gsd_law_set
-        use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_radius, rtgroups_gsd_material
+        use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_radius, rtgroups_gsd_material, &
+            & rtgroups_gsd_photo, gsd_photo_e, gsd_photo_active
         use dust_gsd_isrf, only: gsd_isrf_init
         use dustbin_types, only: GSD_XMAX
         integer, intent(in) :: myid, nGroups
@@ -184,6 +188,8 @@ contains
             deallocate(rad)
         end do
         call rtgroups_gsd_bins(k, ib(1:k), r1(1:k), nr(1:k))
+        ! F22's photo-active groups (rtgroups_gsd_photo: the UV groups, the user's choice of 2026-12-11)
+        call rtgroups_gsd_photo(k, ib(1:k))
         ! the charge without local photons (dust_gsd_isrf): the tables of the chains' materials, with the alpha planes
         ! for the grain-assisted recombination
         mats = 0
@@ -205,6 +211,8 @@ contains
                     & nr(j + 1:j + ch%nb)
                 j = j + ch%nb
             end do
+            write(*,'(A,F10.6,A,*(L2))') '   F22 photo-threshold', gsd_photo_e, ' eV; photo-active groups', &
+                & gsd_photo_active
         end if
     contains
         subroutine misfit(jc, ibin, edge)
@@ -415,7 +423,7 @@ contains
     end subroutine gsd_disruption_samples
 
     !------------------------------------------------------------
-    ! gsd_update_test's operations 15-17, 19, 22 and 23 (module header) on the case's chain ch and state (N, M)
+    ! gsd_update_test's operations 15-17, 19, 22, 23 and 37 (module header) on the case's chain ch and state (N, M)
     !------------------------------------------------------------
     subroutine gsd_charge_test_op(op, u_in, u_out, ch, N, M)
         use dust_commons, only: gsd_tables_dir
@@ -423,7 +431,8 @@ contains
         use dust_charging, only: rtgroups_gsd_read, rtgroups_gsd_bins, rtgroups_gsd_node, rtgroups_gsd_info, &
             & rtgroups_solve_lg, rtgroups_solve_bin, rtgroups_lg_fits, RTGState, RTGResult, RTG_ALPHA_NONE, ISRF_ND, &
             & rtgroups_gsd_explosion, rtgroups_gsd_bin_radii, rtgroups_gsd_pz, rtgroups_gsd_dz, &
-            & compute_Coulomb_focusing_ions, rtgroups_gsd_disruption, rtgroups_gsd_cap, RTG_ALPHA_GAUSS, RTG_NRI
+            & compute_Coulomb_focusing_ions, rtgroups_gsd_disruption, rtgroups_gsd_cap, RTG_ALPHA_GAUSS, RTG_NRI, &
+            & rtgroups_gsd_photo, gsd_photo_e, gsd_photo_active
         use dust_commons, only: rtg_lattice
         use dust_gsd_sinks, only: gsd_law_t
         use dustbin_types, only: GSD_NPZ, GSD_XMAX
@@ -664,6 +673,13 @@ contains
                     write(u_out,'(*(ES26.17E3))') pzt(1:npz)
                 end do
             end do
+        case (37)
+            ! F22's photo-threshold and photo-active groups of the case's chain (rtgroups_gsd_photo), after an op 16
+            read(u_in,*)
+            write(u_out,'(A,I3)') 'op', op
+            call rtgroups_gsd_photo(nb, (/(i, i = 1, nb)/), q(1:nb))
+            write(u_out,'(*(ES26.17E3))') gsd_photo_e, q(1:nb)
+            write(u_out,'(*(I2))') merge(1, 0, gsd_photo_active)
         case (23)
             ! the charge without local photons (dust_gsd_isrf): both materials' tables in gsd_tables_dir, with alpha
             call gsd_isrf_init(myid, (/1, 2/), 18)

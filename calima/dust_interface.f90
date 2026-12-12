@@ -622,12 +622,16 @@ contains
         ! the local field G0_total, the gas T).
         ! The cooling solver's T(1 +- 1e-5) calls (rtg_dT_calls) keep the substep's a*, w, T_d and emission; the charge
         ! is served (charge_rtgroups) and the collisional heating taken at their T_gas.
-        ! F22 (the user's decision of 2026-12-10; notes/staging_findings.md F22): a cell without RT photons (every group
-        ! at or below dinfo%smallNp) and without a UV background (G0_background 0) has no photoprocess. Its charge is
-        ! collisional only: charge_rtgroups solves it with no photons (Npc = 0), not from the compact table, so it has
-        ! no photoemission and no photoelectric heating (Gamma = 0), and its P(Z), cap and samples are the solve's;
-        ! the Coulomb-explosion samples take no photons; the bare fraction has no photodesorption (gsd_bare_fraction's
-        ! dark: no ice-free surface below 100 K). T_d keeps the CMB (and the groups' absorbed power, at most smallNp's).
+        ! F22 (the user's decision of 2026-12-10; notes/staging_findings.md F22): a cell without RT photons (every
+        ! photo-active group at or below dinfo%smallNp: dust_charging's gsd_photo_active, the UV groups, the user's
+        ! choice of 2026-12-11, so the IR group alone does not count; rtgroups_gsd_photo has the threshold and why
+        ! photodetachment is left out of it) and without a UV background (G0_background 0) has no photoprocess. Its
+        ! charge is collisional only: charge_rtgroups solves it with no photons in any group (Npc = 0), not from the
+        ! compact table, so it has no photoemission and no photoelectric heating (Gamma = 0), and its P(Z), cap and
+        ! samples are the solve's; the Coulomb-explosion samples take no photons; the bare fraction has no
+        ! photodesorption (gsd_bare_fraction's dark: no ice-free surface below 100 K). T_d keeps the CMB and every
+        ! group's absorbed power (dinfo%Erad: the masked groups', such as the IR group's; the others' at most
+        ! smallNp's).
         ! With a UV background and no RT photons the charge is the compact table at the background's G0, as before.
         use dust_gsd_update, only: gsd_nchain, chains, chain_d1, gsd_law_on, chain_law
         use dust_gsd_exchange, only: gsd_bare_fraction, gsd_growth_stick, gsd_growth_vbar
@@ -635,7 +639,7 @@ contains
         use dust_gsd_charging, only: gsd_area_nodes
         use dust_gsd_optics, only: gsd_tdust, gsd_bg_power
         use dust_cooling, only: CollHeatPre, coll_heating_prepare, coll_heating_eval, bh80_unit_flux
-        use dust_charging, only: compute_Coulomb_focusing_ions, ISRF_DCHARGE
+        use dust_charging, only: compute_Coulomb_focusing_ions, ISRF_DCHARGE, gsd_photo_active
         use dust_surface_chemistry, only: grain_h2_formation_rate
         use rt_parameters, only: rt_isIR
         use dust_commons, only: sigca_dust
@@ -662,8 +666,13 @@ contains
         real(dp), dimension(1:dinfo%nGroups) :: Npc
 
         dT_call = rtg_dT_calls
-        ! F22: no RT photons and no UV background -> the photon groups of the charge and the samples are empty
-        f22 = all(Np .le. dinfo%smallNp) .and. dinfo%G0_background <= 0d0
+        ! F22: no RT photons in the photo-active groups and no UV background -> every photon group of the charge and
+        ! the samples is empty
+        if (allocated(gsd_photo_active)) then
+            f22 = all(Np .le. dinfo%smallNp .or. .not. gsd_photo_active) .and. dinfo%G0_background <= 0d0
+        else
+            f22 = all(Np .le. dinfo%smallNp) .and. dinfo%G0_background <= 0d0
+        end if
         Npc = Np
         if (f22) Npc = 0d0
         do ii = 1, ndust
