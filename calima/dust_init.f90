@@ -212,6 +212,30 @@ module dust_init
             if(myid==1)write(*,*)'Error: tva_test_mode is not available with NGSD=1'
             check_params_dust=.false.
         end if
+        ! SN-shock destruction, the stellar injection (SNII, SNIa, AGB winds) and SN shattering have no GSD
+        ! counterpart: the staging hooks change the bins' mass at constant number (or nothing at all: no caller in
+        ! this tree reaches dust_shock_destruction, and dust_shattering_SN is read and used nowhere), which can move
+        ! M/N out of the bin. NGSD=1 has no SN destruction of dust yet (merged audit CODE D1)
+        if (dust_SNdest) then
+            if(myid==1)write(*,*)'Error: dust_SNdest is not available with NGSD=1 (no SN-shock destruction yet)'
+            check_params_dust=.false.
+        end if
+        if (dust_inSN) then
+            if(myid==1)write(*,*)'Error: dust_inSN is not available with NGSD=1 (no SNII dust injection yet)'
+            check_params_dust=.false.
+        end if
+        if (dust_inSNIa) then
+            if(myid==1)write(*,*)'Error: dust_inSNIa is not available with NGSD=1 (no SNIa dust injection yet)'
+            check_params_dust=.false.
+        end if
+        if (dust_inSW) then
+            if(myid==1)write(*,*)'Error: dust_inSW is not available with NGSD=1 (no AGB-wind dust injection yet)'
+            check_params_dust=.false.
+        end if
+        if (dust_shattering_SN) then
+            if(myid==1)write(*,*)'Error: dust_shattering_SN is not available with NGSD=1 (no SN shattering yet)'
+            check_params_dust=.false.
+        end if
         ! Thermal sputtering is the GSD remap (calima/dust_gsd_update.f90): neutral grains (the mirror's
         ! erosion_rate has no grain charge; process 5's DESIGN, M9), the RM2026 yields in gsd_tables_dir
         if (dust_sputtering .and. dust_sputtering_charge) then
