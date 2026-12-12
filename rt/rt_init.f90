@@ -177,6 +177,7 @@ SUBROUTINE read_rt_params(nml_ok)
 #endif
 !-------------------------------------------------------------------------
   namelist/rt_params/rt_star, rt_esc_frac, rt_flux_scheme, rt_smooth     &
+       & ,rt_second_order, rt_slope_type, rt_time_trace, rt_divf_gate    &
        & ,rt_is_outflow_bound, rt_TConst, rt_courant_factor              &
        & ,rt_c_fraction, rt_nsubcycle, rt_otsa, sedprops_update          &
        & ,rt_c_ramp_nstep, rt_c_ramp_start                               &
@@ -299,6 +300,15 @@ SUBROUTINE read_rt_params(nml_ok)
         if(myid==1) write(*,114) rt_c_ramp_start,                              &
              rt_c_fraction_tgt(nlevelmax), rt_c_ramp_nstep
      endif
+  endif
+
+  if(rt_second_order) then
+     if(rt_slope_type /= 1 .and. rt_slope_type /= 2 .and. rt_slope_type /= 3) then
+        if(myid==1) write(*,*) 'Error: rt_slope_type must be 1 (minmod), 2 (moncen), or 3 (isotropic unsplit), got ', rt_slope_type
+        call clean_stop
+     endif
+     if(myid==1) write(*,'(A,I1,A,L1)') ' [RT] 2nd-order MUSCL-Hancock enabled: rt_slope_type=', &
+          rt_slope_type, ' rt_time_trace=', rt_time_trace
   endif
 
   ! Print a message if using level-variable speed of light

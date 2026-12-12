@@ -115,11 +115,15 @@ SUBROUTINE rt_set_uold(ilevel)
         do i=1,active(ilevel)%ngrid
            icell=active(ilevel)%igrid(i)+iskip
            ! No negative photon densities:
-           rtuold(icell,iGroups(ig)) = max(rtuold(icell,iGroups(ig)),smallNp)
+           if(rtuold(icell,iGroups(ig)) .lt. smallNp) then
+              rt_nfloor_hits = rt_nfloor_hits + 1
+              rtuold(icell,iGroups(ig)) = smallNp
+           endif
            Npc=rtuold(icell,iGroups(ig))*rt_c(ilevel)
            ! Reduced flux, should always be .le. 1
            fred = sqrt(sum((rtuold(icell,iGroups(ig)+1:iGroups(ig)+ndim))**2))/Npc
            if(fred .gt. 1d0) then ! Too big so normalize flux to one
+              rt_nrescale_hits = rt_nrescale_hits + 1
               rtuold(icell,iGroups(ig)+1:iGroups(ig)+ndim) &
                    = rtuold(icell,iGroups(ig)+1:iGroups(ig)+ndim)/fred
            endif

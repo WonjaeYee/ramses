@@ -232,6 +232,8 @@ SUBROUTINE rt_solve_cooling(T2, xion, Np, Fp, p_gas, dNpdt, dFpdt        &
   real(dp),dimension(1:ndim, 1:nGroups):: dFp
   real(dp),dimension(1:ndim):: dp_gas
   integer::i, ia, ig, nAct, nAct_next, loopcnt, code
+  integer::step_floor_hits, step_rescale_hits
+  real(dp)::dNp_raw, fred_chk
   integer,dimension(1:nvector):: indAct              ! Active cell indexes
   real(dp)::one_over_rt_c_cgs, one_over_egy_IR_erg, one_over_x_FRAC
   real(dp)::one_over_Np_FRAC, one_over_Fp_FRAC, one_over_T_FRAC
@@ -312,6 +314,9 @@ SUBROUTINE rt_solve_cooling(T2, xion, Np, Fp, p_gas, dNpdt, dFpdt        &
            loopCodes(code) = loopCodes(code)+1
            cycle
         endif
+        ! Accumulate committed-substep floor/rescale diagnostics (rt_smooth path)
+        rt_nfloor_hits   = rt_nfloor_hits   + step_floor_hits
+        rt_nrescale_hits = rt_nrescale_hits + step_rescale_hits
         ! Update the cell state (advance the time by ddt):
         T2(i)     = T2(i) + dT2
         xion(:,i) = xion(:,i) + dXion(:)
@@ -389,6 +394,8 @@ contains
 #endif
     !---------------------------------------------------------------------
     dt_ok=.false.
+    step_floor_hits = 0
+    step_rescale_hits = 0
     nHe=0.25*nH(icell)*Y/X  !         Helium number density
     ! U contains the original values, dU the updated ones:
     dT2=T2(icell) ; dXion(:)=xion(:,icell) ; dNp(:)=Np(:,icell)
@@ -624,15 +631,16 @@ contains
 
        dmom(1:nDim)=0d0
        do igroup=1,nGroups  ! ------------------- Do the update of N and F
-          dNp(igroup)= MAX(smallNp,                                      &
-                        (ddt(icell)*(recRad(igroup)+dNpdt(igroup,icell)) &
+          dNp_raw = (ddt(icell)*(recRad(igroup)+dNpdt(igroup,icell)) &
                                     +dNp(igroup))                        &
 #ifdef CALIMA
                         / (1d0+ddt(icell)*(phAbs(igroup)                  &
-                                           +dustAbs_den(igroup))))
+                                           +dustAbs_den(igroup)))
 #else
-                        / (1d0+ddt(icell)*phAbs(igroup)))
+                        / (1d0+ddt(icell)*phAbs(igroup))
 #endif
+          if (dNp_raw .lt. 0.0d0) step_floor_hits = step_floor_hits + 1
+          dNp(igroup)= MAX(smallNp, dNp_raw)
 
           dUU = ABS(dNp(igroup)-Np(igroup,icell))                        &
                 /(Np(igroup,icell)+Np_MIN) * one_over_Np_FRAC
@@ -651,6 +659,8 @@ contains
                   /(1d0+ddt(icell)*(phAbs(igroup)+phSc(igroup)))
 #endif
           end do
+          fred_chk = sqrt(sum(dFp(:,igroup)**2)) / (dNp(igroup)*rt_c_cgs(ilevel))
+          if (fred_chk .gt. 1.0d0 + 1.0d-12) step_rescale_hits = step_rescale_hits + 1
           call reduce_flux(dFp(:,igroup),dNp(igroup)*rt_c_cgs(ilevel))
 
           do idim=1,nDim
@@ -828,6 +838,7 @@ contains
           dNp(iIR) = dNp(iIR) - dE_T * one_over_egy_IR_erg
 
           dT2 = max(T2_min_fix,dT2)
+          if (dNp(iIR) .lt. 0.0d0) step_floor_hits = step_floor_hits + 1
           dNp(iIR) = max(dNp(iIR), smallNp)
           ! 10% rule for photon density:
           dUU = ABS(dNp(iIR)-Np(iIR,icell)) / (Np(iIR,icell)+Np_MIN)     &
@@ -843,6 +854,8 @@ contains
           endif
           fracMax=MAX(fracMax,dUU)
           TK=dT2*mu
+          fred_chk = sqrt(sum(dFp(:,iIR)**2)) / (dNp(iIR)*rt_c_cgs(ilevel))
+          if (fred_chk .gt. 1.0d0 + 1.0d-12) step_rescale_hits = step_rescale_hits + 1
           call reduce_flux(dFp(:,iIR),dNp(iIR)*rt_c_cgs(ilevel))
        endif
     endif
