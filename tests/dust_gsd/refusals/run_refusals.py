@@ -6,7 +6,8 @@ control run (the same case, nothing changed) must reach its first step with no e
 pass by the case failing for another reason; it is stopped after its first steps.
 
 - The switches (calima/dust_init.f90, check_params_dust; merged audit CODE D1): dust_SNdest, dust_inSN, dust_inSNIa,
-  dust_inSW, dust_shattering_SN, each added to &CALIMA_PARAMS.
+  dust_inSW, dust_shattering_SN, each added to &CALIMA_PARAMS; and (CODE C4) gsd_coulomb_explosion=.false. with the
+  field emission left on (its default: the emission needs the explosion's samples).
 - The table contract (calima/dust_gsd_optics.f90, gsd_optics_init; merged audit CODE B2): a copy of TABLES (every
   file a symlink) where one table is another layout's of the same bin count, or lacks its contract:
   - tdust_edges: chain 2's T_d table is chain 1's (the same two bins on other edges);
@@ -37,6 +38,9 @@ import ps_run  # noqa: E402
 # (label, the &CALIMA_PARAMS lines, the error line it must print)
 SWITCHES = [(s, f"{s}=.true.\n", rf"Error: {s} is not available with NGSD=1")
             for s in ("dust_SNdest", "dust_inSN", "dust_inSNIa", "dust_inSW", "dust_shattering_SN")]
+# the field emission (on by default) without the Coulomb explosion, whose samples it erodes along (CODE C4)
+SWITCHES.append(("emission_no_explosion", "gsd_coulomb_explosion=.false.\n",
+                 r"Error: gsd_field_emission needs gsd_coulomb_explosion"))
 
 
 def _same(src):

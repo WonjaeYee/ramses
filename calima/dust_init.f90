@@ -294,6 +294,15 @@ module dust_init
             if(myid==1)write(*,*)'Error: NGSD=1 with RT needs RTZ (the RT cooling without RTZ carries no GSD state)'
             check_params_dust=.false.
 #endif
+            ! The field emission erodes along the disruption law's samples, which the precool computes for the
+            ! Coulomb explosion only (gsd_cell_update emits inside the explosion's branch): without the explosion it
+            ! would be off without a word. Refused, as the mirror refuses 'emission' without 'explosion' (merged
+            ! audit CODE C4)
+            if (gsd_field_emission .and. .not. gsd_coulomb_explosion .and. trim(gsd_disruption_law) == 'seam') then
+                if(myid==1)write(*,*)'Error: gsd_field_emission needs gsd_coulomb_explosion (the disruption law''s ', &
+                    & 'samples come with the explosion): set gsd_field_emission=.false. too'
+                check_params_dust=.false.
+            end if
         end if
 #endif
         ! Accretion and sublimation are the growth law by the remap (calima/dust_gsd_exchange.f90, process 3b): the
