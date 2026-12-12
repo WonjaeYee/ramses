@@ -687,6 +687,317 @@ END SUBROUTINE hlld
 !###########################################################
 !###########################################################
 !###########################################################
+SUBROUTINE lhlld(qleft,qright,fgdnv)
+  USE hydro_parameters
+  USE const
+  ! Low-Mach HLLD Riemann solver (Minoshima & Miyoshi, 2021, JCP, 446, 110639)
+  ! Uses RAMSES's standard wave-speed bounds and scales the fast-mode acoustic
+  ! pressure-dissipation term in Ptotstar by phi = M*(2-M), reverting to full
+  ! HLLD (phi=1) across strong total-pressure jumps (shocks).
+  IMPLICIT NONE
+  REAL(dp),DIMENSION(1:nvar)::qleft,qright
+  REAL(dp),DIMENSION(1:nvar+1)::fgdnv
+  REAL(dp)::SL,SR,SAL,SAR
+  REAL(dp)::entho,A,sgnm
+  REAL(dp)::rl,pl,ul,vl,wl,cl,ecinl,emagl,etotl,ptotl,vdotbl,bl,el
+  REAL(dp)::rr,pr,ur,vr,wr,cr,ecinr,emagr,etotr,ptotr,vdotbr,br,er
+  REAL(dp)::cfastl,calfvenl,rcl,rstarl,vstarl,wstarl,bstarl,cstarl,vdotbstarl
+  REAL(dp)::cfastr,calfvenr,rcr,rstarr,vstarr,wstarr,bstarr,cstarr,vdotbstarr
+  REAL(dp)::sqrrstarl,etotstarl,etotstarstarl
+  REAL(dp)::sqrrstarr,etotstarr,etotstarstarr
+  REAL(dp)::ustar,ptotstar,estar,vstarstar,wstarstar,bstarstar,cstarstar,vdotbstarstar
+  REAL(dp)::ro,uo,vo,wo,bo,co,ptoto,etoto,vdotbo
+  REAL(dp)::einto,eintl,eintr,eintstarr,eintstarl
+  REAL(dp)::v2l,v2r,dv2,mach,phi
+
+#if NVAR>NHYDRO+NENER
+  INTEGER ::ivar
+#endif
+#if NENER>0
+  INTEGER ::irad
+  REAL(dp),dimension(1:nener)::erado,eradl,eradr
+  REAL(dp),dimension(1:nener)::eradstarl,eradstarr
+#endif
+  entho = one/(gamma-one)
+
+  ! Enforce continuity of normal component
+  A=half*(qleft(4)+qright(4))
+  sgnm=sign(one,A)
+  qleft(4)=A; qright(4)=A
+
+  ! Left variables
+  rl=qleft(1); Pl=qleft(2); ul=qleft(3)
+  vl=qleft(5); Bl=qleft(6); wl=qleft(7); Cl=qleft(8)
+  v2l   = ul*ul+vl*vl+wl*wl
+  ecinl = half*v2l*rl
+  emagl = half*(A*A+Bl*Bl+Cl*Cl)
+  etotl = Pl*entho+ecinl+emagl
+  Ptotl = Pl + emagl
+  vdotBl= ul*A+vl*Bl+wl*Cl
+#if NENER>0
+  do irad = 1,nener
+     eradl(irad) = qleft(nhydro+irad)/(gamma_rad(irad)-1.0d0)
+     etotl = etotl + eradl(irad)
+     Ptotl = Ptotl + qleft(nhydro+irad)
+  end do
+#endif
+  eintl=Pl*entho
+
+  ! Right variables
+  rr=qright(1); Pr=qright(2); ur=qright(3)
+  vr=qright(5); Br=qright(6); wr=qright(7); Cr=qright(8)
+  v2r   = ur*ur+vr*vr+wr*wr
+  ecinr = half*v2r*rr
+  emagr = half*(A*A+Br*Br+Cr*Cr)
+  etotr = Pr*entho+ecinr+emagr
+  Ptotr = Pr + emagr
+  vdotBr= ur*A+vr*Br+wr*Cr
+#if NENER>0
+  do irad = 1,nener
+     eradr(irad) = qright(nhydro+irad)/(gamma_rad(irad)-1.0d0)
+     etotr = etotr + eradr(irad)
+     Ptotr = Ptotr + qright(nhydro+irad)
+  end do
+#endif
+  eintr=Pr*entho
+
+  ! Find the largest eigenvalues in the normal direction to the interface
+  CALL find_speed_fast(qleft ,cfastl)
+  CALL find_speed_fast(qright,cfastr)
+
+  ! Compute HLL wave speed (same bounds as hlld)
+  SL=min(ul,ur)-max(cfastl,cfastr)
+  SR=max(ul,ur)+max(cfastl,cfastr)
+
+  ! Compute lagrangian sound speed
+  rcl=rl*(ul-SL)
+  rcr=rr*(SR-ur)
+
+  ! Low-Mach dissipation scaling factor (Minoshima & Miyoshi 2021)
+  ! lowmach_mode=0: lab-frame max(|V_L|,|V_R|)/c_fast (default)
+  ! lowmach_mode=1: Galilean-invariant jump max(|V_R - V_L|/c_fast, lowmach_mfloor)
+  ! Revert to full HLLD (phi=1) across compressive total-pressure jumps (shared shock sensor).
+  if(lowmach_mode==1)then
+     dv2  = (ur - ul)**2 + (vr - vl)**2 + (wr - wl)**2
+     mach = min(one, max(sqrt(dv2) / max(max(cfastl, cfastr), smallc), lowmach_mfloor))
+  else
+     mach = min(one, sqrt(max(v2l, v2r)) / max(max(cfastl, cfastr), smallc))
+  endif
+  phi  = mach * (two - mach)
+  if(abs(Ptotl - Ptotr) > shock_pjump * min(Ptotl, Ptotr) .and. (ul - ur) > zero) phi = one
+
+  ! Compute acoustic star state with low-Mach pressure dissipation scaling
+  ustar   =(rcr*ur   +rcl*ul   +    (Ptotl-Ptotr))/(rcr+rcl)
+  Ptotstar=(rcr*Ptotl+rcl*Ptotr+phi*rcl*rcr*(ul-ur))/(rcr+rcl)
+
+  ! Left star region variables
+  rstarl=rl*(SL-ul)/(SL-ustar)
+  estar =rl*(SL-ul)*(SL-ustar)-A**2
+  el    =rl*(SL-ul)*(SL-ul   )-A**2
+#if NENER>0
+  do irad = 1,nener
+     eradstarl(irad)=eradl(irad)*(SL-ul)/(SL-ustar)
+  end do
+#endif
+  eintstarl=eintl*(SL-ul)/(SL-ustar)
+  if(abs(estar)<1e-4*A**2)then
+     vstarl=vl
+     Bstarl=Bl
+     wstarl=wl
+     Cstarl=Cl
+  else
+     vstarl=vl-A*Bl*(ustar-ul)/estar
+     Bstarl=Bl*el/estar
+     wstarl=wl-A*Cl*(ustar-ul)/estar
+     Cstarl=Cl*el/estar
+  endif
+  vdotBstarl=ustar*A+vstarl*Bstarl+wstarl*Cstarl
+  etotstarl=((SL-ul)*etotl-Ptotl*ul+Ptotstar*ustar+A*(vdotBl-vdotBstarl))/(SL-ustar)
+  sqrrstarl=sqrt(rstarl)
+  calfvenl=abs(A)/sqrrstarl
+  SAL=ustar-calfvenl
+
+  ! Right star region variables
+  rstarr=rr*(SR-ur)/(SR-ustar)
+  estar =rr*(SR-ur)*(SR-ustar)-A**2
+  er    =rr*(SR-ur)*(SR-ur   )-A**2
+#if NENER>0
+  do irad = 1,nener
+     eradstarr(irad)=eradr(irad)*(SR-ur)/(SR-ustar)
+  end do
+#endif
+  eintstarr=eintr*(SR-ur)/(SR-ustar)
+  if(abs(estar)<1e-4*A**2)then
+     vstarr=vr
+     Bstarr=Br
+     wstarr=wr
+     Cstarr=Cr
+  else
+     vstarr=vr-A*Br*(ustar-ur)/estar
+     Bstarr=Br*er/estar
+     wstarr=wr-A*Cr*(ustar-ur)/estar
+     Cstarr=Cr*er/estar
+  endif
+  vdotBstarr=ustar*A+vstarr*Bstarr+wstarr*Cstarr
+  etotstarr=((SR-ur)*etotr-Ptotr*ur+Ptotstar*ustar+A*(vdotBr-vdotBstarr))/(SR-ustar)
+  sqrrstarr=sqrt(rstarr)
+  calfvenr=abs(A)/sqrrstarr
+  SAR=ustar+calfvenr
+
+  ! Double star region variables
+  vstarstar=(sqrrstarl*vstarl+sqrrstarr*vstarr+sgnm*(Bstarr-Bstarl))/(sqrrstarl+sqrrstarr)
+  wstarstar=(sqrrstarl*wstarl+sqrrstarr*wstarr+sgnm*(Cstarr-Cstarl))/(sqrrstarl+sqrrstarr)
+  Bstarstar=(sqrrstarl*Bstarr+sqrrstarr*Bstarl+sgnm*sqrrstarl*sqrrstarr*(vstarr-vstarl))/(sqrrstarl+sqrrstarr)
+  Cstarstar=(sqrrstarl*Cstarr+sqrrstarr*Cstarl+sgnm*sqrrstarl*sqrrstarr*(wstarr-wstarl))/(sqrrstarl+sqrrstarr)
+  vdotBstarstar=ustar*A+vstarstar*Bstarstar+wstarstar*Cstarstar
+  etotstarstarl=etotstarl-sgnm*sqrrstarl*(vdotBstarl-vdotBstarstar)
+  etotstarstarr=etotstarr+sgnm*sqrrstarr*(vdotBstarr-vdotBstarstar)
+
+  ! Sample the solution at x/t=0
+  if(SL>0d0)then
+     ro=rl
+     uo=ul
+     vo=vl
+     wo=wl
+     Bo=Bl
+     Co=Cl
+     Ptoto=Ptotl
+     etoto=etotl
+     vdotBo=vdotBl
+#if NENER>0
+     do irad = 1,nener
+        erado(irad)=eradl(irad)
+     end do
+#endif
+     einto=eintl
+  else if (SR<0d0) then
+     ro=rr
+     uo=ur
+     vo=vr
+     wo=wr
+     Bo=Br
+     Co=Cr
+     Ptoto=Ptotr
+     etoto=etotr
+     vdotBo=vdotBr
+#if NENER>0
+     do irad = 1,nener
+        erado(irad)=eradr(irad)
+     end do
+#endif
+     einto=eintr
+  else if(SAL>0d0)then
+     ro=rstarl
+     uo=ustar
+     vo=vstarl
+     wo=wstarl
+     Bo=Bstarl
+     Co=Cstarl
+     Ptoto=Ptotstar
+     etoto=etotstarl
+     vdotBo=vdotBstarl
+#if NENER>0
+     do irad = 1,nener
+        erado(irad)=eradstarl(irad)
+     end do
+#endif
+     einto=eintstarl
+  else if(ustar>0d0)then
+     ro=rstarl
+     uo=ustar
+     vo=vstarstar
+     wo=wstarstar
+     Bo=Bstarstar
+     Co=Cstarstar
+     Ptoto=Ptotstar
+     etoto=etotstarstarl
+     vdotBo=vdotBstarstar
+#if NENER>0
+     do irad = 1,nener
+        erado(irad)=eradstarl(irad)
+     end do
+#endif
+     einto=eintstarl
+  else if(SAR>0d0)then
+     ro=rstarr
+     uo=ustar
+     vo=vstarstar
+     wo=wstarstar
+     Bo=Bstarstar
+     Co=Cstarstar
+     Ptoto=Ptotstar
+     etoto=etotstarstarr
+     vdotBo=vdotBstarstar
+#if NENER>0
+     do irad = 1,nener
+        erado(irad)=eradstarr(irad)
+     end do
+#endif
+     einto=eintstarr
+  else if (SR>0d0)then
+     ro=rstarr
+     uo=ustar
+     vo=vstarr
+     wo=wstarr
+     Bo=Bstarr
+     Co=Cstarr
+     Ptoto=Ptotstar
+     etoto=etotstarr
+     vdotBo=vdotBstarr
+#if NENER>0
+     do irad = 1,nener
+        erado(irad)=eradstarr(irad)
+     end do
+#endif
+     einto=eintstarr
+  else
+     ro=rr
+     uo=ur
+     vo=vr
+     wo=wr
+     Bo=Br
+     Co=Cr
+     Ptoto=Ptotr
+     etoto=etotr
+     vdotBo=vdotBr
+#if NENER>0
+     do irad = 1,nener
+        erado(irad)=eradr(irad)
+     end do
+#endif
+     einto=eintr
+  end if
+
+  ! Compute the Godunov flux
+  fgdnv(1) = ro*uo
+  fgdnv(2) = (etoto+Ptoto)*uo-A*vdotBo
+  fgdnv(3) = ro*uo*uo+Ptoto-A*A
+  fgdnv(4) = zero
+  fgdnv(5) = ro*uo*vo-A*Bo
+  fgdnv(6) = Bo*uo-A*vo
+  fgdnv(7) = ro*uo*wo-A*Co
+  fgdnv(8) = Co*uo-A*wo
+#if NENER>0
+  do irad = 1,nener
+     fgdnv(nhydro+irad) = uo*erado(irad)
+  end do
+#endif
+#if NVAR>NHYDRO+NENER
+  do ivar = 9+nener,nvar
+     if(fgdnv(1)>0)then
+        fgdnv(ivar) = fgdnv(1)*qleft (ivar)
+     else
+        fgdnv(ivar) = fgdnv(1)*qright(ivar)
+     endif
+  end do
+#endif
+  !Thermal energy
+  fgdnv(nvar+1) = uo*einto
+END SUBROUTINE lhlld
+!###########################################################
+!###########################################################
+!###########################################################
+!###########################################################
 SUBROUTINE find_mhd_flux(qvar,cvar,ff)
   USE amr_parameters
   USE const

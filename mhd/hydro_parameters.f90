@@ -162,6 +162,20 @@ module hydro_parameters
   character(LEN=10)::riemann='llf'
   character(LEN=10)::riemann2d='llf'
 
+  ! THINC-BVD interface sharpening & characteristic limiting parameters
+  logical ::thinc_bvd=.false.
+  logical ::thinc_qq=.false.
+  real(dp)::thinc_beta=1.1d0
+  real(dp)::thinc_beta2=1.6d0
+  logical ::thinc_only_contact=.true.
+  logical ::thinc_time_trace=.true.
+  logical ::char_limit=.false.
+  integer ::lowmach_mode=0
+  real(dp)::lowmach_mfloor=0.05d0
+  real(dp)::shock_pjump=0.5d0
+  real(dp)::thinc_contact_eps=0.2d0
+  character(LEN=16)::thinc_scalars='all'
+
   ! Passive-scalar consistency (RTZ): see hydro/hydro_parameters.f90
   logical ::passive_cma=.true.
   logical ::passive_renorm=.false.

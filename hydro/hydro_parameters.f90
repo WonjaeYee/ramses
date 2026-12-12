@@ -146,6 +146,20 @@ module hydro_parameters
   character(LEN=10)::scheme='muscl'
   character(LEN=10)::riemann='llf'
 
+  ! THINC-BVD interface sharpening & characteristic limiting parameters
+  logical ::thinc_bvd=.false.
+  logical ::thinc_qq=.false.
+  real(dp)::thinc_beta=1.1d0
+  real(dp)::thinc_beta2=1.6d0
+  logical ::thinc_only_contact=.true.
+  logical ::thinc_time_trace=.true.
+  logical ::char_limit=.false.
+  integer ::lowmach_mode=0
+  real(dp)::lowmach_mfloor=0.05d0
+  real(dp)::shock_pjump=0.5d0
+  real(dp)::thinc_contact_eps=0.2d0
+  character(LEN=16)::thinc_scalars='all'
+
   ! Passive-scalar consistency (RTZ: elements + CO + dust + PAH = rho, ions + H2 = element)
   ! passive_cma: Consistent Multi-fluid Advection (Plewa & Mueller 1999) at the face
   !   states, nested over the constraint tree, the matching AMR prolongation and the
