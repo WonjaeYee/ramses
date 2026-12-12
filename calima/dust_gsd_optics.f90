@@ -28,7 +28,7 @@ module dust_gsd_optics
 #if NGSD > 0
     use amr_parameters, only: dp
     use hydro_parameters, only: ndust, ndust_opt
-    use dust_gsd_pieces, only: gsd_np_interp
+    use dust_gsd_pieces, only: gsd_np_interp, GSD_NBMAX
     implicit none
     private
 
@@ -43,14 +43,35 @@ module dust_gsd_optics
     real(dp), allocatable :: td_lt(:), td_t4(:), td_kp(:,:,:), td_bgp(:,:), td_bgu(:,:)   ! (ntd), (ntd), (ntd, 5, ndust), (5, ndust)
     real(dp) :: test_heat = 0d0          ! operation 30's constant heating per gram (test_const_heat)
 
+    ! a table's contract lines (gsd_optics_init's doc; merged audit CODE B2)
+    integer, parameter :: CONTRACT_NAMAX = GSD_NBMAX + 1             ! the most edges a contract line may give
+    real(dp), parameter :: CONTRACT_EDGE_TOL = 1d-7                  ! as dust_gsd_charging's GSD_EDGE_TOL
+    type contract_t
+        logical, dimension(7) :: have = .false.      ! gsd_contract, material, rho, a_edges, npseudo, pseudo, s_k
+        logical :: nae_bad = .false.
+        integer :: version = 0, npseudo = 0, k = -1
+        character(len=32) :: material = ''
+        real(dp) :: rho = 0d0, s_k = 0d0
+        real(dp), dimension(CONTRACT_NAMAX) :: a_e = 0d0
+    end type contract_t
+
     public :: gsd_optics_init, gsd_optics_state, gsd_optics_blend, gsd_tdust, gsd_bg_power, gsd_blend_inplace, &
         & gsd_optics_test_op
 
 contains
 
     !------------------------------------------------------------
-    ! The pseudo-bins' states and every chain's dust-temperature table (dust init, after gsd_update_init). Stops on a
-    ! missing table or one that does not fit its chain.
+    ! The pseudo-bins' states and every chain's dust-temperature table (dust init, after gsd_update_init), and the
+    ! contract of the T_d and pseudo-bin optics tables (merged audit CODE B2): each carries '#@ key values' lines
+    ! (pyCALIMA gsd.export_ramses; comment lines to every other reader, staging's optics reader included):
+    !   gsd_tdust_Chain_NN.dat           '#@ gsd_contract 1', '#@ material', '#@ rho', '#@ a_edges' (the chain's nb + 1
+    !                                    radius edges [cm]), '#@ npseudo'
+    !   gsd_optics_DustBin_MM_Pk.txt     the same 'gsd_contract', 'material', 'rho', '#@ a_edges' (the bin's two edges),
+    !                                    '#@ pseudo k n' and '#@ s_k' (its in-bin state)
+    ! against the run: the chain's material (graphite where its bins are carbon alone, else silicate: dust_gsd_isrf's
+    ! rule), its density (1e-6 relative, as the sputtering and exchange readers), its edges (CONTRACT_EDGE_TOL, the
+    ! charge tables' tolerance), GSD_NPSEUDO and the states gsd_s_k (1e-12). Stops on a missing table, a missing
+    ! contract line (a table written before the contract: re-export it) or any mismatch.
     !------------------------------------------------------------
     subroutine gsd_optics_init(myid)
         use dust_commons, only: gsd_tables_dir
@@ -63,6 +84,7 @@ contains
         real(dp), allocatable :: tn(:)
         real(dp) :: pi
         logical :: ex
+        type(contract_t) :: ct
 
         pi = acos(-1d0)
         do k = 0, GSD_NPSEUDO - 1
@@ -73,16 +95,18 @@ contains
             write(fname, '(A,A,I2.2,A)') trim(gsd_tables_dir), 'gsd_tdust_Chain_', ic, '.dat'
             inquire(file=trim(fname), exist=ex)
             if (.not. ex) call stop_on(' CALIMA GSD: no dust-temperature table '//trim(fname))
-            open(newunit=iu, file=trim(fname), status='old', action='read')
-            do
-                read(iu, '(A)') line
-                if (line(1:1) /= '#') exit
-            end do
-            read(line, *) nb, n, nt
+            open(newunit=iu, file=trim(fname), status='old', action='read', iostat=ios)
+            if (ios /= 0) call stop_on(' CALIMA GSD: cannot open '//trim(fname))
+            call read_contract(iu, ch%nb + 1, ct, line, ios)
+            if (ios /= 0) call stop_on(' CALIMA GSD: cannot read '//trim(fname))
+            call check_contract(myid, fname, ct, chain_material(d1), ch%rho, ch%a_e(0:ch%nb), -1)
+            read(line, *, iostat=ios) nb, n, nt
+            if (ios /= 0) call stop_on(' CALIMA GSD: cannot read '//trim(fname))
             if (nb /= ch%nb .or. n /= GSD_NPSEUDO) call stop_on(' CALIMA GSD: '//trim(fname)// &
                 & ' does not fit its chain (bins, pseudo-bins)')
             allocate(tn(nt))
-            read(iu, *) tn
+            read(iu, *, iostat=ios) tn
+            if (ios /= 0) call stop_on(' CALIMA GSD: cannot read '//trim(fname))
             if (ntd == 0) then
                 ntd = nt
                 allocate(td_lt(ntd), td_t4(ntd), td_kp(ntd, GSD_NPSEUDO, ndust), td_bgp(GSD_NPSEUDO, ndust), &
@@ -103,8 +127,22 @@ contains
             end do
             close(iu)
             deallocate(tn)
+            ! the chain's pseudo-bin optics (read by dust_photophysics as ordinary optical bins): their contract
+            do i = 1, ch%nb
+                do k = 0, GSD_NPSEUDO - 1
+                    write(fname, '(A,A,I2.2,A,I1,A)') trim(gsd_tables_dir), 'gsd_optics_DustBin_', d1 + i - 1, '_P', &
+                        & k, '.txt'
+                    open(newunit=iu, file=trim(fname), status='old', action='read', iostat=ios)
+                    if (ios /= 0) call stop_on(' CALIMA GSD: cannot open '//trim(fname))
+                    call read_contract(iu, 2, ct, line, ios)
+                    close(iu)
+                    if (ios /= 0) call stop_on(' CALIMA GSD: cannot read '//trim(fname))
+                    call check_contract(myid, fname, ct, chain_material(d1), ch%rho, ch%a_e(i - 1:i), k)
+                end do
+            end do
             if (myid == 1) write(*,'(A,I3,A,I3,A,I3,A)') ' CALIMA GSD: chain', ic, ' dust temperature per gram on', &
-                & ntd, ' Planck nodes,', GSD_NPSEUDO, ' pseudo-bins per bin'
+                & ntd, ' Planck nodes,', GSD_NPSEUDO, ' pseudo-bins per bin; its T_d and optics tables fit its '// &
+                & 'material, density and edges'
         end do
     contains
         subroutine stop_on(msg)
@@ -113,6 +151,142 @@ contains
             call clean_stop()
         end subroutine stop_on
     end subroutine gsd_optics_init
+
+    !------------------------------------------------------------
+    ! The contract lines '#@ key values' of a table's header (gsd_optics_init's doc), na the number of edges the
+    ! table should give: reads up to the first data line (returned in line, the unit left after it). A key given twice
+    ! keeps its last value; ct%have marks each key read; ct%nae_bad flags an edge line with another count than na.
+    !------------------------------------------------------------
+    subroutine read_contract(iu, na, ct, line, ios)
+        integer, intent(in) :: iu, na
+        type(contract_t), intent(out) :: ct
+        character(len=*), intent(out) :: line
+        integer, intent(out) :: ios
+        character(len=32) :: key
+        real(dp) :: extra(CONTRACT_NAMAX + 1)
+        integer :: ios2
+        ct%have = .false.
+        ct%nae_bad = .false.
+        do
+            read(iu, '(A)', iostat=ios) line
+            if (ios /= 0) return
+            if (len_trim(line) == 0) cycle
+            if (line(1:1) /= '#') exit
+            if (line(1:2) /= '#@') cycle
+            read(line(3:), *, iostat=ios2) key
+            if (ios2 /= 0) cycle
+            select case (trim(key))
+            case ('gsd_contract')
+                read(line(3:), *, iostat=ios2) key, ct%version
+                ct%have(1) = ios2 == 0
+            case ('material')
+                read(line(3:), *, iostat=ios2) key, ct%material
+                ct%have(2) = ios2 == 0
+            case ('rho')
+                read(line(3:), *, iostat=ios2) key, ct%rho
+                ct%have(3) = ios2 == 0
+            case ('a_edges')
+                ct%nae_bad = .true.
+                ct%have(4) = .false.
+                if (na > CONTRACT_NAMAX) cycle
+                read(line(3:), *, iostat=ios2) key, ct%a_e(1:na)
+                if (ios2 /= 0) cycle                            ! fewer edges than the run's
+                read(line(3:), *, iostat=ios2) key, extra(1:na + 1)
+                ct%nae_bad = ios2 == 0                          ! more edges than the run's
+                ct%have(4) = .not. ct%nae_bad
+            case ('npseudo')
+                read(line(3:), *, iostat=ios2) key, ct%npseudo
+                ct%have(5) = ios2 == 0
+            case ('pseudo')
+                read(line(3:), *, iostat=ios2) key, ct%k, ct%npseudo
+                ct%have(6) = ios2 == 0
+            case ('s_k')
+                read(line(3:), *, iostat=ios2) key, ct%s_k
+                ct%have(7) = ios2 == 0
+            end select
+        end do
+        ios = 0
+    end subroutine read_contract
+
+    !------------------------------------------------------------
+    ! A table's contract ct (fname) against the run: material mat, density rho, edges a_e(:), and for a pseudo-bin
+    ! optics table (k >= 0) its index and in-bin state. Stops on a missing line or a mismatch (gsd_optics_init's doc).
+    !------------------------------------------------------------
+    subroutine check_contract(myid, fname, ct, mat, rho, a_e, k)
+        integer, intent(in) :: myid, k
+        character(len=*), intent(in) :: fname, mat
+        type(contract_t), intent(in) :: ct
+        real(dp), intent(in) :: rho, a_e(:)
+        character(len=12), dimension(7), parameter :: KEYS = [character(len=12) :: 'gsd_contract', 'material', &
+            & 'rho', 'a_edges', 'npseudo', 'pseudo', 's_k']
+        integer :: j
+        character(len=24) :: v1, v2
+        do j = 1, 7
+            if (k >= 0 .and. j == 5) cycle                  ! a pseudo-bin table gives npseudo on its 'pseudo' line
+            if (k < 0 .and. j >= 6) cycle
+            if (ct%have(j)) cycle
+            if (j == 4 .and. ct%nae_bad) call refuse('a_edges', 'another number of edges', '')
+            if (myid == 1) write(*,*) ' CALIMA GSD: ', trim(fname), ' has no contract line #@ ', trim(KEYS(j)), &
+                & ' (a table written before the contract lines, merged audit CODE B2: re-export it with ', &
+                & 'pyCALIMA gsd.export_ramses)'
+            call clean_stop()
+        end do
+        if (ct%version /= 1) then
+            write(v1, '(I0)') ct%version
+            call refuse('gsd_contract', v1, '1')
+        end if
+        if (trim(ct%material) /= trim(mat)) call refuse('material', ct%material, mat)
+        if (abs(ct%rho / rho - 1d0) > 1d-6) then
+            write(v1, '(ES22.14)') ct%rho
+            write(v2, '(ES22.14)') rho
+            call refuse('rho', v1, v2)
+        end if
+        do j = 1, size(a_e)
+            if (abs(ct%a_e(j) / a_e(j) - 1d0) > CONTRACT_EDGE_TOL) then
+                write(v1, '(ES22.14)') ct%a_e(j)
+                write(v2, '(ES22.14)') a_e(j)
+                call refuse('a_edges', v1, v2)
+            end if
+        end do
+        if (ct%npseudo /= GSD_NPSEUDO) then
+            write(v1, '(I0)') ct%npseudo
+            write(v2, '(I0)') GSD_NPSEUDO
+            call refuse('npseudo', v1, v2)
+        end if
+        if (k >= 0) then
+            if (ct%k /= k) then
+                write(v1, '(I0)') ct%k
+                write(v2, '(I0)') k
+                call refuse('pseudo', v1, v2)
+            end if
+            if (abs(ct%s_k - gsd_s_k(k + 1)) > 1d-12) then
+                write(v1, '(ES22.14)') ct%s_k
+                write(v2, '(ES22.14)') gsd_s_k(k + 1)
+                call refuse('s_k', v1, v2)
+            end if
+        end if
+    contains
+        subroutine refuse(key, vt, vr)
+            character(len=*), intent(in) :: key, vt, vr
+            if (myid == 1) write(*,*) ' CALIMA GSD: ', trim(fname), ' is for another layout: ', trim(key), &
+                & ' (table ', trim(adjustl(vt)), ', run ', trim(adjustl(vr)), ')'
+            call clean_stop()
+        end subroutine refuse
+    end subroutine check_contract
+
+    !------------------------------------------------------------
+    ! The material name of the chain whose first dust bin is d1: graphite where its bins are carbon alone, else
+    ! silicate (dust_gsd_isrf's gsd_isrf_init_bins, the tables' two materials)
+    !------------------------------------------------------------
+    function chain_material(d1) result(mat)
+        use dust_commons, only: dustbins_props
+        integer, intent(in) :: d1
+        character(len=16) :: mat
+        mat = 'silicate'
+        if (dustbins_props(d1)%nelements == 1) then
+            if (dustbins_props(d1)%el_index(1) == 6) mat = 'graphite'
+        end if
+    end function chain_material
 
     !------------------------------------------------------------
     ! Every dust bin's pseudo-bin blend from its state: Ntilde nt(i) = N m_ref, M rho(i) [g cm^-3], the bounds
