@@ -1753,7 +1753,7 @@ contains
         ! In the RTZ single-cell replay (rtz_single_cell_test) every call prints the operator's inputs and
         ! outputs (lines 'GSD3 in' and 'GSD3 out'), which tests/gsd_p3_onecell replays through the mirror; with
         ! growth, per chain 'GSD3b in' and 'GSD3b out' (gsd_exchange_chain) and per rewritten element 'GSD3b ions'.
-        use dust_gsd_update, only: gsd_cell_update, gsd_chain_duu, gsd_nchain, chains, chain_d1, gsd_jump_el
+        use dust_gsd_update, only: gsd_cell_update, gsd_chain_duu, gsd_nchain, chains, chain_d1, gsd_jump_el, gsd_jump_m
         use dust_gsd_collisions, only: gsd_gas_t
         use dust_gsd_exchange, only: gsd_grow_t, gsd_exchange_formula, GSD_NFORM, GSD_ZMAX
         use dust_gsd_charging, only: gsd_charge_focus
@@ -1838,6 +1838,8 @@ contains
 #ifdef RTZ
         if (rtz_single_cell_test) write(*,'(A,*(ES25.16E3))') 'GSD3 out ', nElement(1:n_elements), &
             dinfo%rho_dust(1:ndust), dinfo%gsd_nt(npah+1:npah+ndust)
+        ! the chains' spike jumps, which dUU leaves out (gsd_jump_m: erosion and exchange; merged audit CODE B1)
+        if (rtz_single_cell_test) write(*,'(A,*(ES25.16E3))') 'GSD3 jump ', gsd_jump_m(1:gsd_nchain)
 #endif
         if (.not. (all(finite_dp(dinfo%rho_dust)) .and. all(finite_dp(dinfo%gsd_nt)) .and. &
                    all(finite_dp(nElement(1:n_elements))))) then

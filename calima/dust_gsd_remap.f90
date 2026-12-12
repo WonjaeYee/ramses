@@ -669,9 +669,10 @@ contains
     !------------------------------------------------------------
     ! The binned remap at the key density n (gsd_remap's N1, M1, lost, oN, oM, before the round-off clip): the
     ! images of the last gsd_remap_mass if it was at n, else new ones; a sub-interval whose image lies in one bin
-    ! from its moments, one that crosses an edge by gsd_remap's cuts
+    ! from its moments, one that crosses an edge by gsd_remap's cuts. lost_spm: as gsd_remap's, the mass at the
+    ! start of the spikes lost below the chain (merged audit CODE B1: the exchange's jump, gsd_jump_m)
     !------------------------------------------------------------
-    subroutine gsd_remap_bins(ch, R, vt, ge, n, dt, N1, M1, lost, oN, oM)
+    subroutine gsd_remap_bins(ch, R, vt, ge, n, dt, N1, M1, lost, oN, oM, lost_spm)
         type(gsd_chain_t), intent(in) :: ch
         type(gsd_prep_t), intent(inout) :: R
         type(gsd_vtable_t), intent(inout) :: vt
@@ -679,6 +680,7 @@ contains
         real(dp), intent(in) :: n, dt
         real(dp), dimension(:), intent(out) :: N1, M1
         real(dp), intent(out) :: lost, oN, oM
+        real(dp), intent(out), optional :: lost_spm
         real(dp) :: Xp, Xq, pa, qa, s, d1, c0, x_hi, u_hi, x_lo, u_lo, x1, x2, u1, u2, mfac, aL, Ai, li, n_piece
         integer :: is, ip, j, j0, j1, nb
         if (R%n_img /= n) then
@@ -689,6 +691,7 @@ contains
         mfac = ch%mfac
         N1(1:nb) = 0d0; M1(1:nb) = 0d0
         lost = 0d0; oN = 0d0; oM = 0d0
+        if (present(lost_spm)) lost_spm = 0d0
         do is = 1, R%ns
             ip = R%inod(is)
             Xp = R%xi(ip)
@@ -696,6 +699,7 @@ contains
                 j = gsd_bin_of(ch, Xp)
                 if (j < 1 .or. Xp <= 0d0) then
                     lost = lost + R%mom(0,is)
+                    if (present(lost_spm)) lost_spm = lost_spm + R%mom(0,is) * mfac * R%x(ip)**3
                 else if (j > nb) then
                     oN = oN + R%mom(0,is)
                     oM = oM + R%mom(0,is) * mfac * Xp**3

@@ -873,7 +873,7 @@ contains
     ! ok (false: a partner went below zero; nothing written, the element counted). trace: lines 'GSD3b in', 'GSD3b out'.
     !------------------------------------------------------------
     subroutine gsd_exchange_chain(ic, ch, vt, N, M, nEl, x, T, n_H, dt, Td, fbare, astar, D, zt, charged, dS, upt, &
-                                  & oN, oM, changed, ok, trace)
+                                  & oN, oM, changed, ok, trace, jumpM)
         integer, intent(in) :: ic, zt
         type(gsd_chain_t), intent(in) :: ch
         type(gsd_vtable_t), intent(inout) :: vt
@@ -886,11 +886,12 @@ contains
         logical, dimension(:), intent(inout) :: upt
         real(dp), intent(out) :: oN, oM
         logical, intent(out) :: changed, ok
+        real(dp), intent(out), optional :: jumpM     ! the start mass of the spikes lost below the chain (CODE B1)
         type(gsd_pieces_t) :: P
         real(dp), dimension(1:GSD_NBMAX) :: N1, M1, w, an
         real(dp), dimension(1:GSD_NFORM) :: avail, new
         real(dp), dimension(0:GSD_ZMAX) :: take, have
-        real(dp) :: M0, total, tol, cap, x0, x1, r0, r1, a, b, ra, rb, mm, rm, nroot, rroot, lost, tiny, dM, dg, sc
+        real(dp) :: M0, total, tol, cap, x0, x1, r0, r1, a, b, ra, rb, mm, rm, nroot, rroot, lost, tiny, dM, dg, sc, jm
         integer :: nb, nf, k, e, z, it, side, kk, nev, rej
         logical :: done
 
@@ -899,6 +900,7 @@ contains
         oN = 0d0; oM = 0d0
         changed = .false.
         ok = .true.
+        if (present(jumpM)) jumpM = 0d0
         gsd_grow_ncall = gsd_grow_ncall + 1
         gsd_xl_skip = .true.
         gsd_xl_nev = 0
@@ -1020,7 +1022,7 @@ contains
         gsd_xl_n = nroot; gsd_xl_R = rroot; gsd_xl_tol = tol; gsd_xl_nev = nev
         gsd_grow_nev = gsd_grow_nev + nev
         ! the binned remap at the root, the key gas and the partners
-        call gsd_remap_bins(ch, prep, vt, law_ge, nroot, dt, N1, M1, lost, oN, oM)
+        call gsd_remap_bins(ch, prep, vt, law_ge, nroot, dt, N1, M1, lost, oN, oM, jm)
         tiny = 1d-30 * max(sum(N(1:nb)), 1d-300)
         call gsd_realisable(ch, N1, M1, tiny)
         sc = sum(M1(1:nb)) + oM
@@ -1048,6 +1050,7 @@ contains
         ! write: the bins, the gas, the stages
         N(1:nb) = N1(1:nb)
         M(1:nb) = M1(1:nb)
+        if (present(jumpM)) jumpM = jm
         do k = 1, nf
             e = xc(ic)%iel(k)
             dg = new(k) - avail(k)

@@ -738,7 +738,7 @@ contains
                 zt = gr%zt(ic)
                 call gsd_exchange_chain(ic, chains(ic), vtabs(ic), N(1:nb), M(1:nb), nElement, gr%x0, T, gr%n_H, dt, &
                     & gr%Td(d1:d1 + nb - 1), gr%fb(d1:d1 + nb - 1), gr%astar(d1:d1 + nb - 1), &
-                    & gr%D(d1:d1 + nb - 1, 0:zt), zt, gr%charged(ic), gr%dS, gr%upt, oN, oM, xch, cok, trace)
+                    & gr%D(d1:d1 + nb - 1, 0:zt), zt, gr%charged(ic), gr%dS, gr%upt, oN, oM, xch, cok, trace, jm)
                 if (.not. cok) then
                     ok = .false.
                     return
@@ -746,6 +746,17 @@ contains
                 if (xch) then
                     call gsd_top_deposit(chains(ic), N(1:nb), M(1:nb), oN, oM, share)
                     changed = .true.
+                    ! a spike that sublimated below the chain: its jump, as the erosion's (merged audit CODE B1; the
+                    ! exchange returned its mass to the gas by the formula, as the bin's mass fractions give)
+                    if (jm > 0d0) then
+                        gsd_jump_m(ic) = gsd_jump_m(ic) + jm
+                        associate(bin => dustbins_props(chain_d1(ic)))
+                            do k = 1, bin%nelements
+                                e = bin%el_index(k)
+                                gsd_jump_el(e) = gsd_jump_el(e) + jm * bin%el_mfractions(k) / bin%el_atomic_masses_g(k)
+                            end do
+                        end associate
+                    end if
                 end if
             end if
             if (.not. changed) cycle
