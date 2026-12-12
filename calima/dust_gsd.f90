@@ -187,10 +187,12 @@ contains
 
     !------------------------------------------------------------
     ! One cell u(1:nvar): every bin whose mean grain mass lies outside the bin has its number moved to the
-    ! nearest bound (a bin with mass and no number to the reference mass). Returns the number of bins
-    ! that were beyond the relative tolerance tol; dev keeps the largest relative excursion. The hydro
-    ! step can leave a bin outside: at a sharp contact a cell can shed more than its own mass, the
-    ! inflow making up for it (module doc), which moves its in-bin state beyond the packets' states.
+    ! nearest bound (a bin with mass and no number to the reference mass), and a bin with no mass loses its
+    ! number (merged audit CODE B4: grains of no mass would still give area). Returns the number of bins
+    ! that were beyond the relative tolerance tol (a number without mass counts as 1); dev keeps the
+    ! largest relative excursion. The hydro step can leave a bin outside: at a sharp contact a cell can
+    ! shed more than its own mass, the inflow making up for it (module doc), which moves its in-bin state
+    ! beyond the packets' states.
     !------------------------------------------------------------
     integer function gsd_clip(u, tol, dev)
         real(dp), dimension(1:nvar), intent(inout) :: u
@@ -201,7 +203,14 @@ contains
         gsd_clip = 0
         do k = 1, gsd_nbin
             m = u(gsd_iM(k)); nt = u(gsd_iN(k))
-            if (m <= 0d0) cycle
+            if (m <= 0d0) then
+                if (nt /= 0d0) then
+                    u(gsd_iN(k)) = 0d0
+                    dev = max(dev, 1d0)
+                    if (1d0 > tol) gsd_clip = gsd_clip + 1
+                end if
+                cycle
+            end if
             if (nt <= 0d0) then
                 e = 1d0
                 u(gsd_iN(k)) = m

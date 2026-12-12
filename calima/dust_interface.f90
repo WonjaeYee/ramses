@@ -693,6 +693,8 @@ contains
                 j = chain_d1(ic)
                 do i = 1, chains(ic)%nb
                     Nb(i) = dinfo%gsd_nt(npah + j + i - 1) / dustbins_props(j + i - 1)%mgrain
+                    ! a bin with no mass is empty (merged audit CODE B4: no closure spike at the lower edge)
+                    if (dinfo%rho_dust(j + i - 1) <= 0d0) Nb(i) = 0d0
                 end do
                 call gsd_pieces(chains(ic), Nb(1:chains(ic)%nb), dinfo%rho_dust(j:j + chains(ic)%nb - 1), P)
                 call gsd_area_nodes(chains(ic), Nb(1:chains(ic)%nb), P, as, ws)
@@ -971,7 +973,7 @@ contains
                 nb = chains(ic)%nb
                 do i = 1, nb
                     ii = j + i - 1
-                    filled(i) = dinfo%gsd_nt(npah + ii) > 0d0
+                    filled(i) = dinfo%gsd_nt(npah + ii) > 0d0 .and. dinfo%rho_dust(ii) > 0d0     ! (CODE B4)
                     if (no_photons) then
                         zst(i) = dinfo%Z_dust(ii) - 0.5d0
                         sgs(i) = dinfo%Z_sigma(ii)
@@ -1024,7 +1026,7 @@ contains
                 ns = 0
                 do i = 1, chains(ic)%nb
                     ii = j + i - 1
-                    filled(i) = dinfo%gsd_nt(npah + ii) > 0d0
+                    filled(i) = dinfo%gsd_nt(npah + ii) > 0d0 .and. dinfo%rho_dust(ii) > 0d0     ! (CODE B4)
                     if (no_photons) then
                         zs = dinfo%Z_dust(ii) - 0.5d0
                         sg = dinfo%Z_sigma(ii)

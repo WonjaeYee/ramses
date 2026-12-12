@@ -1413,10 +1413,17 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
          end do
       end if
 #if NGSD > 0
-      ! the bins' numbers (dust_gsd), carried through the dust update
+      ! the bins' numbers (dust_gsd), carried through the dust update; a bin whose mass is zero (or was
+      ! clamped to zero above) has no number (merged audit CODE B4: in every NGSD=1 build, as dust_gsd's
+      ! gsd_clip where the passive check runs)
       do i=1,nleaf
          do jbin=1,npah+ndust
             gsd_nt(i,jbin) = uold(ind_leaf(i),gsd_iN(jbin)) * scale_d
+            if (jbin <= npah) then
+               if (rho_pah(i,jbin) <= 0d0) gsd_nt(i,jbin) = 0d0
+            else
+               if (rho_dust(i,jbin-npah) <= 0d0) gsd_nt(i,jbin) = 0d0
+            end if
          end do
       end do
 #endif

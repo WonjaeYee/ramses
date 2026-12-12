@@ -904,7 +904,8 @@ contains
         gsd_xl_n = 0d0; gsd_xl_R = 0d0; gsd_xl_tol = 0d0
         call avail_gas(ic, nEl, n_H, avail)
         if (trace) call trace_in()
-        if (.not. any(N(1:nb) > 0d0)) then
+        ! no bin with both number and mass: nothing to grow on (merged audit CODE B4)
+        if (.not. any(N(1:nb) > 0d0 .and. M(1:nb) > 0d0)) then
             gsd_grow_nskip = gsd_grow_nskip + 1
             if (trace) call trace_out()
             return
