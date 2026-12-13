@@ -1249,6 +1249,38 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
             t_dust_rad_rates = t_dust_rad_rates + (t_sub_end - t_sub_start)
          end if
 #endif
+         ! The IR group's check (rt_isIR, code 4). The grains emit into it what they absorb (T_dust in
+         ! equilibrium; dNp(iIR) after compute_dust_precool below), so its update is exact for any substep:
+         ! it gains what the other groups lose. What a long substep gets wrong is T_dust, solved from the
+         ! IR before the substep's emission: the grains (and PAHs) reabsorb the emitted photons at the rate
+         ! dustAbs(iIR), so their absorbed power would grow by the fraction dustAbs(iIR) ddt within the
+         ! substep, whatever the IR's share of it. That fraction is held below rtz_Np_frac, here, before
+         ! the substep's work. A check of the IR photons' own change instead (Np(iIR) against rtz_Np_frac
+         ! after the emission) halves the substep down from a weak IR field to the floor Np_MIN and in every
+         ! cell whose IR is mostly its own emission, at no gain in accuracy.
+         if (rt_isIR .and. any(dNp(1:nGroups) > Np_MIN)) then
+            dUU = dustAbs(iIR) * ddt(icell) * one_over_Np_FRAC
+            fracMax = MAX(fracMax,dUU)
+            if (dUU .gt. 1d0) then
+               dt_rec = 0.9d0 * ddt(icell) / dUU
+#ifdef DEBUG
+               if (rtz_equilibrium_test.gt.0) then
+                  call cpu_time(t_now)
+                  t_rad = t_rad + (t_now - t_last)
+               end if
+#endif
+               code=4
+               if (loopcnt>=loopcnt_limit .and. rtz_equilibrium_test<0) then
+                  write(*,*) 'This is raised in `rtz_cool_step`'
+                  write(*,*) 'icell:', icell
+                  write(*,*) ' code:', code
+                  write(*,*) '-> from the IR group: the grains reabsorb their emission within the substep'
+                  write(*,*) '  dustAbs(iIR) * ddt:', dustAbs(iIR) * ddt(icell)
+                  write(*,*) '            Np(iIR):', Np(iIR, icell)
+               end if
+               RETURN                        ! ddt(icell) too big
+            endif
+         end if
       end if
 #else
       ! Set dust opacities--------------------------------------------------
@@ -1685,6 +1717,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                      one_over_egy_IR_erg
             end do
          end if
+         ! (the IR group's check, code 4, is made before the substep's work: after compute_dust_rad_rates)
       end if
 #else
                     & )
