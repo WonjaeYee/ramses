@@ -248,6 +248,36 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
    ! Indexed by ion stage, 1..n_ions, and n_ions reaches 27 (Fe) with the full networks
    integer*8,dimension(1:n_elements,1:n_elements):: loopCodes08,loopCodes09
    integer*8,dimension(1:n_elements,0:n_elements):: loopCodes10
+   logical:: lc_detail_inited
+   ! Physical-time & steady-state stopping variables for rtz_equilibrium_test > 0
+   real(dp):: t_eqm_elapsed, t_eqm_chk, eqm_T2_chk, eqm_xHI_chk, eqm_xH2_chk, eqm_rel_chg
+   integer:: n_eqm_acc, eqm_max_its
+#ifdef CALIMA
+   real(dp):: eqm_rdust_chk(1:max(ndust,1)), eqm_rpah_chk(1:max(npah,1))
+#endif
+   ! Stage 0 + ddt-independent Stage 1 retry cache across rejected substeps (same cell, unchanged state)
+   integer:: s0_cache_cell
+   real(dp):: s0_rho, s0_Zsolar, s0_Z_over_Zsun, s0_dtg_mw, s0_dtm_mw
+   real(dp):: s0_ne, s0_mu, s0_TK, s0_dT2, s0_xe, s0_phi_s
+   real(dp):: s0_tot_cr, s0_H2_cr, s0_cr_scale, s0_ss_factor
+   real(dp):: s0_tau_FUV, s0_tau_LW, s0_tau_CO, s0_trans_dust, s0_sh2_loc, s0_f_shd, s0_sco_loc, s0_f_shd_CO
+   real(dp):: s0_bg_dust, s0_bg_CO, s0_adv_G0
+   logical:: s0_band_later
+   real(dp):: s0_nElement_dep(n_elements)
+#ifdef RT
+   real(dp),dimension(nGroups):: s0_dustAbs, s0_dustSc, s0_dustRp
+   real(dp),dimension(nGroups):: s0_recRad, s0_recE, s0_phAbs, s0_phSc
+#ifndef CALIMA
+   real(dp),dimension(nGroups):: s0_kAbs_loc, s0_kSc_loc
+#endif
+   real(dp):: s0_rec_charge
+   logical:: s0_has_s1
+#endif
+#ifdef CALIMA
+   real(dp):: s0_rho_dust_tot
+   real(dp),dimension(1:nGroups):: s0_pahAbs, s0_pahSc, s0_pahRp
+   real(dp),allocatable,save:: s0_fcharge_pah(:,:)
+#endif
    
    ! the slots above nslot are never read; keep them defined for the whole-array updates of the
    ! equilibrium mode
@@ -266,11 +296,9 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 
    loopCodes01 = 0
    loopCodes02 = 0
-   ! only the ion slots in use are counted and printed (3 x 27 x 27 int8, 17.7 KB, zeroed in full at
-   ! every call before)
-   loopCodes08(:,1:nslot) = 0
-   loopCodes09(:,1:nslot) = 0
-   loopCodes10(:,0:nslot) = 0
+   ! Lazy zeroing of loopCodes08/09/10 (17.7 KB): only zeroed if a rejection hits code 8/9/10
+   lc_detail_inited = .false.
+   s0_cache_cell = -1
 
 #ifdef RT
    if (rtg_consts_level /= ilevel) call rtz_updateRTGroups_CoolConstants(ilevel)
@@ -408,6 +436,17 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          ! **********************************************
          nAct=nCell                                      ! Currently active cells
          loopcnt=0 !; n_cool_cells=n_cool_cells+nCell     !             Statistics
+         t_eqm_elapsed = 0.d0
+         t_eqm_chk = 0.d0
+         n_eqm_acc = 0
+         eqm_max_its = max(50000, 5*rtz_eqm_min_its)
+         eqm_T2_chk = T2(1)
+         eqm_xHI_chk = xion(1,1,1)
+         eqm_xH2_chk = xion(1,3,1)
+#ifdef CALIMA
+         if (ndust > 0) eqm_rdust_chk(1:ndust) = rho_dust(1,1:ndust)
+         if (npah  > 0) eqm_rpah_chk(1:npah)   = rho_pah(1,1:npah)
+#endif
          do while (nAct .gt. 0)      ! Iterate while there are still active cells
             loopcnt=loopcnt+1 !  ;   tot_cool_loopcnt=tot_cool_loopcnt+nAct
             nAct_next=0                     ! Active cells for the next iteration
@@ -415,13 +454,15 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                i = indAct(ia)                        !                 Cell index
                call rtz_cool_step(i)
                if(.not. dt_ok) then
-                  convergence_counter = 0 ! Reset the convergence counter
                   ddt(i)=ddt(i)/2.                    ! Try again with smaller dt
-                  nAct_next=nAct_next+1 ; indAct(nAct_next) = i
+                  if (loopcnt < eqm_max_its .and. ddt(i) > 0.d0) then
+                     nAct_next=nAct_next+1 ; indAct(nAct_next) = i
+                  end if
                   loopCodes(code) = loopCodes(code)+1
                   cycle
                endif
-               convergence_counter = convergence_counter + 1
+               n_eqm_acc = n_eqm_acc + 1
+               t_eqm_elapsed = t_eqm_elapsed + ddt(i)
                ! Update the cell state (advance the time by ddt):
                T2(i) = T2(i) + dT2
                ! Check for convergence
@@ -434,15 +475,35 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                rho_dust(i,1:ndust) = rho_dust(i,1:ndust) + drho_dust(1:ndust)
                rho_pah(i,1:npah) = rho_pah(i,1:npah) + drho_pah(1:npah)
 #endif
-               if (convergence_counter .gt. rtz_eqm_min_its) then
-                  tleft(i) = 0.0 ! Finish the cell if we have reached convergence
+               ! Stop when physical time reaches 1 Gyr, OR after >= 10 Myr once relative change
+               ! over a >= 0.1 Myr / 200-step window is < 1e-3, OR at hard iteration cap.
+               if (t_eqm_elapsed >= 1.d9 * 3.15576d7 .or. loopcnt >= eqm_max_its) then
+                  tleft(i) = 0.0
+               else if (mod(n_eqm_acc, 200) == 0) then
+                  eqm_rel_chg = abs(T2(i) - eqm_T2_chk) / max(abs(T2(i)), 1.d-30)
+                  eqm_rel_chg = max(eqm_rel_chg, abs(xion(1,1,i) - eqm_xHI_chk) / max(xion(1,1,i), 1.d-6))
+                  if (isH2_rtz) eqm_rel_chg = max(eqm_rel_chg, abs(xion(1,3,i) - eqm_xH2_chk) / max(xion(1,3,i), 1.d-6))
+#ifdef CALIMA
+                  if (ndust > 0) eqm_rel_chg = max(eqm_rel_chg, maxval(abs(rho_dust(i,1:ndust) - eqm_rdust_chk(1:ndust)) &
+                                                   / max(rho_dust(i,1:ndust), 1.d-3 * sum(rho_dust(i,1:ndust)) + 1.d-40)))
+                  if (npah  > 0) eqm_rel_chg = max(eqm_rel_chg, maxval(abs(rho_pah(i,1:npah) - eqm_rpah_chk(1:npah)) &
+                                                   / max(rho_pah(i,1:npah), 1.d-3 * (sum(rho_dust(i,1:ndust)) + sum(rho_pah(i,1:npah))) + 1.d-40)))
+#endif
+                  if (t_eqm_elapsed >= 1.d7 * 3.15576d7 .and. (t_eqm_elapsed - t_eqm_chk) >= 1.d5 * 3.15576d7 &
+                      .and. eqm_rel_chg < 1.d-3) then
+                     tleft(i) = 0.0
+                  else
+                     t_eqm_chk = t_eqm_elapsed
+                     eqm_T2_chk = T2(i) ; eqm_xHI_chk = xion(1,1,i) ; eqm_xH2_chk = xion(1,3,i)
+#ifdef CALIMA
+                     if (ndust > 0) eqm_rdust_chk(1:ndust) = rho_dust(i,1:ndust)
+                     if (npah  > 0) eqm_rpah_chk(1:npah)   = rho_pah(i,1:npah)
+#endif
+                     tleft(i) = max(tleft(i) - ddt(i), ddt(i))
+                  end if
                else
-                  tleft(i)=tleft(i)-ddt(i)
-                  ! Take at least X iterations
-                  if (convergence_counter .lt. rtz_eqm_min_its) then
-                     tleft(i)=max(tleft(i),ddt(i))
-                  endif
-               endif
+                  tleft(i) = max(tleft(i) - ddt(i), ddt(i))
+               end if
                if(tleft(i) .gt. 0.) then           ! Not finished with this cell
                   nAct_next=nAct_next+1 ; indAct(nAct_next) = i
                else if(tleft(i) .lt. 0.) then        ! Overshot by abs(tleft(i))
@@ -677,6 +738,10 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                write(*,"(*(X, I6))") loopCodes02(loopCode_idx1, 1:ndim)
             end do
             write(*,*) '(Fp update: nGroups, ndim)'
+            if (.not. lc_detail_inited) then
+               loopCodes08(:,1:nslot) = 0; loopCodes09(:,1:nslot) = 0; loopCodes10(:,0:nslot) = 0
+               lc_detail_inited = .true.
+            end if
             write(*,"(A11)") 'loopCodes08:'
             do loopCode_idx1=1,n_elements
                if (elements(loopCode_idx1)%atomic_number > 0) then
@@ -785,6 +850,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                cycle
             endif
             last_code = 0   ! successful step
+            s0_cache_cell = -1   ! cell state is about to be updated; invalidate Stage 0 retry cache
             ! Update the cell state (advance the time by ddt):
             T2(i) = T2(i) + dT2
             xion(:,1:nslot,i) = xion(:,1:nslot,i) + dXion(:,1:nslot)
@@ -830,6 +896,10 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          write(*,"(*(X, I6))") loopCodes02(loopCode_idx1, 1:ndim)
       end do
       write(*,*) '(Fp update: nGroups, ndim)'
+      if (.not. lc_detail_inited) then
+         loopCodes08(:,1:nslot) = 0; loopCodes09(:,1:nslot) = 0; loopCodes10(:,0:nslot) = 0
+         lc_detail_inited = .true.
+      end if
       write(*,"(A11)") 'loopCodes08:'
       do loopCode_idx1=1,n_elements
          if (elements(loopCode_idx1)%atomic_number > 0) then
@@ -892,7 +962,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       ! use auger_ionization_module
       use rtz_coolrates_module, only: all_cooling, TIndepHeat
 #ifdef CALIMA
-      use dust_commons, only: GD_solar,H2ondust,dust_ratd,dust_pe_heating,dust_solver_type,&
+      use dust_commons, only: GD_solar,H2ondust,dust_ratd,dust_pe_heating,dust_solver_type,pah_fion_vec,&
                              &ndust_processes,npah_processes
       use dust_interface
 #endif
@@ -931,8 +1001,9 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       real(dp):: ne_hhe, ne_metals, ne_prev, conv_hhe, x_H_atomic, h_sub, G_dustrec, nHI_hhe, nHII_hhe
       real(dp):: Ifix_hhe(2,3), Rgrain_hhe(2,3), Ik(3), Rk(3), Lk(3), Sk(3)
       real(dp):: ct_ion_hhe(1:n_elements,1:n_elements), ct_rec_hhe(1:n_elements,1:n_elements)
-      integer:: el_h, st_h, oel_h, ost_h, it_hhe, ns_h, isub_hhe
-      logical:: hhe_converged, he_on
+      real(dp):: TK_hhe, ph_prev, ph_cur
+      integer:: el_h, st_h, oel_h, ost_h, it_hhe, ns_h, isub_hhe, i_act
+      logical:: hhe_converged, he_on, has_ct_hhe, pah_fion_changed
       logical:: ne_sync                       ! the next ion update sums ne over all ions again
       real(dp):: inv_nH_ion                   ! 1/n_H in the element loop
       real(dp):: dust_effective_number_density, dust_to_gas_mass_ratio_over_mw
@@ -984,6 +1055,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       integer::ii
       real(dp)::rho_dust_tot,rho_total_check
       real(dp),dimension(1:nGroups)::pahAbs,pahSc,pahRp
+      real(dp),dimension(1:max(npah,1))::pah_fion_pre
       logical::dust_step_ok
       real(dp)::t_sub_start, t_sub_end
 #endif
@@ -1004,6 +1076,64 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          call cpu_time(t_last)
       end if
 #endif
+      ! Fast retry path: when the previous substep for this exact cell was rejected, the start-of-substep
+      ! cell state is unchanged, so Stage 0 (density, ne, mu, TK, shielding, CR, G0, IR opacity, dust_rad_rates)
+      ! and ddt-independent Stage 1 (recRad, phAbs, phSc, rec_charge when .not. rt_OTSA) are bit-identical.
+      if (s0_cache_cell == icell .and. rtz_equilibrium_test <= 0) then
+         dt_ok = .false.
+         dT2 = s0_dT2 ; dXion(:,1:nslot) = xion(:,1:nslot,icell)
+         dnElement(:) = nElement(:,icell)
+#ifdef CO
+         dCO = nCO(icell)
+#endif
+#ifdef RT
+         dNp(:) = Np(:,icell) ; dFp(:,:) = Fp(:,:,icell)
+         dp_gas(:) = p_gas(:,icell)
+#endif
+         primary_cosmic_ray_ionization_rate = rtz_primary_cosmic_ray_ionization_rate
+         UV_background_G0 = rtz_UV_background_G0
+         rho = s0_rho ; Zsolar = s0_Zsolar ; Z_over_Zsun = s0_Z_over_Zsun
+         dust_to_gas_mass_ratio_over_mw = s0_dtg_mw ; dust_to_metal_over_mw = s0_dtm_mw
+         nElement_dep(:) = s0_nElement_dep(:)
+         ne = s0_ne ; neInit = s0_ne ; mu = s0_mu ; TK = s0_TK
+         tau_dust_FUV = s0_tau_FUV ; tau_dust_LW = s0_tau_LW ; tau_dust_CO = s0_tau_CO
+         band_later = s0_band_later ; trans_dust = s0_trans_dust
+         sh2_loc = s0_sh2_loc ; f_shd = s0_f_shd ; sco_loc = s0_sco_loc ; f_shd_CO = s0_f_shd_CO
+         bg_dust = s0_bg_dust ; bg_CO = s0_bg_CO ; fracMax = 0d0 ; ss_factor = s0_ss_factor
+         xe = s0_xe ; phi_s = s0_phi_s
+         total_cosmic_ray_ionization_rate = s0_tot_cr
+         H2_cosmic_ray_ionization_rate = s0_H2_cr
+         cosmic_ray_scale_factor = s0_cr_scale
+         advected_G0 = s0_adv_G0
+#ifdef CALIMA
+         rho_dust_tot = s0_rho_dust_tot
+         if (npah > 0) dust_helper%Pabs_pah = 0d0
+         dust_helper%icell = icell
+         dust_helper%G0_background = UV_background_G0
+         dust_helper%local_sigma = sigma(icell)
+         dust_helper%smallNp = smallNp
+         dust_helper%local_mu = mu
+         if (ndust > 0) then
+            drho_dust(:) = rho_dust(icell,1:ndust)
+            dust_helper%rho_dust = rho_dust(icell,1:ndust)
+         end if
+         if (npah > 0) then
+            drho_pah(:) = rho_pah(icell,1:npah)
+            dust_helper%rho_pah = rho_pah(icell,1:npah)
+            if (allocated(s0_fcharge_pah)) dust_helper%fcharge_pah = s0_fcharge_pah
+         end if
+#ifdef RT
+         dustAbs = s0_dustAbs ; dustSc = s0_dustSc ; dustRp = s0_dustRp
+         pahAbs = s0_pahAbs ; pahSc = s0_pahSc ; pahRp = s0_pahRp
+         if (ndust > 0) dust_helper%dustAbs = s0_dustAbs
+         if (npah > 0) dust_helper%pahAbs = s0_pahAbs
+#endif
+#elif defined(RT)
+         kAbs_loc = s0_kAbs_loc ; kSc_loc = s0_kSc_loc
+         dustAbs = s0_dustAbs ; dustSc = s0_dustSc ; dustRp = s0_dustRp
+#endif
+      else
+      pah_fion_changed = .false.
       rho = get_rho_rtz(nElement(:,icell))
 #ifndef CALIMA
       ! Include dust if we are tracking oxygen
@@ -1242,7 +1372,11 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          call compute_dust_rad_rates(dust_helper,advected_G0+UV_background_G0,Tk,ne,&
                                     &dustAbs,dustSc,dustRp,&
                                     &pahAbs,pahSc,pahRp)
-         if (npah > 0) call store_pah_ion_fraction(dust_helper, icell)
+         if (npah > 0) then
+            pah_fion_pre(1:npah) = max(pah_fion_vec(icell, 1:npah), 0d0)
+            call store_pah_ion_fraction(dust_helper, icell)
+            pah_fion_changed = any(max(pah_fion_vec(icell, 1:npah), 0d0) /= pah_fion_pre(1:npah))
+         end if
 #ifdef DEBUG
          if (rtz_equilibrium_test.gt.0) then
             call cpu_time(t_sub_end)
@@ -1286,11 +1420,61 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
       endif
 
 #endif
+      ! Populate Stage 0 retry cache for this cell (skip if store_pah_ion_fraction changed
+      ! pah_fion_vec, since a retry would otherwise see a different tau_dust_LW in dust_shield_tau)
+      if (rtz_equilibrium_test <= 0 .and. .not. pah_fion_changed) then
+         s0_rho = rho ; s0_Zsolar = Zsolar ; s0_Z_over_Zsun = Z_over_Zsun
+         s0_dtg_mw = dust_to_gas_mass_ratio_over_mw ; s0_dtm_mw = dust_to_metal_over_mw
+         s0_nElement_dep(:) = nElement_dep(:)
+         s0_ne = ne ; s0_mu = mu ; s0_TK = TK ; s0_dT2 = dT2
+         s0_tau_FUV = tau_dust_FUV ; s0_tau_LW = tau_dust_LW ; s0_tau_CO = tau_dust_CO
+         s0_band_later = band_later ; s0_trans_dust = trans_dust
+         s0_sh2_loc = sh2_loc ; s0_f_shd = f_shd ; s0_sco_loc = sco_loc ; s0_f_shd_CO = f_shd_CO
+         s0_bg_dust = bg_dust ; s0_bg_CO = bg_CO ; s0_ss_factor = ss_factor
+         s0_xe = xe ; s0_phi_s = phi_s
+         s0_tot_cr = total_cosmic_ray_ionization_rate
+         s0_H2_cr = H2_cosmic_ray_ionization_rate
+         s0_cr_scale = cosmic_ray_scale_factor
+         s0_adv_G0 = advected_G0
+#ifdef CALIMA
+         s0_rho_dust_tot = rho_dust_tot
+         if (npah > 0 .and. allocated(dust_helper%fcharge_pah)) then
+            if (.not. allocated(s0_fcharge_pah)) then
+               allocate(s0_fcharge_pah(size(dust_helper%fcharge_pah,1), size(dust_helper%fcharge_pah,2)))
+            end if
+            s0_fcharge_pah = dust_helper%fcharge_pah
+         end if
+#ifdef RT
+         s0_dustAbs = dustAbs ; s0_dustSc = dustSc ; s0_dustRp = dustRp
+         s0_pahAbs = pahAbs ; s0_pahSc = pahSc ; s0_pahRp = pahRp
+#endif
+#elif defined(RT)
+         s0_kAbs_loc = kAbs_loc ; s0_kSc_loc = kSc_loc
+         s0_dustAbs = dustAbs ; s0_dustSc = dustSc ; s0_dustRp = dustRp
+#endif
+#ifdef RT
+         s0_has_s1 = .false.
+#endif
+         s0_cache_cell = icell
+      end if
+      end if  ! end Stage 0 cache check
 
       ! UPDATE PHOTON DENSITY AND FLUX *************************************
       rec_charge = 0d0     ! set below when recombination photons are emitted
       ots_heat = 0d0 ; ots_dHe = 0d0 ; ots_Hrate = 0d0 ; ots_dH = 0d0
       if(rt_advect) then
+         if (s0_cache_cell == icell .and. s0_has_s1) then
+            recRad = s0_recRad ; recE = s0_recE
+            phAbs = s0_phAbs ; phSc = s0_phSc
+            rec_charge = s0_rec_charge
+#ifndef CALIMA
+            dustAbs = 0d0
+            if (rt_isIR) then
+               dustSc(iIR) = 0d0
+               dustRp(iIR) = 0d0
+            end if
+#endif
+         else
          recRad(1:nGroups)=0. ; phAbs(1:nGroups)=0.
          ! Scattering rate; reduce the photon flux, but not photon density:
          phSc(1:nGroups)=0.
@@ -1385,12 +1569,11 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          ! ABSORPTION/SCATTERING OF PHOTONS BY GAS
          if (condinit_kind .ne. 'dustyspress') then
             do igroup=1,nGroups       ! ----------------Ionization absorbtion
-               do i_current_Element=1,n_elements ! loop over elements
-                  if (elements(i_current_Element)%atomic_number.gt.0) then
-                     do i_current_Ion=1,elements(i_current_Element)%n_ions-1 ! loop over ions
-                        phAbs(igroup) = phAbs(igroup) + nElement_dep(i_current_Element) * dXion(i_current_Element, i_current_Ion) * signc(igroup,i_current_Element,i_current_Ion)  ! s-1
-                     end do  ! end loop over ions
-                  end if
+               do i_act=1,n_active
+                  i_current_Element = active_elements(i_act)
+                  do i_current_Ion=1,elements(i_current_Element)%n_ions-1 ! loop over ions
+                     phAbs(igroup) = phAbs(igroup) + nElement_dep(i_current_Element) * dXion(i_current_Element, i_current_Ion) * signc(igroup,i_current_Element,i_current_Ion)  ! s-1
+                  end do  ! end loop over ions
                end do ! end loop over elements
 
                ! Deal with molecules separately
@@ -1419,15 +1602,14 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                ! 13.6 eV the only gas absorbers are trace metals, and most photons leave the region.
                if (recRad(igroup) <= 0d0 .or. groupL0(igroup) < 13.55d0) cycle
                aN_g = 0d0 ; aE_g = 0d0
-               do i_current_Element=1,n_elements
-                  if (elements(i_current_Element)%atomic_number.gt.0) then
-                     do i_current_Ion=1,elements(i_current_Element)%n_ions-1
-                        aN_g = aN_g + nElement_dep(i_current_Element)*dXion(i_current_Element,i_current_Ion) &
-                                      * signc(igroup,i_current_Element,i_current_Ion)
-                        aE_g = aE_g + nElement_dep(i_current_Element)*dXion(i_current_Element,i_current_Ion) &
-                                      * sigec(igroup,i_current_Element,i_current_Ion)
-                     end do
-                  end if
+               do i_act=1,n_active
+                  i_current_Element = active_elements(i_act)
+                  do i_current_Ion=1,elements(i_current_Element)%n_ions-1
+                     aN_g = aN_g + nElement_dep(i_current_Element)*dXion(i_current_Element,i_current_Ion) &
+                                   * signc(igroup,i_current_Element,i_current_Ion)
+                     aE_g = aE_g + nElement_dep(i_current_Element)*dXion(i_current_Element,i_current_Ion) &
+                                   * sigec(igroup,i_current_Element,i_current_Ion)
+                  end do
                end do
                if (aN_g > 0d0) rec_charge = rec_charge + eV2erg &
                     * (recRad(igroup)*group_egy(igroup)*aE_g - recE(igroup)*aN_g) / (aN_g + dustAbs(igroup))
@@ -1447,6 +1629,13 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          end do
          dustAbs(:) = 0d0 ! Set to zero since we have already included it in the absorption rates
 #endif
+         if (rtz_equilibrium_test <= 0 .and. .not. rt_OTSA) then
+            s0_recRad = recRad ; s0_recE = recE
+            s0_phAbs = phAbs ; s0_phSc = phSc
+            s0_rec_charge = rec_charge
+            s0_has_s1 = .true.
+         end if
+         end if  ! end Stage 1 ddt-independent cache check
 
          dmom(1:ndim)=0d0
          do igroup=1,nGroups     ! ----------------- Do the update of N and F
@@ -1702,7 +1891,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          ! C(T) first (CALIMA: the dust of the precool call at T), whose rates are saved; then dC/dT
          ! from C(T (1 + 1e-5)) by a forward difference, or with rtz_dCdT_central from C(T (1 +- 1e-5))
          ! by a central one, one all_cooling call more (their difference is of relative order 1e-5)
-         saved_cooling_rates = 0.d0
+         if (rtz_equilibrium_test > 0) saved_cooling_rates = 0.d0
 #ifdef CALIMA
          dust_helper%use_precomp = .true.
 #endif
@@ -1710,7 +1899,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                            primary_cosmic_ray_ionization_rate, H2_cosmic_ray_ionization_rate, &
                            ss_factor, dNp, ilevel, Crate, saved_cooling_rates, saved_cooling_rates_names, &
                            t_indep_out=t_indep)
-         prime_cooling_rates = 0.d0
+         if (rtz_equilibrium_test > 0) prime_cooling_rates = 0.d0
 #ifdef CALIMA
          call rtgroups_derivative_calls(.true.)    ! WDB06rt: served from the precool solve
 #endif
@@ -1719,7 +1908,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                            ss_factor, dNp, ilevel, Crate_prime_a, prime_cooling_rates, prime_cooling_rates_names, &
                            t_indep_in=t_indep)
          if (rtz_dCdT_central) then
-            prime_cooling_rates = 0.d0
+            if (rtz_equilibrium_test > 0) prime_cooling_rates = 0.d0
             call all_cooling(TK - (1.d-5*TK), ne, aexp, nElement_dep(1:n_elements), dXion, nCO(icell), f_shd, trans_dust, advected_G0, UV_background_G0, dust_to_gas_mass_ratio_over_mw, xe, &
                               primary_cosmic_ray_ionization_rate, H2_cosmic_ray_ionization_rate, &
                               ss_factor, dNp, ilevel, Crate_prime_b, prime_cooling_rates, prime_cooling_rates_names, &
@@ -1997,6 +2186,10 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          ! is the nElement_dep becoming negative by too much of dust formation...
          ! we don't need compute_dust_update to return indices
          ! check negative ones here and count on loopCodes10
+         if (.not. lc_detail_inited) then
+            loopCodes08(:,1:nslot) = 0; loopCodes09(:,1:nslot) = 0; loopCodes10(:,0:nslot) = 0
+            lc_detail_inited = .true.
+         end if
          do loopCode_idx1=1,n_elements
             if (elements(loopCode_idx1)%atomic_number > 0) then
 
@@ -2292,9 +2485,13 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                end if
             end do
          end do
+         has_ct_hhe = .false.
+         TK_hhe = TK
          if (rtz_include_charge_exchange) then
-            do oel_h = 2, n_elements
-               if (elements(oel_h)%atomic_number <= 0) cycle
+            has_ct_hhe = .true.
+            do i_act = 1, n_active
+               oel_h = active_elements(i_act)
+               if (oel_h < 2) cycle
                do ost_h = 1, elements(oel_h)%n_ions
                   ct_ion_hhe(ost_h,oel_h) = charge_transfer_ionization(ost_h, oel_h, TK)
                   ct_rec_hhe(ost_h,oel_h) = charge_transfer_recombination(ost_h, oel_h, TK)
@@ -2316,8 +2513,9 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                Rk(2) = (rec_rate(2,1) + ots_dH) * ne_hhe + Rgrain_hhe(1,2)
                if (rtz_include_charge_exchange) then
                   ! X^+ + H -> X + H+ ionises H; X + H+ -> X^+ + H recombines it
-                  do oel_h = 2, n_elements
-                     if (elements(oel_h)%atomic_number <= 0) cycle
+                  do i_act = 1, n_active
+                     oel_h = active_elements(i_act)
+                     if (oel_h < 2) cycle
                      do ost_h = 1, elements(oel_h)%n_ions
                         if (oel_h == 2) then
                            Ik(1) = Ik(1) + ct_rec_hhe(ost_h,oel_h) * nElement_dep(2) * x_hhe(2,ost_h)
@@ -2395,6 +2593,10 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                      dt_rec = 0.9d0 * ddt(icell) / sqrt(2.d0+fracMax)
                      dt_rec = min(dt_rec,0.5d0*ddt(icell))
                      code = 8
+                     if (.not. lc_detail_inited) then
+                        loopCodes08(:,1:nslot) = 0; loopCodes09(:,1:nslot) = 0; loopCodes10(:,0:nslot) = 0
+                        lc_detail_inited = .true.
+                     end if
                      loopCodes08(el_h,st_h) = loopCodes08(el_h,st_h) + 1
                      RETURN
                   end if
@@ -2413,9 +2615,11 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
          end if
       end if
 
+      if (.not. rtz_hhe_implicit) has_ct_hhe = .false.
       ! Loop over all elements
       inv_nH_ion = 1.d0 / nElement_dep(1)                    ! for x_e after each ion update
-      do iElement = 1,n_elements
+      do i_act = 1, n_active
+         iElement = active_elements(i_act)
          if (elements(iElement)%atomic_number > 0) then
             if (rtz_hhe_implicit .and. iElement <= 2) cycle   ! solved above
             if (iElement /= 6 .and. iElement /= 8) then
@@ -2452,6 +2656,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
             !  end if
 
             ! Loop over the number of ions
+            ph_prev = 0d0
             do iIon = 1,n_ions
                ! Make sure we have the rates of all next ions
                ! previous ions are already computed
@@ -2475,7 +2680,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                   ! the WD01b fit depends on G0 sqrt(T)/ne: the local field as well as the background
                   ! (at the background alone every grain is as in the dark, with its largest rate);
                   ! the local field through the dust inside the cell, as for the H2
-                  if (rtz_include_dust_recombination .and. .not. (dust_ion_recombination .and. iIon == 1)) &
+                  if (rtz_include_dust_recombination .and. dust_effective_number_density > 0.d0 .and. .not. (dust_ion_recombination .and. iIon == 1)) &
                      saved_rates(iIon+1,3) = dust_recombination(iIon+1, iElement, TK, advected_G0*trans_dust + UV_background_G0*bg_dust, ne)
                end if
 
@@ -2566,7 +2771,7 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                      !        end do ! End loop over lesser ions
                      !    end do ! End loop over groups
                      !  else
-                        crl = crl + (SUM(signc(:,iElement,iIon-1)*dNp))
+                        crl = crl + ph_prev
                         ! OTSA: H0 photoionized on the spot by helium recombination photons
                         if (iElement == 1 .and. iIon == 2) crl = crl + ots_Hrate
                      !end if
@@ -2642,8 +2847,12 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                ! Photoionization  from the local radiation field
                if (rtz_include_photoionization.and.rt_advect) then
                   if (iIon .lt. n_ions) then 
-                     de = de + SUM(signc(:,iElement,iIon)*dNp)
+                     ph_cur = SUM(signc(:,iElement,iIon)*dNp)
+                     de = de + ph_cur
                      if (iElement == 1 .and. iIon == 1) de = de + ots_Hrate
+                     ph_prev = ph_cur
+                  else
+                     ph_prev = 0d0
                   end if
                end if
 #endif
@@ -2678,20 +2887,31 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                      HI_number_density = dXion(1,1) * nElement_dep(1)
                      HII_number_density = dXion(1,2) * nElement_dep(1)
 
-                     if (iIon.gt.1) then
-                        ! Ionization from less excited state
-                        cr = cr + (charge_transfer_ionization(iIon-1,iElement,TK) * dXion(iElement,iIon-1) * HII_number_density) ! Example:  O + H+ => O+ + H   
+                     if (has_ct_hhe .and. TK == TK_hhe) then
+                        if (iIon.gt.1) then
+                           cr = cr + (ct_ion_hhe(iIon-1,iElement) * dXion(iElement,iIon-1) * HII_number_density)
+                           de = de + (ct_rec_hhe(iIon,iElement) * HI_number_density)
+                        end if
+                        if (iIon.lt.n_ions) then
+                           de = de + (ct_ion_hhe(iIon,iElement) * HII_number_density)
+                           cr = cr + (ct_rec_hhe(iIon+1,iElement) * dXion(iElement,iIon+1) * HI_number_density)
+                        end if
+                     else
+                        if (iIon.gt.1) then
+                           ! Ionization from less excited state
+                           cr = cr + (charge_transfer_ionization(iIon-1,iElement,TK) * dXion(iElement,iIon-1) * HII_number_density) ! Example:  O + H+ => O+ + H   
 
-                        ! Charge exchange recombination 
-                        de = de + (charge_transfer_recombination(iIon,iElement,TK) * HI_number_density) ! Example:  O+ + H => O + H+
-                     end if
+                           ! Charge exchange recombination 
+                           de = de + (charge_transfer_recombination(iIon,iElement,TK) * HI_number_density) ! Example:  O+ + H => O + H+
+                        end if
 
-                     if (iIon.lt.n_ions) then
-                        ! Charge exchange ionization
-                        de = de + (charge_transfer_ionization(iIon,iElement,TK) * HII_number_density) ! Example:  O + H+ => O+ + H   
+                        if (iIon.lt.n_ions) then
+                           ! Charge exchange ionization
+                           de = de + (charge_transfer_ionization(iIon,iElement,TK) * HII_number_density) ! Example:  O + H+ => O+ + H   
 
-                        ! Charge exchange recombination from the more excited state
-                        cr = cr + (charge_transfer_recombination(iIon+1,iElement,TK) * dXion(iElement,iIon+1) * HI_number_density) ! Example:  O+ + H => O + H+
+                           ! Charge exchange recombination from the more excited state
+                           cr = cr + (charge_transfer_recombination(iIon+1,iElement,TK) * dXion(iElement,iIon+1) * HI_number_density) ! Example:  O+ + H => O + H+
+                        end if
                      end if
                   end if
                end if
@@ -2793,6 +3013,10 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
                         end if
 #endif
                         code=8
+                        if (.not. lc_detail_inited) then
+                           loopCodes08(:,1:nslot) = 0; loopCodes09(:,1:nslot) = 0; loopCodes10(:,0:nslot) = 0
+                           lc_detail_inited = .true.
+                        end if
                         loopCodes08(6,1) = loopCodes08(6,1) + 1
                         RETURN
                      end if
@@ -2850,6 +3074,10 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 #endif
                      code=8 !TODO(code) update this code for each ion
 
+                     if (.not. lc_detail_inited) then
+                        loopCodes08(:,1:nslot) = 0; loopCodes09(:,1:nslot) = 0; loopCodes10(:,0:nslot) = 0
+                        lc_detail_inited = .true.
+                     end if
                      loopCodes08(iElement,iIon) = loopCodes08(iElement,iIon) + 1
                      
 #ifdef RTZ_ONE_CELL_TEST
@@ -2902,6 +3130,10 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 #endif
                      code=9
 
+                     if (.not. lc_detail_inited) then
+                        loopCodes08(:,1:nslot) = 0; loopCodes09(:,1:nslot) = 0; loopCodes10(:,0:nslot) = 0
+                        lc_detail_inited = .true.
+                     end if
                      loopCodes09(iElement,iIon) = loopCodes09(iElement,iIon) + 1
 
 #ifdef RTZ_ONE_CELL_TEST

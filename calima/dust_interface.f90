@@ -2,7 +2,7 @@ module dust_interface
     use amr_commons, only:dp,ndim
     use amr_parameters, only: nvector
     use dust_charging, only: RTGState, RTGResult, RTG_NRI, RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, RTG_RECOMB_IMPORTANT, ISRF_ND, &
-                                      RI_ATOMIC
+                                      ISRF_DCHARGE, RI_ATOMIC
     use dust_radiation, only: TdustLin
     use constants
     use dust_commons
@@ -53,6 +53,8 @@ module dust_interface
         real(dp) :: Pinj(1:ndust) = 0d0, Prec(1:ndust) = 0d0          ! erg/s per grain
         integer :: Dmode(1:ndust) = 0
         real(dp) :: D(ISRF_ND, 1:ndust) = 1d0
+        logical :: has_dgau(1:ndust) = .false.
+        real(dp) :: Dgau(-1:maxval(ISRF_DCHARGE), 1:ndust) = 1d0
         real(dp) :: alpha(RTG_NRI, 1:ndust) = 0d0                    ! cm^3 s^-1 per grain
     end type ChargeOut
     abstract interface
@@ -386,8 +388,12 @@ contains
                     jc = max(-1, min(dinfo%nion_charges, coulomb_jmax))
                     do ii = 1, dinfo%ndust
                         if (.not. dustbins_props(ii)%need_coulomb) cycle
-                        call compute_Coulomb_focusing_ions(ii,Tk,dinfo%Z_dust(ii),dinfo%Z_sigma(ii),jc,&
-                                                           dinfo%Coulomb_factor(ii,-1:jc))
+                        if (co%has_dgau(ii) .and. jc <= maxval(ISRF_DCHARGE)) then
+                            dinfo%Coulomb_factor(ii,-1:jc) = co%Dgau(-1:jc, ii)
+                        else
+                            call compute_Coulomb_focusing_ions(ii,Tk,dinfo%Z_dust(ii),dinfo%Z_sigma(ii),jc,&
+                                                               dinfo%Coulomb_factor(ii,-1:jc))
+                        end if
                         ! the low impactor charges over the exact P(Z), where the Gaussian of <Z> and sigma_Z
                         ! misses the tail at the opposite sign (small grains in cold gas): the charging
                         ! routine's correction (Dmode 1) or factors (Dmode 2)
@@ -714,6 +720,8 @@ contains
                         ! ones at its <Z>, sigma and T (Dmode 1): predictions from this solve then follow the drift
                         ! of <Z>, sigma and T, as those of a narrow WDB06rt P(Z) do
                         call compute_Coulomb_focusing_ions(ii, Tk, rr%Zmean, rr%Zsigma, maxval(ISRF_DCHARGE), dgau)
+                        co%Dgau(-1:maxval(ISRF_DCHARGE), ii) = dgau(-1:maxval(ISRF_DCHARGE))
+                        co%has_dgau(ii) = .true.
                         do jd = 1, size(ISRF_DCHARGE)
                             st%Dratio(jd) = st%Dratio(jd)/max(dgau(ISRF_DCHARGE(jd)), tiny(1d0))
                         end do
