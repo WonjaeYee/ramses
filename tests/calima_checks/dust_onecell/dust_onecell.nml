@@ -1,0 +1,231 @@
+! dust_onecell (tests/calima_checks): one-cell CALIMA checks with the standalone driver (calima/dust_test.f90, the
+! gas held fixed), on the slab1d build (4 grain + 2 PAH bins, 8 groups). The run stops in the initialisation and
+! writes dust_onecell_test.log (no snapshot). check-dust_onecell.py checks:
+!  - the PAH charges of compute_pah_charge_equilibrium and compute_pah_peh_equilibrium, which share one rate model,
+!    agree to round-off on 12 fields x 2 bins ('# PAHCHG' lines; the PEH one took the size in microns before);
+!  - with only processes that move mass between bins (grain coagulation; PAH coalescence, cluster evaporation and
+!    freezing onto grains), the gas-phase elements do not change: dust_solver_type 4 (the default) keeps the split
+!    to round-off; type 2 (variant, reported) moves ~1e-3 of the carbon into the grains;
+!  - grain shattering at warm diffuse gas (variant): fragments below the smallest bin go back to the gas, so each
+!    element's gas + grains is checked instead;
+!  - type 4 against a converged RK54 run (errmax 1e-6, 10x the steps).
+! The dense cold state is coagulation_test.nml's (tests/dust_evolution).
+
+&RUN_PARAMS
+hydro=.true.
+rt=.true.
+poisson=.false.
+pic=.false.
+static=.true.
+nrestart=0
+ncontrol=10
+nstepmax=1
+nsubcycle=10*1
+verbose=.false.
+/
+
+&AMR_PARAMS
+levelmin=6
+levelmax=6
+ngridmax=20000
+nexpand=1
+boxlen=5.0
+/
+
+&INIT_PARAMS
+! (the driver sets its own gas and grains from test_nH, z_ave and DTMinit: this state is not used)
+nregion=1
+region_type(1)='square'
+x_center=2.5
+length_x=100.0
+exp_region=10.0
+d_region=410.0594773281
+p_region=28344.0401545440
+var_region(1,1)=7.3769344076e-01       ! Hydrogen
+var_region(1,2)=2.4927983064e-01       ! Helium
+var_region(1,3)=0.0       ! Carbon
+var_region(1,4)=0.0       ! Nitrogen
+var_region(1,5)=0.0       ! Oxygen
+var_region(1,6)=0.0       ! Neon
+var_region(1,7)=0.0       ! Magnesium
+var_region(1,8)=0.0       ! Silicon
+var_region(1,9)=0.0       ! Sulphur
+var_region(1,10)=0.0       ! Iron
+var_region(1,11)=0.0                     ! CO
+var_region(1,12)=5.8971360198e-05          ! PAHBin_01
+var_region(1,13)=5.8971360198e-05          ! PAHBin_02
+var_region(1,14)=5.8971360198e-04          ! DustBin_01
+var_region(1,15)=5.8971360198e-04          ! DustBin_02
+var_region(1,16)=1.8377631215e-03          ! DustBin_03
+var_region(1,17)=1.8377631215e-03          ! DustBin_04
+var_region(1,18)=9.999990e-01          ! Hydrogen stage 1
+var_region(1,19)=1.000000e-06          ! Hydrogen stage 2
+var_region(1,20)=1.000000e+00          ! Helium stage 1
+var_region(1,21)=1.000000e-06          ! Helium stage 2
+var_region(1,22)=1.000000e-06          ! Helium stage 3
+var_region(1,23)=1.000000e+00          ! Carbon stage 1
+var_region(1,24)=1.000000e-06          ! Carbon stage 2
+var_region(1,25)=1.000000e-06          ! Carbon stage 3
+var_region(1,26)=1.000000e-06          ! Carbon stage 4
+var_region(1,27)=1.000000e-06          ! Carbon stage 5
+var_region(1,28)=1.000000e-06          ! Carbon stage 6
+var_region(1,29)=1.000000e-06          ! Carbon stage 7
+var_region(1,30)=1.000000e+00          ! Nitrogen stage 1
+var_region(1,31)=1.000000e-06          ! Nitrogen stage 2
+var_region(1,32)=1.000000e-06          ! Nitrogen stage 3
+var_region(1,33)=1.000000e-06          ! Nitrogen stage 4
+var_region(1,34)=1.000000e-06          ! Nitrogen stage 5
+var_region(1,35)=1.000000e-06          ! Nitrogen stage 6
+var_region(1,36)=1.000000e+00          ! Oxygen stage 1
+var_region(1,37)=1.000000e-06          ! Oxygen stage 2
+var_region(1,38)=1.000000e-06          ! Oxygen stage 3
+var_region(1,39)=1.000000e-06          ! Oxygen stage 4
+var_region(1,40)=1.000000e-06          ! Oxygen stage 5
+var_region(1,41)=1.000000e-06          ! Oxygen stage 6
+var_region(1,42)=1.000000e+00          ! Neon stage 1
+var_region(1,43)=1.000000e-06          ! Neon stage 2
+var_region(1,44)=1.000000e-06          ! Neon stage 3
+var_region(1,45)=1.000000e-06          ! Neon stage 4
+var_region(1,46)=1.000000e-06          ! Neon stage 5
+var_region(1,47)=1.000000e-06          ! Neon stage 6
+var_region(1,48)=1.000000e+00          ! Magnesium stage 1
+var_region(1,49)=1.000000e-06          ! Magnesium stage 2
+var_region(1,50)=1.000000e-06          ! Magnesium stage 3
+var_region(1,51)=1.000000e-06          ! Magnesium stage 4
+var_region(1,52)=1.000000e-06          ! Magnesium stage 5
+var_region(1,53)=1.000000e-06          ! Magnesium stage 6
+var_region(1,54)=1.000000e+00          ! Silicon stage 1
+var_region(1,55)=1.000000e-06          ! Silicon stage 2
+var_region(1,56)=1.000000e-06          ! Silicon stage 3
+var_region(1,57)=1.000000e-06          ! Silicon stage 4
+var_region(1,58)=1.000000e-06          ! Silicon stage 5
+var_region(1,59)=1.000000e-06          ! Silicon stage 6
+var_region(1,60)=1.000000e+00          ! Sulphur stage 1
+var_region(1,61)=1.000000e-06          ! Sulphur stage 2
+var_region(1,62)=1.000000e-06          ! Sulphur stage 3
+var_region(1,63)=1.000000e-06          ! Sulphur stage 4
+var_region(1,64)=1.000000e-06          ! Sulphur stage 5
+var_region(1,65)=1.000000e-06          ! Sulphur stage 6
+var_region(1,66)=1.000000e+00          ! Iron stage 1
+var_region(1,67)=1.000000e-06          ! Iron stage 2
+var_region(1,68)=1.000000e-06          ! Iron stage 3
+var_region(1,69)=1.000000e-06          ! Iron stage 4
+var_region(1,70)=1.000000e-06          ! Iron stage 5
+var_region(1,71)=1.000000e-06          ! Iron stage 6
+var_region(1,72)=0.0                     ! H2
+/
+
+&OUTPUT_PARAMS
+noutput=1
+tout=1.0
+/
+
+&HYDRO_PARAMS
+gamma=1.666667
+courant_factor=0.8
+scheme='muscl'
+slope_type=1
+riemann='hllc'
+pressure_fix=.true.
+beta_fix=0.5
+data_dir='rtz_data/'
+/
+
+&COOLING_PARAMS
+cooling=.true.
+metal=.true.
+neq_chem=.true.
+z_ave=1
+/
+
+&UNITS_PARAMS
+units_density=1.66e-24
+units_time=3.1557e+13
+units_length=3.0857e+18
+/
+
+&RT_PARAMS
+X=0.73769344
+Y=2.49279831e-01
+rt_flux_scheme='glf'
+rt_courant_factor=0.8
+rt_c_fraction=0.001
+rtz_T_frac=0.1, rtz_x_frac=0.1, rtz_Np_frac=0.2     ! the defaults
+rt_smooth=.true.
+rt_nsubcycle=10
+rt_otsa=.true.
+rt_pressBoost=0
+rt_is_init_xion=.false.
+rt_output_coolstats=.true.
+rtz_cooling=.true.
+rtz_source_temperature=42900
+rt_TConst=10000
+isHe=.true.
+isH2_rtz=.false.
+isCO_rtz=.false.
+rtz_include_collisional_ionization=.true.
+rtz_include_photoionization=.false.
+rtz_include_charge_exchange=.true.
+rtz_include_dust=.true.
+rtz_include_dust_recombination=.true.
+rtz_include_cosmic_ray_ionization=.false.
+rtz_primary_cosmic_ray_ionization_rate=0.d0
+rtz_include_HM12_UVB=.false.
+rtz_UV_background_G0=0.d0
+/
+
+&RT_GROUPS
+groupL0       = 0.1, 1, 5.6, 11.2, 13.6, 15.2, 24.59, 54.42
+groupL1       = 1, 5.6, 11.2, 13.6, 15.2, 24.59, 54.42, 500
+/
+
+&CALIMA_PARAMS
+dust_test=.true.
+test_name='onecell'
+test_nH=1.0d5               ! dense cold molecular gas (coagulation_test.nml)
+test_Tk=1.0d1
+test_ne=1.0d-7
+test_mu=2.3d0
+test_nsteps=500
+test_dt=1.0d4               ! yr: 5 Myr
+dust_solver_type=4
+dust_accretion=.false.
+dust_sputtering=.false.
+dust_coagulation=.true.
+coagulation_model='Aoyama2017'
+shattering_model='Hirashita2015'
+pah_coalescence=.true.
+pah_cluster_evaporation=.true.
+pah_freezing=.true.
+pah_pe_heating=.true.
+charging_model='WDB06isrf'
+Sconstant=0.333333333d0
+tensile_strength=2d8,1.5d9
+Youngs_modulus=1.0d11,5.4d11
+Poisson_ratio=0.32,0.17
+surf_energy=75d0,25d0
+work_function=4.4d0,8.0d0
+band_gap=0.0d0,5.0d0
+e_escape_length=1d-7,1d-7
+separate_refractive_index=.true.,.false.
+slope_frag_func=0.4333d0
+DTMinit=0.4d0
+fpah_ini=0.1d0
+dust_composition(1,6) = 1d0
+dust_composition(2,8)  = 4d0
+dust_composition(2,12) = 1d0
+dust_composition(2,14) = 1d0
+dust_composition(2,26) = 1d0
+dustbins_per_chemtype=2,2
+asize=0.01d0,0.1d0,0.005d0,0.1d0
+sgrain=2.2d0,2.2d0,3.3d0,3.3d0
+amin = 4d-3,3d-2,1d-3,2d-2
+amax = 3d-2,1d0,2d-2,1d0
+pah_nc = 54,418
+pah_nc_min = 12,101
+pah_nc_max = 101,29952
+spah = 2d0,2d0
+pah_ncharge_states = 4, 4
+pah_is_cluster = .false.,.true.
+dust_tables_dir='rtz_data/calima_data/'
+/

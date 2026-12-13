@@ -265,16 +265,16 @@ subroutine run_dust_solver_test()
     end do
     write(unit_log, *) ''
 
-    ! Write initial state (t = 0)
-    write(unit_log, '(ES15.7E3,ES15.7E3)', advance='no') 0.0_dp, dust_helper%local_ne
+    ! Write initial state (t = 0). The rows carry 17 digits: tests/calima_checks/dust_onecell checks mass conservation to round-off
+    write(unit_log, '(ES24.16E3,ES24.16E3)', advance='no') 0.0_dp, dust_helper%local_ne
     do i = 1, n_elements
-        write(unit_log, '(A,ES15.7E3)', advance='no') ' ', nElement(i)
+        write(unit_log, '(A,ES24.16E3)', advance='no') ' ', nElement(i)
     end do
     do i = 1, ndust
-        write(unit_log, '(A,ES15.7E3)', advance='no') ' ', dust_helper%rho_dust(i)
+        write(unit_log, '(A,ES24.16E3)', advance='no') ' ', dust_helper%rho_dust(i)
     end do
     do i = 1, npah
-        write(unit_log, '(A,ES15.7E3)', advance='no') ' ', dust_helper%rho_pah(i)
+        write(unit_log, '(A,ES24.16E3)', advance='no') ' ', dust_helper%rho_pah(i)
     end do
     write(unit_log, *) ''
 
@@ -282,6 +282,13 @@ subroutine run_dust_solver_test()
     dt = test_dt * yr2sec
     t_yr = 0.0_dp
     n_not_ok = 0
+#ifdef RT
+    ! The PAH charges of the two routines that share its rate model, on the same fields (tests/calima_checks/
+    ! dust_onecell): they must agree to round-off. Before fix/calima-harley-review the PEH one took the PAH size in
+    ! microns for the ionisation potentials (both 3.9 eV) and the charge-only one in cm.
+    if (npah > 0) call pah_charge_consistency(unit_log)
+#endif
+
     call cpu_time(t_cpu0)
 
     do step = 1, test_nsteps
@@ -293,15 +300,15 @@ subroutine run_dust_solver_test()
         t_yr = t_yr + test_dt
 
         ! Print to log file
-        write(unit_log, '(ES15.7E3,ES15.7E3)', advance='no') t_yr, dust_helper%local_ne
+        write(unit_log, '(ES24.16E3,ES24.16E3)', advance='no') t_yr, dust_helper%local_ne
         do i = 1, n_elements
-            write(unit_log, '(A,ES15.7E3)', advance='no') ' ', nElement(i)
+            write(unit_log, '(A,ES24.16E3)', advance='no') ' ', nElement(i)
         end do
         do i = 1, ndust
-            write(unit_log, '(A,ES15.7E3)', advance='no') ' ', dust_helper%rho_dust(i)
+            write(unit_log, '(A,ES24.16E3)', advance='no') ' ', dust_helper%rho_dust(i)
         end do
         do i = 1, npah
-            write(unit_log, '(A,ES15.7E3)', advance='no') ' ', dust_helper%rho_pah(i)
+            write(unit_log, '(A,ES24.16E3)', advance='no') ' ', dust_helper%rho_pah(i)
         end do
         write(unit_log, *) ''
 
@@ -322,5 +329,51 @@ subroutine run_dust_solver_test()
     write(*,*) 'CALIMA DUST SOLVER TEST COMPLETE. Log written to ', trim(log_filename)
     write(*,*) 'Stopping run now.'
     call clean_stop()
+
+#ifdef RT
+contains
+
+    subroutine pah_charge_consistency(unit)
+        ! '# PAHCHG' lines in the log: for each PAH bin and each field (N photons cm^-3 in each of 6 groups between 2
+        ! and 12.5 eV), n_e and T, the charge distribution of compute_pah_charge_equilibrium ('chg') and of
+        ! compute_pah_peh_equilibrium ('peh'), and the latter's photo-electron share of the absorbed power.
+        ! The driver runs in CALIMA's initialisation, before RT reads its groups and sets the cross-sections: the
+        ! groups here are its own, with sigma c = 1e-17 cm^2 per C atom (x 0.01 below 6 eV) for both charges. Both
+        ! routines get the same inputs, which is all the comparison needs.
+        use constants, only: eV2erg
+        use pah_photoelectric_heating, only: compute_pah_charge_equilibrium, compute_pah_peh_equilibrium
+        integer, intent(in) :: unit
+        integer, parameter :: ng = 6
+        real(dp), parameter :: E(ng) = [2d0, 4d0, 6.5d0, 8.5d0, 10.5d0, 12.5d0]
+        real(dp), parameter :: Nlist(3) = [1d-3, 1d-1, 1d1], nelist(2) = [1d-4, 1d-1], Tlist(2) = [1d2, 8d3]
+        real(dp) :: Np(ng), Erad(ng), Pabs(ng), Pinj, Prad, Prec, csn(ng)
+        real(dp), allocatable :: f_chg(:), f_peh(:)
+        integer :: ii, a, b, c, ns
+        character(len=96) :: fmt
+        do ii = 1, npah
+            ns = pahbins_props(ii)%ncharge_states
+            csn = 1d-17 * pahbins_props(ii)%nc * 2.99792458d10
+            where (E < 6d0) csn = 1d-2 * csn
+            allocate(f_chg(ns), f_peh(ns))
+            write(fmt, '(A,I0,A,I0,A)') '(A,I0,3(A,ES10.3),A,', ns, 'ES24.16,A,', ns, 'ES24.16,A,ES12.4)'
+            do a = 1, size(Nlist)
+                Np = Nlist(a)
+                Erad = Np * E * eV2erg
+                do b = 1, size(nelist)
+                    do c = 1, size(Tlist)
+                        f_chg = 0d0 ; f_peh = 0d0 ; Pabs = 0d0 ; Pinj = 0d0 ; Prad = 0d0 ; Prec = 0d0
+                        call compute_pah_charge_equilibrium(ii, csn, csn, csn, csn, ng, Np, E, 3d7, &
+                             Tlist(c), nelist(b), f_chg)
+                        call compute_pah_peh_equilibrium(ii, csn, csn, csn, csn, ng, Np, E, Erad, 3d7, &
+                             Tlist(c), nelist(b), f_peh, Pabs, Pinj, Prad, Prec)
+                        write(unit, fmt) '# PAHCHG bin ', ii, ' N ', Nlist(a), ' ne ', nelist(b), ' T ', Tlist(c), &
+                             ' chg ', f_chg, ' peh ', f_peh, ' Pinj/Pabs ', Pinj / max(sum(Pabs), tiny(1d0))
+                    end do
+                end do
+            end do
+            deallocate(f_chg, f_peh)
+        end do
+    end subroutine pah_charge_consistency
+#endif
 
 end subroutine run_dust_solver_test
