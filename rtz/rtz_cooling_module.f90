@@ -1635,7 +1635,6 @@ SUBROUTINE rtz_solve_cooling(T2, aexp, xion, nElement, nCO, &
 #endif
       else
          dust_helper%local_rad_ani(:) = 0d0
-         dust_helper%local_solid_angle(:) = 0d0
       end if
 
       ! With RT, the dust transmission of each group from its attenuation rate dustRp (C_abs + (1-g) C_sca

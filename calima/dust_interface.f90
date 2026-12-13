@@ -157,9 +157,8 @@ contains
         integer :: i
         real(dp) :: rad_ani
 
-        ! the groups at the floor (skipped below) are isotropic and get no solid angle
+        ! the groups at the floor (skipped below) are isotropic
         dinfo%local_rad_ani = 0d0
-        dinfo%local_solid_angle = 0d0
         if (all(Np.le.dinfo%smallNp)) return
 
         if (fixed_rad_ani .eq. -1d0) then
@@ -167,11 +166,9 @@ contains
                 if (Np(i) .le. dinfo%smallNp) cycle
                 rad_ani = sqrt(sum(Fp(:,i)**2d0)) / (Np(i) * dinfo%local_c)
                 dinfo%local_rad_ani(i) = rad_ani
-                dinfo%local_solid_angle(i) = 2d0 * pi * (1d0 + (1d0 - rad_ani)**2d0) 
             end do
         else
             dinfo%local_rad_ani = fixed_rad_ani
-            dinfo%local_solid_angle = 2d0 * pi * (1d0 + (1d0 - fixed_rad_ani)**2d0)
         end if
     end subroutine compute_local_anisotropy_factor
 
@@ -491,7 +488,7 @@ contains
                                                             dinfo%csa_pah(i_neutral,:),&
                                                             dinfo%csa_pah(i_charged,:),&
                                                             dinfo%csa_pah(i_charged,:),&
-                                                            dinfo%nGroups,dinfo%local_solid_angle(:),&
+                                                            dinfo%nGroups,&
                                                             Np(:),dinfo%group_eV(:),dinfo%Erad(:),&
                                                             dinfo%local_c,Tk,ne,dinfo%fcharge_pah(:,ii),&
                                                             dinfo%Pabs_pah(ii,:),dinfo%Pinj_pah(ii),&
@@ -515,7 +512,7 @@ contains
                                                         dinfo%csa_pah(i_neutral,:),&
                                                         dinfo%csa_pah(i_charged,:),&
                                                         dinfo%csa_pah(i_charged,:),&
-                                                        dinfo%nGroups,dinfo%local_solid_angle(:),&
+                                                        dinfo%nGroups,&
                                                         Np(:),dinfo%group_eV(:),dinfo%local_c,&
                                                         Tk,ne,dinfo%fcharge_pah(:,ii))
                 end do
