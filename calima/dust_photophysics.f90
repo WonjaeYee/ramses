@@ -3137,8 +3137,10 @@ module pah_photoelectric_heating
         if (all(Np.eq.0d0)) return
 
         ! 1. Get the PAH molecule details from per-bin properties
+        ! (the size in cm, as ionisation_potential wants it: %apah is in microns, with which the
+        ! neutral and cation IPs both came out 3.9 eV)
         Nc = pahbins_props(i_pah)%nc
-        a_pah = pahbins_props(i_pah)%apah
+        a_pah = pahbins_props(i_pah)%apah_cm
 
         ! 2. Compute the electron detachment rate for the anion for each group
         IP_anion = ionisation_potential(-1, a_pah)
