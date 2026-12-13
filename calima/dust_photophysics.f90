@@ -3132,7 +3132,7 @@ module pah_photoelectric_heating
         real(dp) :: f_anion, f_neutral, f_1, f_2, f_total
         real(dp) :: w_n, w_1, w_2
         real(dp) :: f_cat, f_dicat
-        real(dp) :: Pinj_local, Prad_local, Prec_local
+        real(dp) :: Pinj_local, Prad_local, Prec_local, P_euv
         real(dp),dimension(1:nGroups) :: Pabs_local
         real(dp),dimension(1:nGroups) :: yield_anion, yield_neutral, yield_cation
 
@@ -3267,8 +3267,18 @@ module pah_photoelectric_heating
         end do
         Pinj_pah = Pinj_pah + Pinj_local ! [erg/s]
 
-        ! 12. Compute the radiative cooling power of the PAH molecule
-        Prad_pah = Prad_pah + max(sum(Pabs_local) - Pinj_local,0d0)
+        ! 12. Compute the radiative cooling power of the PAH molecule: what it absorbs and does not give
+        !     the photo-electrons, and the ionising photons it absorbs (skipped above, but removed from
+        !     the groups by compute_dust_rad_rates like the others), all re-emitted in the IR
+        P_euv = 0d0
+        if (.not.pah_pe_nolyman) then
+            do i = 1, nGroups
+                if (E(i) .le. 13.6d0) cycle
+                P_euv = P_euv + Erad(i) * (csa_anion(i)*fcharge_pahs(1) + csa_neutral(i)*fcharge_pahs(2) &
+                                         + csa_cation(i)*f_cat + csa_dication(i)*f_dicat)
+            end do
+        end if
+        Prad_pah = Prad_pah + max(sum(Pabs_local) - Pinj_local,0d0) + P_euv
 
         ! 13. Compute the recombination cooling power of the PAH molecule
         Prec_local = k_att * fcharge_pahs(2) + &

@@ -311,6 +311,7 @@ contains
         ! ---- Local variables ----
         integer :: ii,j,jc
         integer :: i_neutral, i_charged   ! csa_pah row indices: neutral=2*ii-1, charged=2*ii
+        real(dp) :: f_ion                 ! a PAH bin's ion fraction in the photon absorption (pah_fion_vec)
         real(dp) :: nHI
         logical :: skip_coulomb
         logical :: need_T, need_Z   ! the grain temperature, the grain charge, are used
@@ -515,6 +516,20 @@ contains
                                                         dinfo%nGroups,&
                                                         Np(:),dinfo%group_eV(:),dinfo%local_c,&
                                                         Tk,ne,dinfo%fcharge_pah(:,ii))
+                    ! The PAHs re-emit in the IR all they absorb (the IR group gets Prad_pah with rt_isIR;
+                    ! without it the starlight absorbed by the PAHs left the radiation): every group, at
+                    ! the neutral and charged cross-sections and the ion fraction with which
+                    ! compute_dust_rad_rates removed the photons this substep (pah_fion_vec), so that what
+                    ! leaves the groups comes back. Without that call (no rt_advect) the PAHs remove no
+                    ! photons, and re-emit none.
+                    f_ion = -1d0
+                    if (dinfo%icell >= 1 .and. dinfo%icell <= nvector) f_ion = pah_fion_vec(dinfo%icell, ii)
+                    if (f_ion >= 0d0) then
+                        dinfo%Prad_pah(ii) = sum(dinfo%Erad(:) * ((1d0-f_ion)*dinfo%csa_pah(i_neutral,:) &
+                                                                + f_ion*dinfo%csa_pah(i_charged,:)))
+                    else
+                        dinfo%Prad_pah(ii) = 0d0
+                    end if
                 end do
             else
                 ! We don't want PAH PEH but don't have rt, so we just interpolate
