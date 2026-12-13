@@ -157,9 +157,8 @@ contains
         integer :: i
         real(dp) :: rad_ani
 
-        ! the groups at the floor (skipped below) are isotropic and get no solid angle
+        ! the groups at the floor (skipped below) are isotropic
         dinfo%local_rad_ani = 0d0
-        dinfo%local_solid_angle = 0d0
         if (all(Np.le.dinfo%smallNp)) return
 
         if (fixed_rad_ani .eq. -1d0) then
@@ -167,11 +166,9 @@ contains
                 if (Np(i) .le. dinfo%smallNp) cycle
                 rad_ani = sqrt(sum(Fp(:,i)**2d0)) / (Np(i) * dinfo%local_c)
                 dinfo%local_rad_ani(i) = rad_ani
-                dinfo%local_solid_angle(i) = 2d0 * pi * (1d0 + (1d0 - rad_ani)**2d0) 
             end do
         else
             dinfo%local_rad_ani = fixed_rad_ani
-            dinfo%local_solid_angle = 2d0 * pi * (1d0 + (1d0 - fixed_rad_ani)**2d0)
         end if
     end subroutine compute_local_anisotropy_factor
 
@@ -314,6 +311,7 @@ contains
         ! ---- Local variables ----
         integer :: ii,j,jc
         integer :: i_neutral, i_charged   ! csa_pah row indices: neutral=2*ii-1, charged=2*ii
+        real(dp) :: f_ion                 ! a PAH bin's ion fraction in the photon absorption (pah_fion_vec)
         real(dp) :: nHI
         logical :: skip_coulomb
         logical :: need_T, need_Z   ! the grain temperature, the grain charge, are used
@@ -491,7 +489,7 @@ contains
                                                             dinfo%csa_pah(i_neutral,:),&
                                                             dinfo%csa_pah(i_charged,:),&
                                                             dinfo%csa_pah(i_charged,:),&
-                                                            dinfo%nGroups,dinfo%local_solid_angle(:),&
+                                                            dinfo%nGroups,&
                                                             Np(:),dinfo%group_eV(:),dinfo%Erad(:),&
                                                             dinfo%local_c,Tk,ne,dinfo%fcharge_pah(:,ii),&
                                                             dinfo%Pabs_pah(ii,:),dinfo%Pinj_pah(ii),&
@@ -515,9 +513,23 @@ contains
                                                         dinfo%csa_pah(i_neutral,:),&
                                                         dinfo%csa_pah(i_charged,:),&
                                                         dinfo%csa_pah(i_charged,:),&
-                                                        dinfo%nGroups,dinfo%local_solid_angle(:),&
+                                                        dinfo%nGroups,&
                                                         Np(:),dinfo%group_eV(:),dinfo%local_c,&
                                                         Tk,ne,dinfo%fcharge_pah(:,ii))
+                    ! The PAHs re-emit in the IR all they absorb (the IR group gets Prad_pah with rt_isIR;
+                    ! without it the starlight absorbed by the PAHs left the radiation): every group, at
+                    ! the neutral and charged cross-sections and the ion fraction with which
+                    ! compute_dust_rad_rates removed the photons this substep (pah_fion_vec), so that what
+                    ! leaves the groups comes back. Without that call (no rt_advect) the PAHs remove no
+                    ! photons, and re-emit none.
+                    f_ion = -1d0
+                    if (dinfo%icell >= 1 .and. dinfo%icell <= nvector) f_ion = pah_fion_vec(dinfo%icell, ii)
+                    if (f_ion >= 0d0) then
+                        dinfo%Prad_pah(ii) = sum(dinfo%Erad(:) * ((1d0-f_ion)*dinfo%csa_pah(i_neutral,:) &
+                                                                + f_ion*dinfo%csa_pah(i_charged,:)))
+                    else
+                        dinfo%Prad_pah(ii) = 0d0
+                    end if
                 end do
             else
                 ! We don't want PAH PEH but don't have rt, so we just interpolate

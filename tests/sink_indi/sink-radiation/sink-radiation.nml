@@ -286,7 +286,7 @@
 &calima_params
     !----------- Global CALIMA parameters -----------!
     dust_log=.false. ! Activate the logging of dust evolution
-    dust_solver_type=2 ! Which ODE solver to use (2:Anninos)
+    dust_solver_type=4 ! Which ODE solver to use (4: Anninos-coupled, the default)
 
     !----------- Dust evolution switches -----------!
     dust_coagulation=.false. ! Activate dust coagulation

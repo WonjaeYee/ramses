@@ -1,0 +1,217 @@
+! rad_energy (tests/calima_checks): the radiation energy budget of the CALIMA grains and PAHs.
+! A periodic, uniform 64-cell box (the Draine slab's gas, n_H = 410 cm^-3, CALIMA dust: 4 grain + 2 PAH bins) at
+! fixed T (rt_TConst), with an isotropic field in the 3 non-ionising groups (1-13.6 eV) and the IR group (0.1-1 eV,
+! rt_isIR) and the ionising groups empty at t = 0 (the build's 8 standard groups). The gas absorbs nothing (no gas-phase
+! metals: H and He absorb only above 13.6 eV; no H2/CO; rtz_include_photoionization alone does not stop the metals
+! absorbing the photons, only ionising), grain PE heating and the
+! gas-grain collisions are off: all the grains and PAHs absorb they re-emit in the IR group, so the total radiation
+! energy sum_g egy_g N_g must stay constant while the starlight is absorbed (~4 absorption times by the end).
+! check-rad_energy.py checks it for this run (PAH charges from the local groups, pah_pe_heating off: the default)
+! and runs the full PAH PEH model (pah_pe_heating, not _isrf), whose photo-electrons may take a few % of what the
+! PAHs absorb, and the ISRF-table PEH (production) for the record.
+! Before the fixes of fix/calima-harley-review: the PAHs' absorbed energy was lost (Prad_pah = 0 without PEH),
+! and the full PEH put up to 4 pi times what they absorb into the IR (a solid-angle factor in the PAH rates).
+
+&RUN_PARAMS
+hydro=.true.
+rt=.true.
+poisson=.false.
+pic=.false.
+static=.true.
+nrestart=0
+ncontrol=10
+nstepmax=100000
+nsubcycle=10*1
+verbose=.false.
+/
+
+&AMR_PARAMS
+levelmin=6
+levelmax=6
+ngridmax=20000
+nexpand=1
+boxlen=5.0
+/
+
+&INIT_PARAMS
+nregion=1
+region_type(1)='square'
+x_center=2.5
+length_x=100.0
+exp_region=10.0
+d_region=410.0594773281
+p_region=28344.0401545440
+var_region(1,1)=7.3769344076e-01       ! Hydrogen
+var_region(1,2)=2.4927983064e-01       ! Helium
+var_region(1,3)=0.0       ! Carbon (no gas metals: the gas is transparent below 13.6 eV)
+var_region(1,4)=0.0       ! Nitrogen (no gas metals: the gas is transparent below 13.6 eV)
+var_region(1,5)=0.0       ! Oxygen (no gas metals: the gas is transparent below 13.6 eV)
+var_region(1,6)=0.0       ! Neon (no gas metals: the gas is transparent below 13.6 eV)
+var_region(1,7)=0.0       ! Magnesium (no gas metals: the gas is transparent below 13.6 eV)
+var_region(1,8)=0.0       ! Silicon (no gas metals: the gas is transparent below 13.6 eV)
+var_region(1,9)=0.0       ! Sulphur (no gas metals: the gas is transparent below 13.6 eV)
+var_region(1,10)=0.0       ! Iron (no gas metals: the gas is transparent below 13.6 eV)
+var_region(1,11)=0.0                     ! CO
+var_region(1,12)=5.8971360198e-05          ! PAHBin_01
+var_region(1,13)=5.8971360198e-05          ! PAHBin_02
+var_region(1,14)=5.8971360198e-04          ! DustBin_01
+var_region(1,15)=5.8971360198e-04          ! DustBin_02
+var_region(1,16)=1.8377631215e-03          ! DustBin_03
+var_region(1,17)=1.8377631215e-03          ! DustBin_04
+var_region(1,18)=9.999990e-01          ! Hydrogen stage 1
+var_region(1,19)=1.000000e-06          ! Hydrogen stage 2
+var_region(1,20)=1.000000e+00          ! Helium stage 1
+var_region(1,21)=1.000000e-06          ! Helium stage 2
+var_region(1,22)=1.000000e-06          ! Helium stage 3
+var_region(1,23)=1.000000e+00          ! Carbon stage 1
+var_region(1,24)=1.000000e-06          ! Carbon stage 2
+var_region(1,25)=1.000000e-06          ! Carbon stage 3
+var_region(1,26)=1.000000e-06          ! Carbon stage 4
+var_region(1,27)=1.000000e-06          ! Carbon stage 5
+var_region(1,28)=1.000000e-06          ! Carbon stage 6
+var_region(1,29)=1.000000e-06          ! Carbon stage 7
+var_region(1,30)=1.000000e+00          ! Nitrogen stage 1
+var_region(1,31)=1.000000e-06          ! Nitrogen stage 2
+var_region(1,32)=1.000000e-06          ! Nitrogen stage 3
+var_region(1,33)=1.000000e-06          ! Nitrogen stage 4
+var_region(1,34)=1.000000e-06          ! Nitrogen stage 5
+var_region(1,35)=1.000000e-06          ! Nitrogen stage 6
+var_region(1,36)=1.000000e+00          ! Oxygen stage 1
+var_region(1,37)=1.000000e-06          ! Oxygen stage 2
+var_region(1,38)=1.000000e-06          ! Oxygen stage 3
+var_region(1,39)=1.000000e-06          ! Oxygen stage 4
+var_region(1,40)=1.000000e-06          ! Oxygen stage 5
+var_region(1,41)=1.000000e-06          ! Oxygen stage 6
+var_region(1,42)=1.000000e+00          ! Neon stage 1
+var_region(1,43)=1.000000e-06          ! Neon stage 2
+var_region(1,44)=1.000000e-06          ! Neon stage 3
+var_region(1,45)=1.000000e-06          ! Neon stage 4
+var_region(1,46)=1.000000e-06          ! Neon stage 5
+var_region(1,47)=1.000000e-06          ! Neon stage 6
+var_region(1,48)=1.000000e+00          ! Magnesium stage 1
+var_region(1,49)=1.000000e-06          ! Magnesium stage 2
+var_region(1,50)=1.000000e-06          ! Magnesium stage 3
+var_region(1,51)=1.000000e-06          ! Magnesium stage 4
+var_region(1,52)=1.000000e-06          ! Magnesium stage 5
+var_region(1,53)=1.000000e-06          ! Magnesium stage 6
+var_region(1,54)=1.000000e+00          ! Silicon stage 1
+var_region(1,55)=1.000000e-06          ! Silicon stage 2
+var_region(1,56)=1.000000e-06          ! Silicon stage 3
+var_region(1,57)=1.000000e-06          ! Silicon stage 4
+var_region(1,58)=1.000000e-06          ! Silicon stage 5
+var_region(1,59)=1.000000e-06          ! Silicon stage 6
+var_region(1,60)=1.000000e+00          ! Sulphur stage 1
+var_region(1,61)=1.000000e-06          ! Sulphur stage 2
+var_region(1,62)=1.000000e-06          ! Sulphur stage 3
+var_region(1,63)=1.000000e-06          ! Sulphur stage 4
+var_region(1,64)=1.000000e-06          ! Sulphur stage 5
+var_region(1,65)=1.000000e-06          ! Sulphur stage 6
+var_region(1,66)=1.000000e+00          ! Iron stage 1
+var_region(1,67)=1.000000e-06          ! Iron stage 2
+var_region(1,68)=1.000000e-06          ! Iron stage 3
+var_region(1,69)=1.000000e-06          ! Iron stage 4
+var_region(1,70)=1.000000e-06          ! Iron stage 5
+var_region(1,71)=1.000000e-06          ! Iron stage 6
+var_region(1,72)=0.0                     ! H2
+/
+
+&OUTPUT_PARAMS
+noutput=6
+tout=0.0005,0.001,0.002,0.004,0.007,0.010   ! Myr (units_time = 1 Myr)
+/
+
+&HYDRO_PARAMS
+gamma=1.666667
+courant_factor=0.8
+scheme='muscl'
+slope_type=1
+riemann='hllc'
+pressure_fix=.true.
+beta_fix=0.5
+data_dir='rtz_data/'
+/
+
+&COOLING_PARAMS
+cooling=.true.
+metal=.true.
+neq_chem=.true.
+z_ave=1
+/
+
+&UNITS_PARAMS
+units_density=1.66e-24
+units_time=3.1557e+13
+units_length=3.0857e+18
+/
+
+&RT_PARAMS
+X=0.73769344
+Y=2.49279831e-01
+rt_flux_scheme='glf'
+rt_courant_factor=0.8
+rt_c_fraction=0.001
+rtz_T_frac=0.1, rtz_x_frac=0.1, rtz_Np_frac=0.2     ! the defaults
+rt_smooth=.true.
+rt_nsubcycle=10
+rt_otsa=.true.
+rt_pressBoost=0
+rt_is_init_xion=.false.
+rt_output_coolstats=.true.
+rtz_cooling=.true.
+rtz_source_temperature=42900
+rt_TConst=10000
+rt_isIR=.true.                 ! group 1 is the IR group: the grains' and PAHs' emission
+rt_nregion=3                   ! the initial field: N = 1 cm^-3 in groups 2-4 (u ~ 400 Habing), isotropic
+rt_region_type=3*'square'
+rt_reg_x_center=3*2.5
+rt_reg_length_x=3*100.0
+rt_exp_region=3*10.0
+rt_reg_group=2,3,4
+rt_n_region=3*1.0
+isHe=.true.
+isH2_rtz=.false.
+isCO_rtz=.false.
+rtz_include_collisional_ionization=.true.
+rtz_include_photoionization=.false.   ! the gas absorbs no photon
+rtz_include_charge_exchange=.true.
+rtz_include_dust=.true.
+rtz_include_dust_recombination=.true.
+rtz_include_cosmic_ray_ionization=.false.
+rtz_primary_cosmic_ray_ionization_rate=0.d0
+rtz_include_HM12_UVB=.false.
+rtz_UV_background_G0=0.d0
+/
+
+&RT_GROUPS
+groupL0       = 0.1, 1, 5.6, 11.2, 13.6, 15.2, 24.59, 54.42
+groupL1       = 1, 5.6, 11.2, 13.6, 15.2, 24.59, 54.42, 500
+/
+
+&CALIMA_PARAMS
+! CALIMA compiled, TVA OFF: grains are passive scalars and their radiation-pressure
+! momentum goes to the gas.  Every other CALIMA process is at its .false. default.
+! Grain abundances were set by radpress_setup.py (CALIMA init_dust_depletion,
+! OPTION A), not by this namelist -- nothing in this build calls that routine.
+dust_tva=.false.
+pah_pe_heating=.false.         ! the default; the check runs .true. (full model) and the ISRF tables too
+pah_pe_heating_isrf=.false.
+! Grain charge from the WDB06 balance on the local RT groups (the RM2026 and WDB06tab
+! tables are gone); its tables are linked into CHARGING_TABLES.
+charging_model='WDB06rt'
+dust_composition(1,6) = 1d0
+dust_composition(2,8)  = 4d0
+dust_composition(2,12) = 1d0
+dust_composition(2,14) = 1d0
+dust_composition(2,26) = 1d0
+dustbins_per_chemtype=2,2
+asize=0.01d0,0.1d0,0.005d0,0.1d0
+sgrain=2.2d0,2.2d0,3.3d0,3.3d0
+amin = 4d-3,3d-2,1d-3,2d-2
+amax = 3d-2,1d0,2d-2,1d0
+pah_nc = 54,418
+pah_nc_min = 12,101
+pah_nc_max = 101,29952
+spah = 2d0,2d0
+pah_ncharge_states = 4, 4
+dust_tables_dir='rtz_data/calima_data/'
+/

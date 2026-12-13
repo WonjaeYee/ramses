@@ -2962,7 +2962,7 @@ module pah_photoelectric_heating
 
     subroutine compute_pah_charge_equilibrium(i_pah,csa_anion,csa_neutral,&
                                               csa_cation,csa_dication,nGroups,&
-                                              solid_angle,Np,E,local_c,Tgas,ne,fcharge_pahs)
+                                              Np,E,local_c,Tgas,ne,fcharge_pahs)
         ! This subroutine computes only the equilibrium PAH charge distribution.
         ! It uses the same rate model as compute_pah_peh_equilibrium but skips
         ! absorbed/injected/radiative/recombination power calculations.
@@ -2971,8 +2971,9 @@ module pah_photoelectric_heating
         ! csa_neutral   --> absorption cross section for neutral PAHs in cm3/s
         ! csa_cation    --> absorption cross section for cation PAHs in cm3/s
         ! csa_dication  --> absorption cross section for dication PAHs in cm3/s
+        !                   (each csa is sigma*c of one PAH: a photo-rate is csa*Np, with no solid-angle
+        !                   factor, the rate at which compute_dust_rad_rates removes the photons)
         ! nGroups       --> number of energy groups
-        ! solid_angle    --> solid angle subtended by the radiation field in each group in sr
         ! Np            --> number density of photons in #/cm3
         ! E             --> photon energy in eV
         ! local_c       --> local speed of light in cm/s
@@ -2982,7 +2983,7 @@ module pah_photoelectric_heating
         implicit none
         integer, intent(in) :: i_pah,nGroups
         real(dp), intent(in) :: local_c, Tgas, ne
-        real(dp), dimension(:), intent(in) :: Np, E, solid_angle
+        real(dp), dimension(:), intent(in) :: Np, E
         real(dp), dimension(:), intent(in) :: csa_anion, csa_neutral, csa_cation, csa_dication
         real(dp), dimension(:), intent(out) :: fcharge_pahs
 
@@ -3004,7 +3005,7 @@ module pah_photoelectric_heating
         do i = 1, nGroups
             if (E(i) .gt. 13.6d0 .and. (.not.pah_pe_nolyman)) cycle
             yield = ionisation_yield(Nc,-1,E(i),IP_anion)
-            k_det = k_det + ionisation_rate(IP_anion,solid_angle(i)*yield*csa_anion(i), &
+            k_det = k_det + ionisation_rate(IP_anion,yield*csa_anion(i), &
                                             Np(i),E(i))
         end do
 
@@ -3022,7 +3023,7 @@ module pah_photoelectric_heating
         do i = 1, nGroups
             if (E(i) .gt. 13.6d0 .and. (.not.pah_pe_nolyman)) cycle
             yield = ionisation_yield(Nc,0,E(i),IP_neutral)
-            k_pe_0 = k_pe_0 + ionisation_rate(IP_neutral,solid_angle(i)*yield*csa_neutral(i), &
+            k_pe_0 = k_pe_0 + ionisation_rate(IP_neutral,yield*csa_neutral(i), &
                                               Np(i),E(i))
         end do
 
@@ -3049,7 +3050,7 @@ module pah_photoelectric_heating
         do i = 1, nGroups
             if (E(i) .gt. 13.6d0 .and. (.not.pah_pe_nolyman)) cycle
             yield = ionisation_yield(Nc,1,E(i),IP_cation)
-            k_pe_1 = k_pe_1 + ionisation_rate(IP_cation,solid_angle(i)*yield*csa_cation(i), &
+            k_pe_1 = k_pe_1 + ionisation_rate(IP_cation,yield*csa_cation(i), &
                                               Np(i),E(i))
         end do
 
@@ -3088,20 +3089,21 @@ module pah_photoelectric_heating
 
     subroutine compute_pah_peh_equilibrium(i_pah,csa_anion,csa_neutral,&
                                           csa_cation,csa_dication,nGroups,&
-                                          solid_angle,Np,E,Erad,local_c,Tgas,ne,fcharge_pahs,&
+                                          Np,E,Erad,local_c,Tgas,ne,fcharge_pahs,&
                                           Pabs_pah,Pinj_pah,Prad_pah,Prec_pah)
         ! This subroutine computes the equilibrium charge distribution of PAHs
         ! based on the ionisation and recombination rates for the local
         ! conditions. From this, it determines the absorbed power and the
         ! injected power into the gas by the photo-electrons.
         ! i_pah          --> index of the PAH molecule in the array
-        ! csa_anion      --> absorption cross section for anion PAHs in cm2
-        ! csa_neutral    --> absorption cross section for neutral PAHs in cm2
-        ! csa_cation     --> absorption cross section for cation PAHs in cm2
-        ! csa_dication   --> absorption cross section for dication PAHs in cm2
+        ! csa_anion      --> absorption cross section times c for anion PAHs in cm3/s
+        ! csa_neutral    --> absorption cross section times c for neutral PAHs in cm3/s
+        ! csa_cation     --> absorption cross section times c for cation PAHs in cm3/s
+        ! csa_dication   --> absorption cross section times c for dication PAHs in cm3/s
+        !                    (of one PAH: a photo-rate is csa*Np and an absorbed power csa*Erad, with no
+        !                    solid-angle factor, as compute_dust_rad_rates removes the photons)
         ! nGroups        --> number of radiation groups
-        ! solid_angle    --> solid angle subtended by the radiation field in each group in sr
-        ! Np             --> number density flux of photons in #/cm2/s
+        ! Np             --> number density of photons in #/cm3
         ! E              --> photon energy in eV (for each group)
         ! Erad           --> photon energy density of each group in erg/cm3 (dinfo%Erad)
         ! Tgas           --> gas temperature in Kelvin
@@ -3117,7 +3119,7 @@ module pah_photoelectric_heating
         implicit none
         integer, intent(in) :: i_pah,nGroups
         real(dp), intent(in) :: local_c, Tgas, ne
-        real(dp), dimension(1:nGroups), intent(in) :: Np, E, Erad, solid_angle
+        real(dp), dimension(1:nGroups), intent(in) :: Np, E, Erad
         real(dp), dimension(1:nGroups), intent(in) :: csa_anion, csa_neutral, csa_cation, csa_dication
         real(dp), dimension(:), intent(out) :: fcharge_pahs
         real(dp), dimension(1:nGroups), intent(inout) :: Pabs_pah
@@ -3130,15 +3132,17 @@ module pah_photoelectric_heating
         real(dp) :: f_anion, f_neutral, f_1, f_2, f_total
         real(dp) :: w_n, w_1, w_2
         real(dp) :: f_cat, f_dicat
-        real(dp) :: Pinj_local, Prad_local, Prec_local
+        real(dp) :: Pinj_local, Prad_local, Prec_local, P_euv
         real(dp),dimension(1:nGroups) :: Pabs_local
         real(dp),dimension(1:nGroups) :: yield_anion, yield_neutral, yield_cation
 
         if (all(Np.eq.0d0)) return
 
         ! 1. Get the PAH molecule details from per-bin properties
+        ! (the size in cm, as ionisation_potential wants it: %apah is in microns, with which the
+        ! neutral and cation IPs both came out 3.9 eV)
         Nc = pahbins_props(i_pah)%nc
-        a_pah = pahbins_props(i_pah)%apah
+        a_pah = pahbins_props(i_pah)%apah_cm
 
         ! 2. Compute the electron detachment rate for the anion for each group
         IP_anion = ionisation_potential(-1, a_pah)
@@ -3146,7 +3150,7 @@ module pah_photoelectric_heating
         do i = 1, nGroups
             if (E(i) .gt. 13.6d0 .and. (.not.pah_pe_nolyman)) cycle ! Ignore ionising photons
             yield_anion(i) = ionisation_yield(Nc,-1,E(i),IP_anion)
-            k_det = k_det + ionisation_rate(IP_anion,solid_angle(i)*yield_anion(i)*csa_anion(i),&
+            k_det = k_det + ionisation_rate(IP_anion,yield_anion(i)*csa_anion(i),&
                                             Np(i),E(i))
         end do
 
@@ -3166,7 +3170,7 @@ module pah_photoelectric_heating
         do i = 1, nGroups
             if (E(i) .gt. 13.6d0 .and. (.not.pah_pe_nolyman)) cycle ! Ignore ionising photons
             yield_neutral(i) = ionisation_yield(Nc,0,E(i),IP_neutral)
-            k_pe_0 = k_pe_0 + ionisation_rate(IP_neutral,solid_angle(i)*yield_neutral(i)*csa_neutral(i),&
+            k_pe_0 = k_pe_0 + ionisation_rate(IP_neutral,yield_neutral(i)*csa_neutral(i),&
                                                 Np(i),E(i))
         end do
 
@@ -3196,7 +3200,7 @@ module pah_photoelectric_heating
         do i = 1, nGroups
             if (E(i) .gt. 13.6d0 .and. (.not.pah_pe_nolyman)) cycle ! Ignore ionising photons
             yield_cation(i) = ionisation_yield(Nc,1,E(i),IP_cation)
-            k_pe_1 = k_pe_1 + ionisation_rate(IP_cation,solid_angle(i)*yield_cation(i)*csa_cation(i),&
+            k_pe_1 = k_pe_1 + ionisation_rate(IP_cation,yield_cation(i)*csa_cation(i),&
                                                 Np(i),E(i))
         end do
 
@@ -3243,10 +3247,10 @@ module pah_photoelectric_heating
         do i = 1, nGroups
             if (E(i) .gt. 13.6d0 .and. (.not.pah_pe_nolyman)) cycle ! Ignore ionising photons
             F_pe = Erad(i) ! [erg/cm3]
-            Pabs_local(i) = Pabs_local(i) + power_absorbed(solid_angle(i)*csa_anion(i), F_pe) * fcharge_pahs(1)
-            Pabs_local(i) = Pabs_local(i) + power_absorbed(solid_angle(i)*csa_neutral(i), F_pe) * fcharge_pahs(2)
-            Pabs_local(i) = Pabs_local(i) + power_absorbed(solid_angle(i)*csa_cation(i), F_pe) * f_cat
-            Pabs_local(i) = Pabs_local(i) + power_absorbed(solid_angle(i)*csa_dication(i), F_pe) * f_dicat
+            Pabs_local(i) = Pabs_local(i) + power_absorbed(csa_anion(i), F_pe) * fcharge_pahs(1)
+            Pabs_local(i) = Pabs_local(i) + power_absorbed(csa_neutral(i), F_pe) * fcharge_pahs(2)
+            Pabs_local(i) = Pabs_local(i) + power_absorbed(csa_cation(i), F_pe) * f_cat
+            Pabs_local(i) = Pabs_local(i) + power_absorbed(csa_dication(i), F_pe) * f_dicat
             Pabs_pah(i) = Pabs_pah(i) + Pabs_local(i) ! [erg/s]
         end do
 
@@ -3254,17 +3258,27 @@ module pah_photoelectric_heating
         Pinj_local = 0.0d0
         do i = 1, nGroups
             if (E(i) .gt. 13.6d0 .and. (.not.pah_pe_nolyman)) cycle ! Ignore ionising photons
-            Pinj_local = Pinj_local + power_injected(solid_angle(i)*yield_anion(i)*csa_anion(i),&
+            Pinj_local = Pinj_local + power_injected(yield_anion(i)*csa_anion(i),&
                                                  IP_anion, E(i), Np(i)) * fcharge_pahs(1)
-            Pinj_local = Pinj_local + partition_coeff * power_injected(solid_angle(i)*yield_neutral(i)*csa_neutral(i),&
+            Pinj_local = Pinj_local + partition_coeff * power_injected(yield_neutral(i)*csa_neutral(i),&
                                                                     IP_neutral, E(i), Np(i)) * fcharge_pahs(2)
-            Pinj_local = Pinj_local + partition_coeff * power_injected(solid_angle(i)*yield_cation(i)*csa_cation(i),&
+            Pinj_local = Pinj_local + partition_coeff * power_injected(yield_cation(i)*csa_cation(i),&
                                                                     IP_cation, E(i), Np(i)) * f_cat
         end do
         Pinj_pah = Pinj_pah + Pinj_local ! [erg/s]
 
-        ! 12. Compute the radiative cooling power of the PAH molecule
-        Prad_pah = Prad_pah + max(sum(Pabs_local) - Pinj_local,0d0)
+        ! 12. Compute the radiative cooling power of the PAH molecule: what it absorbs and does not give
+        !     the photo-electrons, and the ionising photons it absorbs (skipped above, but removed from
+        !     the groups by compute_dust_rad_rates like the others), all re-emitted in the IR
+        P_euv = 0d0
+        if (.not.pah_pe_nolyman) then
+            do i = 1, nGroups
+                if (E(i) .le. 13.6d0) cycle
+                P_euv = P_euv + Erad(i) * (csa_anion(i)*fcharge_pahs(1) + csa_neutral(i)*fcharge_pahs(2) &
+                                         + csa_cation(i)*f_cat + csa_dication(i)*f_dicat)
+            end do
+        end if
+        Prad_pah = Prad_pah + max(sum(Pabs_local) - Pinj_local,0d0) + P_euv
 
         ! 13. Compute the recombination cooling power of the PAH molecule
         Prec_local = k_att * fcharge_pahs(2) + &

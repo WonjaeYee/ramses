@@ -80,7 +80,6 @@ module dustbin_types
         real(dp),dimension(1:n_elements)  :: el_atomic_mass_g ! Element atomic mass [g]
         real(dp),dimension(1:n_elements)  :: inv_atomic_mass ! Inverse element atomic mass [1/g]
         real(dp),dimension(:),allocatable :: local_rad_ani ! Local radiation anisotropy factor
-        real(dp),dimension(:),allocatable :: local_solid_angle ! Local solid angle subtended by radiation sources
         real(dp),dimension(:),allocatable :: group_eV ! Energy of each radiation group in eV
         real(dp),dimension(:),allocatable :: Erad ! Photon energy density of each radiation group [erg/cm3], set where Np enters
         real(dp),dimension(:),allocatable :: rho_dust ! Dust mass density
@@ -728,9 +727,6 @@ contains
         allocate(this%local_rad_ani(1:this%nGroups))
         this%local_rad_ani = 0d0
 
-        if (allocated(this%local_solid_angle)) deallocate(this%local_solid_angle)
-        allocate(this%local_solid_angle(1:this%nGroups))
-        this%local_solid_angle = 0d0
 
         if (allocated(this%group_eV)) deallocate(this%group_eV)
         allocate(this%group_eV(1:this%nGroups))
@@ -788,7 +784,6 @@ contains
         if (allocated(this%pahAbs)) this%pahAbs = 0d0
         if (allocated(this%Coulomb_factor)) this%Coulomb_factor = 1d0
         if (allocated(this%local_rad_ani)) this%local_rad_ani = 0d0
-        if (allocated(this%local_solid_angle)) this%local_solid_angle = 0d0
         if (allocated(this%group_eV)) this%group_eV = 0d0
         if (allocated(this%Erad)) this%Erad = 0d0
         if (allocated(this%rat_torque)) this%rat_torque = 0d0

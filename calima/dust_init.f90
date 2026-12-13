@@ -27,6 +27,12 @@ module dust_init
             write(*,*) 'dust_solver_type      = ',dust_solver_type, ' (RK4)'
         else if (dust_solver_type == 2) then
             write(*,*) 'dust_solver_type      = ',dust_solver_type, ' (Anninos)'
+            ! Each bin has its own exponential, and the gas takes each bin's change: the mass that the
+            ! processes move between bins (coagulation, shattering, PAH clusters, PAH freezing) is then
+            ! not conserved between the dust and the gas, only in total.
+            write(*,*) 'WARNING: dust_solver_type = 2 moves mass between the dust and the gas when the bins'
+            write(*,*) '         exchange mass (coagulation, shattering, PAH clusters/freezing): use 4'
+            write(*,*) '         (Anninos-coupled, the default), which conserves every element in each phase'
         else if (dust_solver_type == 3) then
             write(*,*) 'dust_solver_type      = ',dust_solver_type, ' (RK54)'
         else if (dust_solver_type == 4) then
