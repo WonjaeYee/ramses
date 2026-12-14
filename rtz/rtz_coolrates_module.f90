@@ -34,7 +34,8 @@ module rtz_coolrates_module
   ! radiation field <= 2%: see the generator. Outside the n_e grid, clamped (below: the low-density limit).
   integer:: n_ne_cool = 0
   real(dp):: lgne_cool_min, dlgne_cool
-  real(dp), pointer, contiguous:: high_t_cooling_rates(:,:,:,:) => null()   ! node-shared with shared_tables
+  real(dp):: lgT_CIE_min = 0.d0, dlgT_CIE = 0.d0
+  real(dp), pointer, contiguous:: high_t_cooling_rates(:,:,:,:) => null()   ! (j, i, T, n_e), node-shared with shared_tables
   integer, parameter:: N_HIGH_T_COOLING_TEMP_CIE = 500
   real(dp):: high_t_cooling_temp_CIE(N_HIGH_T_COOLING_TEMP_CIE)
   real(dp):: high_t_cooling_fracs_CIE(N_HIGH_T_COOLING_TEMP_CIE,27,27)
@@ -721,6 +722,8 @@ SUBROUTINE initialize_high_temperature_metal_cooling()
         if (ios /= 0) exit
     end do
     close(unit_num)
+    lgT_CIE_min = log10(high_t_cooling_temp_CIE(1))
+    dlgT_CIE = log10(high_t_cooling_temp_CIE(2)) - lgT_CIE_min
 
 END SUBROUTINE initialize_high_temperature_metal_cooling
 
@@ -735,6 +738,7 @@ SUBROUTINE read_metal_cooling_ne(elname, iz)
     implicit none
     character(len=*), intent(in):: elname
     integer, intent(in):: iz
+    real(dp):: buf_t(N_HIGH_T_COOLING_TEMP)
     integer:: u, ios, k, j, n
     real(dp):: lg0, dlg
     integer:: ibuf(2)
@@ -767,8 +771,8 @@ SUBROUTINE read_metal_cooling_ne(elname, iz)
     if (ios == 0) then
         if (n_ne_cool == 0) then
             n_ne_cool = n ; lgne_cool_min = lg0 ; dlgne_cool = dlg
-            call node_alloc_r8_4(high_t_cooling_rates, N_HIGH_T_COOLING_TEMP, n_ne_cool, 27, 27)
-            call node_alloc_r8_4(high_t_cooling_rates_opt, N_HIGH_T_COOLING_TEMP, n_ne_cool, 27, 27)
+            call node_alloc_r8_4(high_t_cooling_rates, 27, 27, N_HIGH_T_COOLING_TEMP, n_ne_cool)
+            call node_alloc_r8_4(high_t_cooling_rates_opt, 27, 27, N_HIGH_T_COOLING_TEMP, n_ne_cool)
             if (node_reader()) high_t_cooling_rates = -50.d0
         else if (n /= n_ne_cool .or. abs(lg0 - lgne_cool_min) > 1d-6 .or. abs(dlg - dlgne_cool) > 1d-6) then
             if (myid == 1) write(*,*) 'Error: '//trim(fname)//' has another n_e grid than the other elements'
@@ -777,7 +781,10 @@ SUBROUTINE read_metal_cooling_ne(elname, iz)
         if (node_reader()) then
         do k = 1, n_ne_cool
             do j = 1, iz + 1
-                if (ios == 0) read(u, *, iostat=ios) high_t_cooling_rates(:, k, iz, j)
+                if (ios == 0) then
+                    read(u, *, iostat=ios) buf_t
+                    high_t_cooling_rates(j, iz, :, k) = buf_t
+                end if
             end do
         end do
         end if
@@ -792,7 +799,7 @@ END SUBROUTINE read_metal_cooling_ne
 FUNCTION get_high_t_cooling_rates(T, ne, element_number_densities, element_ion_fractions, temp_smooth) result(rate)
     ! Computes the high-temperature cooling rates
     ! derived from Harley's custom cloudy models
-    use rtz_module, only: elements
+    use rtz_module, only: elements, active_elements, n_active
     implicit none
     real(dp), intent(in):: T, ne, temp_smooth
     real(dp), intent(in):: element_number_densities(27)
@@ -800,7 +807,7 @@ FUNCTION get_high_t_cooling_rates(T, ne, element_number_densities, element_ion_f
     real(dp):: rate
     real(dp):: loc_T, log_T, t_min, t_max, dt, t_scale_fac
     real(dp):: frac_high, frac_low, loc_cooling_rate, loc_temp_smooth
-    integer:: idx_low, i, j, CIE_Tidx
+    integer:: idx_low, i, j, CIE_Tidx, i_act
     real(dp):: CIE_frac_used, CIE_frac_theo
     real(dp):: x_ne, w_ne, w00, w10, w01, w11
     integer:: ine, ine2
@@ -855,15 +862,13 @@ FUNCTION get_high_t_cooling_rates(T, ne, element_number_densities, element_ion_f
     w01 = frac_low * w_ne         ; w11 = frac_high * w_ne
 
     ! Use NGP interpolation for CIE --> temperature spacing is very fine so ok
-    CIE_Tidx = 1 + NINT((log_T - LOG10(high_t_cooling_temp_CIE(1))) / (LOG10(high_t_cooling_temp_CIE(2)) - LOG10(high_t_cooling_temp_CIE(1))))
+    CIE_Tidx = 1 + NINT((log_T - lgT_CIE_min) / dlgT_CIE)
     CIE_Tidx = MAX(MIN(CIE_Tidx,N_HIGH_T_COOLING_TEMP_CIE),1) ! Clamp
 
-    ! Loop over all ions -- not including H and He
-    do i = 3, 27
-       ! Skip unused elements
-       if (elements(i)%atomic_number .lt. 1) then
-          cycle
-       end if
+    ! Loop over active metal elements -- not including H and He
+    do i_act = 1, n_active
+       i = active_elements(i_act)
+       if (i < 3) cycle
 
        ! Skip elements with too low number density
        if (element_number_densities(i) .lt. MIN_COOL_ION) then
@@ -877,15 +882,15 @@ FUNCTION get_high_t_cooling_rates(T, ne, element_number_densities, element_ion_f
           ! the rest of their table (the optical lines) stays. A table weighted by exactly 0 is skipped
           loc_temp_smooth = 1.d0
           if (high_t_cooling_rates_tflag(i,j) .and. temp_smooth == 0.d0) then
-              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates_opt(idx_low,ine,i,j) + w10 * high_t_cooling_rates_opt(idx_low+1,ine,i,j) &
-                                       + w01 * high_t_cooling_rates_opt(idx_low,ine2,i,j) + w11 * high_t_cooling_rates_opt(idx_low+1,ine2,i,j)))
+              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates_opt(j,i,idx_low,ine) + w10 * high_t_cooling_rates_opt(j,i,idx_low+1,ine) &
+                                       + w01 * high_t_cooling_rates_opt(j,i,idx_low,ine2) + w11 * high_t_cooling_rates_opt(j,i,idx_low+1,ine2)))
           else
-              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates(idx_low,ine,i,j) + w10 * high_t_cooling_rates(idx_low+1,ine,i,j) &
-                                       + w01 * high_t_cooling_rates(idx_low,ine2,i,j) + w11 * high_t_cooling_rates(idx_low+1,ine2,i,j)))
+              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates(j,i,idx_low,ine) + w10 * high_t_cooling_rates(j,i,idx_low+1,ine) &
+                                       + w01 * high_t_cooling_rates(j,i,idx_low,ine2) + w11 * high_t_cooling_rates(j,i,idx_low+1,ine2)))
               if (high_t_cooling_rates_tflag(i,j) .and. temp_smooth /= 1.d0) then
                   loc_cooling_rate = temp_smooth * loc_cooling_rate + (1.d0 - temp_smooth) &
-                     * exp(ln10 * (w00 * high_t_cooling_rates_opt(idx_low,ine,i,j) + w10 * high_t_cooling_rates_opt(idx_low+1,ine,i,j) &
-                               + w01 * high_t_cooling_rates_opt(idx_low,ine2,i,j) + w11 * high_t_cooling_rates_opt(idx_low+1,ine2,i,j)))
+                     * exp(ln10 * (w00 * high_t_cooling_rates_opt(j,i,idx_low,ine) + w10 * high_t_cooling_rates_opt(j,i,idx_low+1,ine) &
+                               + w01 * high_t_cooling_rates_opt(j,i,idx_low,ine2) + w11 * high_t_cooling_rates_opt(j,i,idx_low+1,ine2)))
               end if
           end if
 
@@ -904,15 +909,15 @@ FUNCTION get_high_t_cooling_rates(T, ne, element_number_densities, element_ion_f
           ! the rest of their table (the optical lines) stays. A table weighted by exactly 0 is skipped
           loc_temp_smooth = 1.d0
           if (high_t_cooling_rates_tflag(i,j) .and. temp_smooth == 0.d0) then
-              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates_opt(idx_low,ine,i,j) + w10 * high_t_cooling_rates_opt(idx_low+1,ine,i,j) &
-                                       + w01 * high_t_cooling_rates_opt(idx_low,ine2,i,j) + w11 * high_t_cooling_rates_opt(idx_low+1,ine2,i,j)))
+              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates_opt(j,i,idx_low,ine) + w10 * high_t_cooling_rates_opt(j,i,idx_low+1,ine) &
+                                       + w01 * high_t_cooling_rates_opt(j,i,idx_low,ine2) + w11 * high_t_cooling_rates_opt(j,i,idx_low+1,ine2)))
           else
-              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates(idx_low,ine,i,j) + w10 * high_t_cooling_rates(idx_low+1,ine,i,j) &
-                                       + w01 * high_t_cooling_rates(idx_low,ine2,i,j) + w11 * high_t_cooling_rates(idx_low+1,ine2,i,j)))
+              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates(j,i,idx_low,ine) + w10 * high_t_cooling_rates(j,i,idx_low+1,ine) &
+                                       + w01 * high_t_cooling_rates(j,i,idx_low,ine2) + w11 * high_t_cooling_rates(j,i,idx_low+1,ine2)))
               if (high_t_cooling_rates_tflag(i,j) .and. temp_smooth /= 1.d0) then
                   loc_cooling_rate = temp_smooth * loc_cooling_rate + (1.d0 - temp_smooth) &
-                     * exp(ln10 * (w00 * high_t_cooling_rates_opt(idx_low,ine,i,j) + w10 * high_t_cooling_rates_opt(idx_low+1,ine,i,j) &
-                               + w01 * high_t_cooling_rates_opt(idx_low,ine2,i,j) + w11 * high_t_cooling_rates_opt(idx_low+1,ine2,i,j)))
+                     * exp(ln10 * (w00 * high_t_cooling_rates_opt(j,i,idx_low,ine) + w10 * high_t_cooling_rates_opt(j,i,idx_low+1,ine) &
+                               + w01 * high_t_cooling_rates_opt(j,i,idx_low,ine2) + w11 * high_t_cooling_rates_opt(j,i,idx_low+1,ine2)))
               end if
           end if
 
@@ -931,15 +936,15 @@ FUNCTION get_high_t_cooling_rates(T, ne, element_number_densities, element_ion_f
           ! the rest of their table (the optical lines) stays. A table weighted by exactly 0 is skipped
           loc_temp_smooth = 1.d0
           if (high_t_cooling_rates_tflag(i,j) .and. temp_smooth == 0.d0) then
-              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates_opt(idx_low,ine,i,j) + w10 * high_t_cooling_rates_opt(idx_low+1,ine,i,j) &
-                                       + w01 * high_t_cooling_rates_opt(idx_low,ine2,i,j) + w11 * high_t_cooling_rates_opt(idx_low+1,ine2,i,j)))
+              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates_opt(j,i,idx_low,ine) + w10 * high_t_cooling_rates_opt(j,i,idx_low+1,ine) &
+                                       + w01 * high_t_cooling_rates_opt(j,i,idx_low,ine2) + w11 * high_t_cooling_rates_opt(j,i,idx_low+1,ine2)))
           else
-              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates(idx_low,ine,i,j) + w10 * high_t_cooling_rates(idx_low+1,ine,i,j) &
-                                       + w01 * high_t_cooling_rates(idx_low,ine2,i,j) + w11 * high_t_cooling_rates(idx_low+1,ine2,i,j)))
+              loc_cooling_rate = exp(ln10 * (w00 * high_t_cooling_rates(j,i,idx_low,ine) + w10 * high_t_cooling_rates(j,i,idx_low+1,ine) &
+                                       + w01 * high_t_cooling_rates(j,i,idx_low,ine2) + w11 * high_t_cooling_rates(j,i,idx_low+1,ine2)))
               if (high_t_cooling_rates_tflag(i,j) .and. temp_smooth /= 1.d0) then
                   loc_cooling_rate = temp_smooth * loc_cooling_rate + (1.d0 - temp_smooth) &
-                     * exp(ln10 * (w00 * high_t_cooling_rates_opt(idx_low,ine,i,j) + w10 * high_t_cooling_rates_opt(idx_low+1,ine,i,j) &
-                               + w01 * high_t_cooling_rates_opt(idx_low,ine2,i,j) + w11 * high_t_cooling_rates_opt(idx_low+1,ine2,i,j)))
+                     * exp(ln10 * (w00 * high_t_cooling_rates_opt(j,i,idx_low,ine) + w10 * high_t_cooling_rates_opt(j,i,idx_low+1,ine) &
+                               + w01 * high_t_cooling_rates_opt(j,i,idx_low,ine2) + w11 * high_t_cooling_rates_opt(j,i,idx_low+1,ine2)))
               end if
           end if
 
@@ -1024,9 +1029,9 @@ SUBROUTINE build_optical_metal_tables()
                 if (high_t_cooling_temp(k) > 4.95d0) exit          ! the solver's table ends at 10^4.975 K
                 T = 10.d0**high_t_cooling_temp(k)
                 fs = fine_structure_ion(i, j, T, 1.d0, 0.d0, 0.d0, ne, 0.d0, 0.d0, 0.d0, 0.d0, 0.d0) / ne
-                tab = 10.d0**high_t_cooling_rates(k,m,i,j)
+                tab = 10.d0**high_t_cooling_rates(j,i,k,m)
                 if (tab - fs <= 0.d0 .and. T > 3.d3) nclamp = nclamp + 1   ! the solver above the table's total
-                high_t_cooling_rates_opt(k,m,i,j) = log10(max(tab - fs, 1.d-50))
+                high_t_cooling_rates_opt(j,i,k,m) = log10(max(tab - fs, 1.d-50))
              end do
           end do
        end do
@@ -2192,7 +2197,7 @@ END FUNCTION CT_heat_cool
 
 FUNCTION local_photoheating(dNp, element_number_densities, element_ion_fractions, ilevel) result(rate)
     ! Heating due to photoionization from the local radiation field
-    use rtz_module, only: elements, n_elements
+    use rtz_module, only: elements, active_elements, n_active
     use rt_parameters, only: nGroups, PHrate
     implicit none
     real(dp), intent(in):: element_number_densities(27)
@@ -2200,18 +2205,17 @@ FUNCTION local_photoheating(dNp, element_number_densities, element_ion_fractions
     real(dp), dimension(nGroups), intent(in):: dNp
     integer, intent(in):: ilevel
     real(dp):: rate
-    integer:: ii,jj,kk
+    integer:: i_act,ii,jj,kk
 
     rate = 0.d0
-    do ii=1,n_elements
-       if (elements(ii)%atomic_number.gt.0) then
-          do jj=1,elements(ii)%n_ions - 1
-             do kk=1,nGroups
-                rate = rate + dNp(kk) * element_number_densities(ii) &
-                       * element_ion_fractions(ii,jj) * PHrate(kk,ii,jj)
-             end do
+    do i_act=1,n_active
+       ii = active_elements(i_act)
+       do jj=1,elements(ii)%n_ions - 1
+          do kk=1,nGroups
+             rate = rate + dNp(kk) * element_number_densities(ii) &
+                    * element_ion_fractions(ii,jj) * PHrate(kk,ii,jj)
           end do
-       end if
+       end do
     end do
 
     rate = MAX(rate,1.d-100)
@@ -2317,7 +2321,7 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     if (rtz_equilibrium_test .eq. 3) G0_shd = (local_G0 + background_G0)*trans_dust
     h2_formation_dust = -1.d0
     save_cooling_counter = 1
-    saved_cooling_rates_names = ''
+    if (rtz_equilibrium_test > 0) saved_cooling_rates_names = ''
 
     nH_I = element_number_densities(1) * element_ion_fractions(1,1)
     nH_II = element_number_densities(1) * element_ion_fractions(1,2)
@@ -2364,15 +2368,17 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     total_primordial_cooling = total_primordial_cooling + cooling_HeI + cooling_HeII + cooling_HeIII
     total_primordial_cooling = total_primordial_cooling + cooling_bremmstrahlung + cooling_compton + cooling_H2
 
-    ! Save cooling rates
-    saved_cooling_rates(save_cooling_counter) = cooling_HI; saved_cooling_rates_names(save_cooling_counter) = 'cool_HI'; save_cooling_counter = save_cooling_counter + 1
-    saved_cooling_rates(save_cooling_counter) = cooling_HII; saved_cooling_rates_names(save_cooling_counter) = 'cool_HII'; save_cooling_counter = save_cooling_counter + 1
-    saved_cooling_rates(save_cooling_counter) = cooling_HeI; saved_cooling_rates_names(save_cooling_counter) = 'cool_HeI'; save_cooling_counter = save_cooling_counter + 1
-    saved_cooling_rates(save_cooling_counter) = cooling_HeII; saved_cooling_rates_names(save_cooling_counter) = 'cool_HeII'; save_cooling_counter = save_cooling_counter + 1
-    saved_cooling_rates(save_cooling_counter) = cooling_HeIII; saved_cooling_rates_names(save_cooling_counter) = 'cool_HeIII'; save_cooling_counter = save_cooling_counter + 1; 
-    saved_cooling_rates(save_cooling_counter) = cooling_bremmstrahlung; saved_cooling_rates_names(save_cooling_counter) = 'cool_bremm'; save_cooling_counter = save_cooling_counter + 1
-    saved_cooling_rates(save_cooling_counter) = cooling_compton; saved_cooling_rates_names(save_cooling_counter) = 'cool_compton'; save_cooling_counter = save_cooling_counter + 1
-    saved_cooling_rates(save_cooling_counter) = cooling_H2; saved_cooling_rates_names(save_cooling_counter) = 'cool_H2'; save_cooling_counter = save_cooling_counter + 1
+    ! Save cooling rates (only read when rtz_equilibrium_test > 0)
+    if (rtz_equilibrium_test > 0) then
+       saved_cooling_rates(save_cooling_counter) = cooling_HI; saved_cooling_rates_names(save_cooling_counter) = 'cool_HI'; save_cooling_counter = save_cooling_counter + 1
+       saved_cooling_rates(save_cooling_counter) = cooling_HII; saved_cooling_rates_names(save_cooling_counter) = 'cool_HII'; save_cooling_counter = save_cooling_counter + 1
+       saved_cooling_rates(save_cooling_counter) = cooling_HeI; saved_cooling_rates_names(save_cooling_counter) = 'cool_HeI'; save_cooling_counter = save_cooling_counter + 1
+       saved_cooling_rates(save_cooling_counter) = cooling_HeII; saved_cooling_rates_names(save_cooling_counter) = 'cool_HeII'; save_cooling_counter = save_cooling_counter + 1
+       saved_cooling_rates(save_cooling_counter) = cooling_HeIII; saved_cooling_rates_names(save_cooling_counter) = 'cool_HeIII'; save_cooling_counter = save_cooling_counter + 1
+       saved_cooling_rates(save_cooling_counter) = cooling_bremmstrahlung; saved_cooling_rates_names(save_cooling_counter) = 'cool_bremm'; save_cooling_counter = save_cooling_counter + 1
+       saved_cooling_rates(save_cooling_counter) = cooling_compton; saved_cooling_rates_names(save_cooling_counter) = 'cool_compton'; save_cooling_counter = save_cooling_counter + 1
+       saved_cooling_rates(save_cooling_counter) = cooling_H2; saved_cooling_rates_names(save_cooling_counter) = 'cool_H2'; save_cooling_counter = save_cooling_counter + 1
+    end if
 
     ! Metal line cooling -- high temperature
     high_T_metal_cooling = 0.d0
@@ -2380,7 +2386,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
                                                     element_ion_fractions, metal_cool_smooth_f1)
 
     ! Save cooling rates
-    saved_cooling_rates(save_cooling_counter) = high_T_metal_cooling; saved_cooling_rates_names(save_cooling_counter) = 'high_T_metal_cool'; save_cooling_counter = save_cooling_counter + 1
+    if (rtz_equilibrium_test > 0) then
+       saved_cooling_rates(save_cooling_counter) = high_T_metal_cooling; saved_cooling_rates_names(save_cooling_counter) = 'high_T_metal_cool'; save_cooling_counter = save_cooling_counter + 1
+    end if
 
     ! Metal line cooling -- low temperature (fine structure)
     z = (1.d0 / aexp) - 1.d0
@@ -2399,7 +2407,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
             total_fine_structure = total_fine_structure + cooling_fine_structure_CI
         end if
         ! Save cooling rates
-        saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_CI * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_CI'; save_cooling_counter = save_cooling_counter + 1
+        if (rtz_equilibrium_test > 0) then
+            saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_CI * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_CI'; save_cooling_counter = save_cooling_counter + 1
+        end if
         
         ! CII cooling
         n_ion_fs = element_number_densities(6) * element_ion_fractions(6,2)
@@ -2411,7 +2421,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
             total_fine_structure = total_fine_structure + cooling_fine_structure_CII
         end if
         ! Save cooling rates
-        saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_CII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_CII'; save_cooling_counter = save_cooling_counter + 1
+        if (rtz_equilibrium_test > 0) then
+            saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_CII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_CII'; save_cooling_counter = save_cooling_counter + 1
+        end if
     end if
     
     if (elements(7)%atomic_number .gt. 0) then 
@@ -2425,7 +2437,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
             total_fine_structure = total_fine_structure + cooling_fine_structure_NII
         end if
         ! Save cooling rates
-        saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_NII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_NII'; save_cooling_counter = save_cooling_counter + 1
+        if (rtz_equilibrium_test > 0) then
+            saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_NII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_NII'; save_cooling_counter = save_cooling_counter + 1
+        end if
     end if
     
     if (elements(8)%atomic_number .gt. 0) then 
@@ -2439,7 +2453,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
             total_fine_structure = total_fine_structure + cooling_fine_structure_OI
         end if
         ! Save cooling rates
-        saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_OI * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_OI'; save_cooling_counter = save_cooling_counter + 1
+        if (rtz_equilibrium_test > 0) then
+            saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_OI * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_OI'; save_cooling_counter = save_cooling_counter + 1
+        end if
 
         ! OIII cooling
         n_ion_fs = element_number_densities(8) * element_ion_fractions(8,3)
@@ -2451,7 +2467,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
             total_fine_structure = total_fine_structure + cooling_fine_structure_OIII
         end if
         ! Save cooling rates
-        saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_OIII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_OIII'; save_cooling_counter = save_cooling_counter + 1
+        if (rtz_equilibrium_test > 0) then
+            saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_OIII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_OIII'; save_cooling_counter = save_cooling_counter + 1
+        end if
     end if
 
     if (elements(10)%atomic_number .gt. 0) then 
@@ -2465,7 +2483,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
             total_fine_structure = total_fine_structure + cooling_fine_structure_NeII
         end if
         ! Save cooling rates
-        saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_NeII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_NeII'; save_cooling_counter = save_cooling_counter + 1
+        if (rtz_equilibrium_test > 0) then
+            saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_NeII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_NeII'; save_cooling_counter = save_cooling_counter + 1
+        end if
     end if
     
     if (elements(14)%atomic_number .gt. 0) then 
@@ -2479,7 +2499,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
             total_fine_structure = total_fine_structure + cooling_fine_structure_SiI
         end if
         ! Save cooling rates
-        saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_SiI * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_SiI'; save_cooling_counter = save_cooling_counter + 1
+        if (rtz_equilibrium_test > 0) then
+            saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_SiI * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_SiI'; save_cooling_counter = save_cooling_counter + 1
+        end if
 
         ! SiII cooling
         n_ion_fs = element_number_densities(14) * element_ion_fractions(14,2)
@@ -2491,7 +2513,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
             total_fine_structure = total_fine_structure + cooling_fine_structure_SiII
         end if
         ! Save cooling rates
-        saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_SiII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_SiII'; save_cooling_counter = save_cooling_counter + 1
+        if (rtz_equilibrium_test > 0) then
+            saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_SiII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_SiII'; save_cooling_counter = save_cooling_counter + 1
+        end if
     end if
     
     if (elements(16)%atomic_number .gt. 0) then 
@@ -2505,7 +2529,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
             total_fine_structure = total_fine_structure + cooling_fine_structure_SI
         end if
         ! Save cooling rates
-        saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_SI * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_SI'; save_cooling_counter = save_cooling_counter + 1
+        if (rtz_equilibrium_test > 0) then
+            saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_SI * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_SI'; save_cooling_counter = save_cooling_counter + 1
+        end if
     end if
     
     if (elements(26)%atomic_number .gt. 0) then 
@@ -2519,7 +2545,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
             total_fine_structure = total_fine_structure + cooling_fine_structure_FeI
         end if 
         ! Save cooling rates
-        saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_FeI * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_FeI'; save_cooling_counter = save_cooling_counter + 1
+        if (rtz_equilibrium_test > 0) then
+            saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_FeI * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_FeI'; save_cooling_counter = save_cooling_counter + 1
+        end if
         
         ! FeII cooling
         n_ion_fs = element_number_densities(26) * element_ion_fractions(26,2)
@@ -2531,7 +2559,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
             total_fine_structure = total_fine_structure + cooling_fine_structure_FeII
         end if  
         ! Save cooling rates
-        saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_FeII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_FeII'; save_cooling_counter = save_cooling_counter + 1
+        if (rtz_equilibrium_test > 0) then
+            saved_cooling_rates(save_cooling_counter) = cooling_fine_structure_FeII * metal_cool_smooth_f2; saved_cooling_rates_names(save_cooling_counter) = 'cool_FeII'; save_cooling_counter = save_cooling_counter + 1
+        end if
     end if   
 
     ! Smooth the fine structure cooling with temeprature if needed
@@ -2562,42 +2592,60 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     dust_cooling = dust_rec_cooling_rate + dust_coll_cooling_rate
     
     ! Save cooling rates
-    saved_cooling_rates(save_cooling_counter) = dust_rec_cooling_rate; saved_cooling_rates_names(save_cooling_counter) = 'cool_dust_rec'; save_cooling_counter = save_cooling_counter + 1
-    saved_cooling_rates(save_cooling_counter) = dust_coll_cooling_rate; saved_cooling_rates_names(save_cooling_counter) = 'cool_dust_col'; save_cooling_counter = save_cooling_counter + 1
+    if (rtz_equilibrium_test > 0) then
+       saved_cooling_rates(save_cooling_counter) = dust_rec_cooling_rate; saved_cooling_rates_names(save_cooling_counter) = 'cool_dust_rec'; save_cooling_counter = save_cooling_counter + 1
+       saved_cooling_rates(save_cooling_counter) = dust_coll_cooling_rate; saved_cooling_rates_names(save_cooling_counter) = 'cool_dust_col'; save_cooling_counter = save_cooling_counter + 1
+    end if
 
 #ifdef CO
     CO_cooling = CO_cooling_koyama_00(nH, nH2, nH_I, nCO, T)
-    saved_cooling_rates(save_cooling_counter) = CO_cooling; saved_cooling_rates_names(save_cooling_counter) = 'cool_CO'; save_cooling_counter = save_cooling_counter + 1
+    if (rtz_equilibrium_test > 0) then
+       saved_cooling_rates(save_cooling_counter) = CO_cooling; saved_cooling_rates_names(save_cooling_counter) = 'cool_CO'; save_cooling_counter = save_cooling_counter + 1
+    end if
 #endif
 
     ! Save cooling rates
-    saved_cooling_rates(save_cooling_counter) = photoelectric_heat; saved_cooling_rates_names(save_cooling_counter) = 'heat_PE'; save_cooling_counter = save_cooling_counter + 1
+    if (rtz_equilibrium_test > 0) then
+       saved_cooling_rates(save_cooling_counter) = photoelectric_heat; saved_cooling_rates_names(save_cooling_counter) = 'heat_PE'; save_cooling_counter = save_cooling_counter + 1
+    end if
 
     ! Cosmic ray heating
-    if (reuse) then
-       cosmic_ray_heat = t_indep_in%cosmic_ray
+    if (rtz_include_cosmic_ray_ionization .or. rtz_equilibrium_test > 0) then
+       if (reuse) then
+          cosmic_ray_heat = t_indep_in%cosmic_ray
+       else
+          cosmic_ray_heat = cosmic_ray_heating(xe, nH_I, nHe_I, nH2, &
+                                               ne, xi_h_cr, &
+                                               element_number_densities, &
+                                               element_ion_fractions)
+          if (present(t_indep_out)) t_indep_out%cosmic_ray = cosmic_ray_heat
+       end if
     else
-       cosmic_ray_heat = cosmic_ray_heating(xe, nH_I, nHe_I, nH2, &
-                                            ne, xi_h_cr, &
-                                            element_number_densities, &
-                                            element_ion_fractions)
-       if (present(t_indep_out)) t_indep_out%cosmic_ray = cosmic_ray_heat
+       cosmic_ray_heat = 0.d0
     end if
 
     ! Save cooling rates
-    saved_cooling_rates(save_cooling_counter) = cosmic_ray_heat; saved_cooling_rates_names(save_cooling_counter) = 'heat_CR'; save_cooling_counter = save_cooling_counter + 1
+    if (rtz_equilibrium_test > 0) then
+       saved_cooling_rates(save_cooling_counter) = cosmic_ray_heat; saved_cooling_rates_names(save_cooling_counter) = 'heat_CR'; save_cooling_counter = save_cooling_counter + 1
+    end if
 
     ! Photoheating from the UV background
-    if (reuse) then
-       uvb_photoheat = t_indep_in%uvb
+    if (rtz_include_HM12_UVB .or. rtz_equilibrium_test > 0) then
+       if (reuse) then
+          uvb_photoheat = t_indep_in%uvb
+       else
+          uvb_photoheat = photoheating_UVB(element_number_densities, element_ion_fractions)
+          uvb_photoheat = uvb_photoheat * ss_factor ! Account for self-shielding
+          if (present(t_indep_out)) t_indep_out%uvb = uvb_photoheat
+       end if
     else
-       uvb_photoheat = photoheating_UVB(element_number_densities, element_ion_fractions)
-       uvb_photoheat = uvb_photoheat * ss_factor ! Account for self-shielding
-       if (present(t_indep_out)) t_indep_out%uvb = uvb_photoheat
+       uvb_photoheat = 0.d0
     end if
 
     ! Save cooling rates
-    saved_cooling_rates(save_cooling_counter) = uvb_photoheat; saved_cooling_rates_names(save_cooling_counter) = 'heat_UVB'; save_cooling_counter = save_cooling_counter + 1
+    if (rtz_equilibrium_test > 0) then
+       saved_cooling_rates(save_cooling_counter) = uvb_photoheat; saved_cooling_rates_names(save_cooling_counter) = 'heat_UVB'; save_cooling_counter = save_cooling_counter + 1
+    end if
 
     ! Photoheating from the G0 FUV background
     if (reuse) then
@@ -2608,35 +2656,44 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     end if
 
     ! Save cooling rates
-    saved_cooling_rates(save_cooling_counter) = uvb_photoheat_G0; saved_cooling_rates_names(save_cooling_counter) = 'heat_G0'; save_cooling_counter = save_cooling_counter + 1
+    if (rtz_equilibrium_test > 0) then
+       saved_cooling_rates(save_cooling_counter) = uvb_photoheat_G0; saved_cooling_rates_names(save_cooling_counter) = 'heat_G0'; save_cooling_counter = save_cooling_counter + 1
+    end if
 
     ! Heating from H2 formation and destruction
-    ! The LW photodissociation rate per H2 [s-1] as the chemistry has it (rtz_cool_step, de_H2): the
-    ! background at 5.68e-11 per Draine field, and the LW groups through the H2 slot's cross sections,
-    ! shielded. Not 5.68e-11 x local_G0, which counts every 5.6-13.6 eV group: for a Draine-shaped RT
-    ! field that is 1.9 times the chemistry's rate.
-    k_pd_H2 = 0.d0
-    if (rtz_include_photoionization) then
-       k_pd_H2 = background_G0 / G0_draine * 5.68d-11
-       if (rtz_equilibrium_test .eq. 3) k_pd_H2 = k_pd_H2 * f_shd
-       if (rt_advect) then
-          do ig=1,nGroups
-             if (isLW(ig).eq.1) k_pd_H2 = k_pd_H2 + group_csn(ig,1,3) * rt_c_cgs(ilevel) * dNp(ig) * f_shd
-          end do
+    if (isH2_rtz .or. rtz_equilibrium_test > 0) then
+       k_pd_H2 = 0.d0
+       if (rtz_include_photoionization) then
+          k_pd_H2 = background_G0 / G0_draine * 5.68d-11
+          if (rtz_equilibrium_test .eq. 3) k_pd_H2 = k_pd_H2 * f_shd
+          if (rt_advect) then
+             do ig=1,nGroups
+                if (isLW(ig).eq.1) k_pd_H2 = k_pd_H2 + group_csn(ig,1,3) * rt_c_cgs(ilevel) * dNp(ig) * f_shd
+             end do
+          end if
        end if
+       h2_heat = H2_heating_bialy(local_G0*f_shd+background_G0*merge(f_shd, 1d0, rtz_equilibrium_test .eq. 3), k_pd_H2, nH2, nH, T, xH2, xHI, xHII, xe, f_dg, &
+                                  xi_h2_cr, h2_formation_dust)
+    else
+       h2_heat = 0.d0
     end if
-    ! h2_heat = H2_heating(G0, nH2, nH, T, xH2, xHI, xHII, xe, f_dg, xi_h2_cr)
-    h2_heat = H2_heating_bialy(local_G0*f_shd+background_G0*merge(f_shd, 1d0, rtz_equilibrium_test .eq. 3), k_pd_H2, nH2, nH, T, xH2, xHI, xHII, xe, f_dg, &
-                               xi_h2_cr, h2_formation_dust)
 
     ! Save cooling rates
-    saved_cooling_rates(save_cooling_counter) = h2_heat; saved_cooling_rates_names(save_cooling_counter) = 'heat_H2'; save_cooling_counter = save_cooling_counter + 1
+    if (rtz_equilibrium_test > 0) then
+       saved_cooling_rates(save_cooling_counter) = h2_heat; saved_cooling_rates_names(save_cooling_counter) = 'heat_H2'; save_cooling_counter = save_cooling_counter + 1
+    end if
 
     ! Heating and cooling from charge transfer reactions
-    charge_transfer_heat_cool = CT_heat_cool(T, element_number_densities, element_ion_fractions)
+    if (rtz_include_charge_exchange) then
+       charge_transfer_heat_cool = CT_heat_cool(T, element_number_densities, element_ion_fractions)
+    else
+       charge_transfer_heat_cool = 0.d0
+    end if
 
     ! Save cooling rates
-    saved_cooling_rates(save_cooling_counter) = charge_transfer_heat_cool; saved_cooling_rates_names(save_cooling_counter) = 'heat_CT'; save_cooling_counter = save_cooling_counter + 1
+    if (rtz_equilibrium_test > 0) then
+       saved_cooling_rates(save_cooling_counter) = charge_transfer_heat_cool; saved_cooling_rates_names(save_cooling_counter) = 'heat_CT'; save_cooling_counter = save_cooling_counter + 1
+    end if
 
     ! Photoheating from the local radiation field
     if (rt_advect) then
@@ -2648,7 +2705,9 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
        end if
 
        ! Save cooling rates
-       saved_cooling_rates(save_cooling_counter) = photoheating; saved_cooling_rates_names(save_cooling_counter) = 'heat_PH'; save_cooling_counter = save_cooling_counter + 1
+       if (rtz_equilibrium_test > 0) then
+          saved_cooling_rates(save_cooling_counter) = photoheating; saved_cooling_rates_names(save_cooling_counter) = 'heat_PH'; save_cooling_counter = save_cooling_counter + 1
+       end if
     end if
 
     !////////////////////////////////////////////////////

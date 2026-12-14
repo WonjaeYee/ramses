@@ -1200,11 +1200,16 @@ SUBROUTINE heI_recrad_cell(T, ne, nH0, nHe0, kdust, L0, L1, n, frac, efrac)
    real(dp), parameter :: pie2_mc = 0.026540d0      ! pi e^2 / (m_e c) [cm^2 s^-1]
    real(dp) :: fB, fM1, f2ph, f1P, b, sig0, kline, kc, beta, d, pdest, s, n584, n2ph
    real(dp) :: x, y, wx, wy
+   real(dp), save :: sig_HI_2122 = -1.d0, sqrt_pi = -1.d0
    integer :: i, j
 
    frac = 0.d0
    efrac = 0.d0
    if (T <= 0.d0) return
+   if (sig_HI_2122 < 0.d0) then
+      sig_HI_2122 = sigma_HI_verner(21.22d0)
+      sqrt_pi = sqrt(acos(-1.d0))
+   end if
    fB = 1.d0 - heI_alpha_cloudy(T, .false.)/heI_alpha_cloudy(T, .true.)   ! case-B share, Cloudy's atom
 
    ! bilinear in (log T, log n_e) on the Cloudy grid, clamped at its edges
@@ -1222,12 +1227,12 @@ SUBROUTINE heI_recrad_cell(T, ne, nH0, nHe0, kdust, L0, L1, n, frac, efrac)
 
    ! fate of the 584 A photons: destruction by the background opacity at 21.22 eV
    b = sqrt(2.d0*kB*T/(mHe*amu))                     ! thermal Doppler width [cm/s]
-   sig0 = pie2_mc*heI_f584*heI_lam584/(sqrt(acos(-1.d0))*b)   ! line-centre cross section [cm^2]
+   sig0 = pie2_mc*heI_f584*heI_lam584/(sqrt_pi*b)   ! line-centre cross section [cm^2]
    kline = max(nHe0, 0.d0)*sig0
-   kc = max(nH0, 0.d0)*sigma_HI_verner(21.22d0) + max(kdust, 0.d0)
+   kc = max(nH0, 0.d0)*sig_HI_2122 + max(kdust, 0.d0)
    s = 0.d0
    if (kc > 0.d0) then
-      beta = kc/(sqrt(acos(-1.d0))*kline + kc)
+      beta = kc/(sqrt_pi*kline + kc)
       d = min(1.d-3, 8.5d0*beta)
       pdest = d/(1.d0 + d)
       s = heI_A584*pdest/(heI_A584*pdest + heI_A2058)

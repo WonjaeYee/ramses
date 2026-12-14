@@ -205,6 +205,7 @@ SUBROUTINE read_rt_params(nml_ok)
        & ,rtz_hhe_implicit, rtz_hhe_nsub                                  &
        & ,rtz_dCdT_central, rtz_rate_tables                               &
        & ,rtz_single_cell_test, rtz_single_cell_test_file               &
+       & ,rtz_ode_solver, rtz_ode_rtol, rtz_ros2_gamma, rtz_dust_cache_tol &
 #endif
        ! RT regions (for initialization)                                 &
        & ,rt_nregion, rt_region_type                                     &
@@ -238,6 +239,26 @@ SUBROUTINE read_rt_params(nml_ok)
   rewind(1)
   read(1,NML=rt_params,END=101)
  101 continue                                   ! No harm if no rt namelist
+
+#ifdef RTZ
+  if (trim(rtz_ode_solver) /= 'legacy' .and. trim(rtz_ode_solver) /= 'ros2_core') then
+     if (myid == 1) write(*,*) 'ERROR: unknown rtz_ode_solver = ', trim(rtz_ode_solver), &
+        ' (must be ''legacy'' or ''ros2_core'')'
+     call clean_stop
+  end if
+  if (trim(rtz_ode_solver) == 'ros2_core') then
+     if (rt_T_rad) then
+        if (myid == 1) write(*,*) 'ERROR: rtz_ode_solver=''ros2_core'' does not support rt_T_rad=.true.'
+        call clean_stop
+     end if
+#ifndef CALIMA
+     if (rt_isIR) then
+        if (myid == 1) write(*,*) 'ERROR: rtz_ode_solver=''ros2_core'' requires CALIMA when rt_isIR=.true.'
+        call clean_stop
+     end if
+#endif
+  end if
+#endif
 
   ! Copy rt boundary variables to rt_boundary_var
   do iCount=1,MAXBOUND

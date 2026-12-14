@@ -12,6 +12,10 @@ module molecules_module
 
   real(dp), dimension(52, 2):: sco_table ! self shielding coefficient vs. CO column density
   real(dp), dimension(43, 2):: sh2_table ! self shielding coefficient vs. H2 column density
+  real(dp), dimension(52):: log_sco_x, log_sco_y
+  real(dp), dimension(51):: sco_slope
+  real(dp), dimension(43):: log_sh2_x, log_sh2_y
+  real(dp), dimension(42):: sh2_slope
 
   ! Dust attenuation in the Lyman-Werner band (1000 A) per H nucleus, for MW dust (R_V = 3.1), on the
   ! total hydrogen column N(H) + 2N(H2) + N(H+): Draine & Bertoldi (1996, Sect. 2.4), an effective
@@ -655,6 +659,13 @@ SUBROUTINE initialize_SCO_table()
   7.774d-02, 3.952d-02, 2.093d-02, 1.199d-02, 7.666d-03, 5.333d-03, &
   4.666d-03 /) 
 
+  log_sco_x = log10(sco_table(:,1))
+  log_sco_y = log10(sco_table(:,2))
+  sco_slope = (log_sco_y(2:52) - log_sco_y(1:51)) / (log_sco_x(2:52) - log_sco_x(1:51))
+  log_sh2_x = log10(sh2_table(:,1))
+  log_sh2_y = log10(sh2_table(:,2))
+  sh2_slope = (log_sh2_y(2:43) - log_sh2_y(1:42)) / (log_sh2_x(2:43) - log_sh2_x(1:42))
+
 END SUBROUTINE initialize_SCO_table
 
 FUNCTION comp_SCO(nco_mol, nh2, dx_SS) result(ss_factor)
@@ -664,7 +675,7 @@ FUNCTION comp_SCO(nco_mol, nh2, dx_SS) result(ss_factor)
   real(dp):: ss_factor
   real(dp):: logsCO, effcNCO, logeffcNCO
   real(dp):: logsH2, effcNH2, logeffcNH2
-  integer:: i, idxCO, idxH2 ! Lower closest index
+  integer:: lo, hi, mid, idxCO, idxH2 ! Lower closest index
 
   ! initialize to 1.0
   ss_factor = 1.d0
@@ -674,19 +685,23 @@ FUNCTION comp_SCO(nco_mol, nh2, dx_SS) result(ss_factor)
   if (effcNCO.ge.1.578d+20) then 
      ss_factor = ss_factor * 1.619d-05
   else
-     ! Find the lower closest index
-     idxCO = 1
-     do i=1, 51 ! If above upper boundary then extrapolate using the slope 
-        !between the last two points, so conveniently we set i to not go to 52
-        if (effcNCO .ge. sco_table(i,1)) idxCO = i
+     ! Binary search for lower closest index in 1..51
+     lo = 1; hi = 51
+     do while (lo < hi)
+        mid = (lo + hi + 1) / 2
+        if (effcNCO >= sco_table(mid,1)) then
+           lo = mid
+        else
+           hi = mid - 1
+        end if
      end do
+     idxCO = lo
 
      logeffcNCO = log10(effcNCO)
-     ! Interpolate or extrapolate automatically
-     logsCO = log10(sco_table(idxCO,2)) &
-     + (log10(sco_table(idxCO+1,2)) - log10(sco_table(idxCO,2))) &
-     * (logeffcNCO - log10(sco_table(idxCO,1))) &
-     / (log10(sco_table(idxCO+1,1)) - log10(sco_table(idxCO,1)))
+     logsCO = log_sco_y(idxCO) &
+     + (log_sco_y(idxCO+1) - log_sco_y(idxCO)) &
+     * (logeffcNCO - log_sco_x(idxCO)) &
+     / (log_sco_x(idxCO+1) - log_sco_x(idxCO))
 
      ss_factor = ss_factor * (10.d0 ** logsCO)
   end if
@@ -697,19 +712,23 @@ FUNCTION comp_SCO(nco_mol, nh2, dx_SS) result(ss_factor)
   if (effcNH2.ge.1.016d+22) then 
       ss_factor = ss_factor * 4.666d-03
   else 
-      ! Find the lower closest index
-      idxH2 = 1
-      do i=1, 42 ! If above upper boundary then extrapolate using the slope 
-        !between the last two points, so conveniently we set i to not go to 43
-        if (effcNH2 .ge. sh2_table(i,1)) idxH2 = i
+      ! Binary search for lower closest index in 1..42
+      lo = 1; hi = 42
+      do while (lo < hi)
+         mid = (lo + hi + 1) / 2
+         if (effcNH2 >= sh2_table(mid,1)) then
+            lo = mid
+         else
+            hi = mid - 1
+         end if
       end do
+      idxH2 = lo
 
       logeffcNH2 = log10(effcNH2)
-      ! Interpolate or extrapolate automatically
-      logsH2 = log10(sh2_table(idxH2,2)) &
-      + (log10(sh2_table(idxH2+1,2)) - log10(sh2_table(idxH2,2))) &
-      * (logeffcNH2 - log10(sh2_table(idxH2,1))) &
-      / (log10(sh2_table(idxH2+1,1)) - log10(sh2_table(idxH2,1)))
+      logsH2 = log_sh2_y(idxH2) &
+      + (log_sh2_y(idxH2+1) - log_sh2_y(idxH2)) &
+      * (logeffcNH2 - log_sh2_x(idxH2)) &
+      / (log_sh2_x(idxH2+1) - log_sh2_x(idxH2))
 
       ss_factor = ss_factor * (10.d0 ** logsH2)
   end if

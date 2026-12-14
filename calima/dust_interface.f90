@@ -2,7 +2,7 @@ module dust_interface
     use amr_commons, only:dp,ndim
     use amr_parameters, only: nvector
     use dust_charging, only: RTGState, RTGResult, RTG_NRI, RTG_ALPHA_GAUSS, RTG_ALPHA_NONE, RTG_RECOMB_IMPORTANT, ISRF_ND, &
-                                      RI_ATOMIC
+                                      ISRF_DCHARGE, RI_ATOMIC
     use dust_radiation, only: TdustLin
     use constants
     use dust_commons
@@ -53,6 +53,8 @@ module dust_interface
         real(dp) :: Pinj(1:ndust) = 0d0, Prec(1:ndust) = 0d0          ! erg/s per grain
         integer :: Dmode(1:ndust) = 0
         real(dp) :: D(ISRF_ND, 1:ndust) = 1d0
+        logical :: has_dgau(1:ndust) = .false.
+        real(dp) :: Dgau(-1:maxval(ISRF_DCHARGE), 1:ndust) = 1d0
         real(dp) :: alpha(RTG_NRI, 1:ndust) = 0d0                    ! cm^3 s^-1 per grain
     end type ChargeOut
     abstract interface
@@ -386,8 +388,12 @@ contains
                     jc = max(-1, min(dinfo%nion_charges, coulomb_jmax))
                     do ii = 1, dinfo%ndust
                         if (.not. dustbins_props(ii)%need_coulomb) cycle
-                        call compute_Coulomb_focusing_ions(ii,Tk,dinfo%Z_dust(ii),dinfo%Z_sigma(ii),jc,&
-                                                           dinfo%Coulomb_factor(ii,-1:jc))
+                        if (co%has_dgau(ii) .and. jc <= maxval(ISRF_DCHARGE)) then
+                            dinfo%Coulomb_factor(ii,-1:jc) = co%Dgau(-1:jc, ii)
+                        else
+                            call compute_Coulomb_focusing_ions(ii,Tk,dinfo%Z_dust(ii),dinfo%Z_sigma(ii),jc,&
+                                                               dinfo%Coulomb_factor(ii,-1:jc))
+                        end if
                         ! the low impactor charges over the exact P(Z), where the Gaussian of <Z> and sigma_Z
                         ! misses the tail at the opposite sign (small grains in cold gas): the charging
                         ! routine's correction (Dmode 1) or factors (Dmode 2)
@@ -714,6 +720,8 @@ contains
                         ! ones at its <Z>, sigma and T (Dmode 1): predictions from this solve then follow the drift
                         ! of <Z>, sigma and T, as those of a narrow WDB06rt P(Z) do
                         call compute_Coulomb_focusing_ions(ii, Tk, rr%Zmean, rr%Zsigma, maxval(ISRF_DCHARGE), dgau)
+                        co%Dgau(-1:maxval(ISRF_DCHARGE), ii) = dgau(-1:maxval(ISRF_DCHARGE))
+                        co%has_dgau(ii) = .true.
                         do jd = 1, size(ISRF_DCHARGE)
                             st%Dratio(jd) = st%Dratio(jd)/max(dgau(ISRF_DCHARGE(jd)), tiny(1d0))
                         end do
@@ -935,7 +943,8 @@ contains
         use dust_rates, only: compute_rate_caches
         use dust_radiative_torques, only: total_radiative_torque,IR_damping_factor
 #ifdef RTZ
-        use rtz_module, only:elements
+        use rtz_module, only: elements
+        use rt_parameters, only: rtz_ode_solver
 #endif
 
         implicit none
@@ -1088,10 +1097,18 @@ contains
         ! The caller (rtz_cool_step in rtz_cooling_module.f90) multiplies by one_over_x_FRAC
         ! before comparing against the RTZ convergence criterion.
 
+        ! Compute trace reference masses once (used for dust bins, and also for gas elements when
+        ! dust_solver_type == 4 since anninos_coupled_step already enforces gas positivity internally).
+        call trace_reference_masses(dinfo%npah, y_gas, y_dust(1:ndust_total), m_el, m_bin(1:ndust_total))
+
         ! check for gas
         do ii = 1, n_elements
             if (elements(ii)%atomic_number > 0) then
-                dUU = max(dUU, abs(y_gas_out(ii,1)-y_gas(ii,1))/(y_gas(ii,1)+y_min))
+                if (dust_solver_type == 4 .and. trim(rtz_ode_solver) == 'ros2_core') then
+                    dUU = max(dUU, abs(y_gas_out(ii,1)-y_gas(ii,1))/(y_gas(ii,1)+x_trace*m_el(ii)+y_min))
+                else
+                    dUU = max(dUU, abs(y_gas_out(ii,1)-y_gas(ii,1))/(y_gas(ii,1)+y_min))
+                end if
 
                 ! if not, ion part is zero
                 if (carry_gas_ions) then
@@ -1105,9 +1122,6 @@ contains
 
         ! check for dust. Trace bins are floored as RTZ floors the ion fractions (x + x_fm): each change
         ! is measured against y + x_trace * m, with m the mass the bin's scarcest element could make.
-        ! Not the gas, above: it is updated explicitly (what the bins do not take), so a depleted
-        ! element needs the relative limit to stay positive; the bins (Anninos) are positive and stable.
-        call trace_reference_masses(dinfo%npah, y_gas, y_dust(1:ndust_total), m_el, m_bin(1:ndust_total))
         do ii = 1, ndust_total
             dUU = max(dUU, abs(y_dust_out(ii)-y_dust(ii))/(y_dust(ii)+x_trace*m_bin(ii)+y_min))
         end do

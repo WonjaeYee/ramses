@@ -4,7 +4,7 @@ module rtz_module
   implicit none
 
   private
-  public:: elements, n_elements, initialize_elements, G0_draine, nslot
+  public:: elements, n_elements, initialize_elements, G0_draine, nslot, active_elements, n_active
   public:: getNe, dust_to_gas_scale_RR14, getMu_RTZ, get_rho_rtz, get_n_rtz
 
   ! G0 is in Habing units throughout RTZ and CALIMA (advected_G0 = c u(5.6-13.6 eV) / 1.6e-3, the
@@ -34,7 +34,7 @@ module rtz_module
   ! The tracked elements in increasing index, for the per-substep sums (getNe, getMu_RTZ), which
   ! otherwise test all 27 slots each time; the order of the sums is unchanged
   integer :: n_active = 0
-  integer :: active(n_elements) = 0
+  integer :: active_elements(n_elements) = 0
   ! Number of ion slots in use, max over the tracked elements of n_ions + n_mol: the state
   ! copies of the substep loop of rtz_solve_cooling run over xion(:, 1:nslot) instead of all 27 x 27
   integer :: nslot = 0
@@ -203,7 +203,7 @@ SUBROUTINE initialize_elements()
    do i=1,n_elements
       if (elements(i)%atomic_number .gt. 0) then
          n_active = n_active + 1
-         active(n_active) = i
+         active_elements(n_active) = i
          nslot = max(nslot, elements(i)%n_ions + elements(i)%n_mol)
       end if
    end do
@@ -226,7 +226,7 @@ END SUBROUTINE initialize_elements
 
       !Loop over all (tracked) elements
       do ia=1,n_active
-         iElement = active(ia)
+         iElement = active_elements(ia)
          !Get the number of ions
          n_ions = elements(iElement)%n_ions
 
@@ -304,7 +304,7 @@ END SUBROUTINE initialize_elements
       n_hat = 0.d0
 
       do ia=1,n_active
-         i = active(ia)
+         i = active_elements(ia)
          do j=1,elements(i)%n_ions
             m_bar = m_bar + (element_number_densities(i) * element_ion_fractions(i,j) * elements(i)%atomic_mass)
             n_hat = n_hat + element_number_densities(i) * element_ion_fractions(i,j)

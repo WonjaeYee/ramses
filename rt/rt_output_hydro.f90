@@ -279,11 +279,17 @@ SUBROUTINE output_rt_stats
 !-------------------------------------------------------------------------
   use amr_commons
   use rt_parameters
+#ifdef RTZ
+  use rtz_cooling_module, only: rtz_code_hist
+#endif
   use constants, only: yr2sec
   use mpi_mod
   implicit none
   integer(8) :: max_all, tot_all, cells_all, loopCodes_tot
   integer(8) :: loopCodes_all(20)
+#ifdef RTZ
+  integer(8) :: rtz_hist_all(0:10)
+#endif
   real(dp) :: step_nPhot_all, step_nStar_all, step_mStar_all
   real(dp) :: scale_l, scale_t, scale_d, scale_v, scale_nh, scale_T2
 #ifndef WITHOUTMPI
@@ -292,7 +298,11 @@ SUBROUTINE output_rt_stats
 !-------------------------------------------------------------------------
   call units(scale_l, scale_t, scale_d, scale_v, scale_nH, scale_T2)
   ! Cooling statistics:
+#ifdef RTZ
+  if ((neq_chem .or. rtz_cooling) .and. rt_output_coolstats) then
+#else
   if (neq_chem .and. rt_output_coolstats) then
+#endif
      cells_all = 0 ; tot_all = 0 ; max_all = 0 ; loopCodes_all = 0
 #ifndef WITHOUTMPI
 call timer('output_rt_stats', 'start')
@@ -304,6 +314,11 @@ call timer('output_rt_stats', 'start')
           MPI_INTEGER8,         MPI_MAX, MPI_COMM_WORLD, info)
      call MPI_ALLREDUCE(loopCodes,            loopCodes_all, 20, &
           MPI_INTEGER8,         MPI_MAX, MPI_COMM_WORLD, info)
+#ifdef RTZ
+     call MPI_ALLREDUCE(rtz_code_hist,        rtz_hist_all,  11, &
+          MPI_INTEGER8,         MPI_SUM, MPI_COMM_WORLD, info)
+     rtz_code_hist = rtz_hist_all
+#endif
      n_cool_cells     = cells_all ; tot_cool_loopcnt = tot_all
      max_cool_loopcnt = max_all   ; loopCodes        = loopCodes_all
 #endif
@@ -316,8 +331,14 @@ call timer('output_rt_stats', 'start')
         else
            write(*, 112) dble(loopCodes(1:7))
         end if
+#ifdef RTZ
+        write(*, '(A,11(1X,I10))') ' RTZ codes [ok,Np,Fp,T,Tir,Npir,H2,CO,ion,xe,dust] =', rtz_code_hist(0:10)
+#endif
      end if
      max_cool_loopcnt = 0; tot_cool_loopcnt = 0; n_cool_cells = 0; loopCodes(:) = 0
+#ifdef RTZ
+     rtz_code_hist(:) = 0
+#endif
   end if ! output_coolstats
 111 format(' Coolstats: Avg. # loops = ', f21.6, ', max. # loops = ', I10, ', rt_adv = ', L)
 112 format(' Subcycling codes [Np, Fp, T, Npd, Td, xHII, xe, xH2]% = ', 8(f7.3, ''))

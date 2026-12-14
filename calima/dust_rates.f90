@@ -608,8 +608,8 @@ module dust_rates
         integer :: n_el
         real(dp) :: pseudo_rate, rate, prefactor, Tk_loc, bin_prefactor
         real(dp) :: sticking_ice, nO, min_growth_rate, element_growth_rate
-        real(dp),dimension(:),allocatable :: element_pot_rate
-        real(dp),dimension(:,:),allocatable :: ion_pot_contribution
+        real(dp),dimension(n_elements) :: element_pot_rate
+        real(dp),dimension(n_elements,n_elements) :: ion_pot_contribution
         real(dp) :: min_abundance_density,depletion,ion_flux
         real(dp) :: element_pot_rate_1
 
@@ -680,8 +680,6 @@ module dust_rates
                             end do
                         end if
                     else
-                        allocate(element_pot_rate(1:n_el))
-                        allocate(ion_pot_contribution(1:n_el,1:n_elements))
                         min_growth_rate = huge(1d0)
                         bin_prefactor = bin%k0_acc * prefactor * sticking_ice
 
@@ -748,8 +746,6 @@ module dust_rates
                                 end do
                             end if
                         end do
-                        deallocate(element_pot_rate)
-                        deallocate(ion_pot_contribution)
                     end if
                 end associate
             end do

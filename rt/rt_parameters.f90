@@ -272,6 +272,11 @@ module rt_parameters
   logical::rtz_rate_tables=.true.
   logical::rtz_single_cell_test=.false.
   character(len=256)::rtz_single_cell_test_file=''
+  ! rtz_ode_solver: 'legacy' (default, original split solver) or 'ros2_core' (coupled 15-var L-stable ROS2 core)
+  character(len=16)::rtz_ode_solver='legacy'
+  real(dp)::rtz_ode_rtol=3.d-2
+  real(dp)::rtz_ros2_gamma=1.7071067811865475d0   ! Verwer+1999: 1 + 1/sqrt(2) (monotone stiff stage-1 damping); 1 - 1/sqrt(2) = 0.2928932188134525d0
+  real(dp)::rtz_dust_cache_tol=0.d0               ! per-cell compute_dust_precool drift tolerance (0 = disabled, default)
   real(dp),dimension(nGroups,1:27,1:27)::signc,sigec,PHrate
 #endif
 

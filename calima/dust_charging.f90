@@ -3066,7 +3066,7 @@ module dust_charging
         real(dp), parameter :: R_EPS = 1d-6, R_CLAMP = 0.5d-10      ! CH5: 1e-6 (CH2: 1e-17)
         real(dp) :: lp(1:NBUF), pm, C1, gk(1:NBUF), fk(ISRF_ND, 1:NBUF), ps, px(ISRF_ND), sq
 
-        if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG))) call rtgroups_set_group_energies(ii, egy)
+        if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG)) .or. .not. allocated(rtg(ii)%KZ)) call rtgroups_set_group_energies(ii, egy)
         call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
         want_d = dlnT > 0d0
         r%alpha = 0d0
@@ -3798,7 +3798,7 @@ module dust_charging
         real(dp) :: lga(RTG_NRI), rec(CHK_NR)
         integer :: j
 
-        if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG))) call rtgroups_set_group_energies(ii, egy)
+        if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG)) .or. .not. allocated(rtg(ii)%KZ)) call rtgroups_set_group_energies(ii, egy)
         call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
         w%want_dT = dlnT > 0d0
         w%want_alpha = alpha_mode /= RTG_ALPHA_NONE
@@ -4539,7 +4539,7 @@ module dust_charging
         integer, intent(in) :: ii
         real(dp), intent(in) :: Np(:), egy(:), c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg
         type(RTGResult), intent(inout) :: r
-        if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG))) call rtgroups_set_group_energies(ii, egy)
+        if (any(rtg(ii)%egy_used /= egy(1:rtg(ii)%nG)) .or. .not. allocated(rtg(ii)%KZ)) call rtgroups_set_group_energies(ii, egy)
         call set_cell(cell, ii, Np, c_red, T, ne, n_Hp, n_Hep, n_Hepp, G0_bg)
         call recomb_fit(cell, r%Zstar, r%Zsigma, r%alpha)
     end subroutine rtgroups_refine_alpha
