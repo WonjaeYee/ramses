@@ -44,6 +44,10 @@ recursive subroutine amr_step(ilevel,icount)
 
   if(numbtot(1,ilevel)==0)return
 
+  ! Start time of this level's step; sink_formation_fine uses it for the drift of a newborn's
+  ! clouds that sit on this (coarser, mid-step) level
+  t_level_start(ilevel)=t
+
   if(verbose)write(*,999)icount,ilevel
 
 !  if(myid==9.and.ilevel==8) then
@@ -543,6 +547,15 @@ recursive subroutine amr_step(ilevel,icount)
 #if NDIM==3
                                call timer('feedback','start')
   if(hydro.and.star.and.(.not.static_gas))call star_formation(ilevel)
+  !-----------------------------------------------------------------
+  ! Sink formation in leaf cells of nlevelmax_sink (sink_formation='cell').
+  ! Before the ghost-zone update below, so that the seed mass taken from
+  ! the host cell reaches the virtual copies.
+  !-----------------------------------------------------------------
+  if(sink.and.hydro.and.create_sinks.and.sink_formation=='cell'.and.(.not.static_gas))then
+                               call timer('sink - formation','start')
+     call sink_formation_fine(ilevel)
+  end if
 #endif
   !---------------------------------------
   ! Update physical and virtual boundaries

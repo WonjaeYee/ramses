@@ -1,0 +1,91 @@
+&RUN_PARAMS
+hydro=.true.
+poisson=.true.
+pic=.true.
+sink=.true.
+nsubcycle=20*2
+nremap=0
+/
+
+&AMR_PARAMS
+levelmin=6
+levelmax=10
+ngridmax=400000
+npartmax=200000
+boxlen=0.1296
+/
+
+&REFINE_PARAMS
+jeans_refine=20*16.0
+interpol_type=0
+interpol_var=1
+sink_refine=.true.
+/
+
+&HYDRO_PARAMS
+gamma=1.666667
+courant_factor=0.8
+scheme='muscl'
+slope_type=1
+riemann='hllc'
+pressure_fix=.true.
+beta_fix=0.5
+/
+
+&POISSON_PARAMS
+gravity_type=0
+/
+
+&INIT_PARAMS
+condinit_kind='boss_bodenheimer'
+/
+
+&SINKTEST_PARAMS
+! Boss & Bodenheimer (1979) / Bate & Burkert (1997): 1 Msun, R = 5e16 cm, rho0 = 3.82e-18 g/cm^3,
+! Omega = 7.2e-13 s^-1, m=2 perturbation of 10%, isothermal c_s = 0.166 km/s (alpha = 0.26, beta = 0.16).
+! Expected: the bar fragments into a binary at ~1.2-1.3 t_ff.
+bb_rho0=23005.2
+bb_radius=0.0162040
+bb_omega=216.284
+bb_amp=0.1
+ambient_contrast=100.0
+/
+
+&OUTPUT_PARAMS
+tend=0.0062
+delta_tout=0.001
+/
+
+! production units (example_rest.nml): G = 1 in code units; length pc, time 9.52 Myr
+&UNITS_PARAMS
+units_density=1.660539e-22
+units_time=300386047142391.2
+units_length=3.0856776e+18
+/
+
+! Two isothermal phases: T_eos in the sphere, ambient_contrast*T_eos in the ambient (patch/eos.f90).
+! polytrope_rho and polytrope_index are set by condinit at start-up; on a restart give them the values printed then.
+&COOLING_PARAMS
+barotropic_eos=.true.
+barotropic_eos_form='custom'
+T_eos=3.3407
+mu_gas=1.0
+/
+
+&SINK_PARAMS
+! production sink settings (example_rest.nml), sf_jeans_turb at its default
+create_sinks=.true.
+sink_formation='clump'
+nlevelmax_sink=10
+ir_cloud=2
+d_sink=2.0e6 ! Jeans density at levelmax 10 (lambda_J = 16 dx); production 2016 is below rho0
+mass_sink_seed=1e-6
+check_energies=.true.
+clump_core=.true.
+resolve_jeans_by=16.0
+nsinkmax=500
+accretion_scheme='flux'
+/
+
+&CLUMPFIND_PARAMS
+/

@@ -75,6 +75,29 @@ module pm_parameters
   character(LEN=15)::agn_acc_method='mass'
   character(LEN=15)::agn_inj_method='volume'
 
+  ! Sink formation path (see pm/sink_formation_fine.f90)
+  ! 'clump': PHEW clump finder + flag_formation_sites, once per coarse step (create_sink)
+  ! 'cell' : per-cell criteria at nlevelmax_sink, every fine step (sink_formation_fine)
+  character(LEN=15)::sink_formation='clump'
+  logical::sf_jeans_turb=.true.             ! 'cell': Jeans length with c_s^2 and the cell-scale velocity
+                                            ! dispersion (Federrath & Klessen 2012 eq. 36); .false.: thermal only
+  real(dp)::sink_excl_racc=2.0d0            ! 'cell': no formation within this many accretion radii
+                                            ! (ir_cloud*dx_min) of an accreting sink or of another newborn
+  logical::sink_virial_check=.true.         ! 'cell': also require the sf_model=3 virial test of
+                                            ! pm/star_formation.f90 (alpha < 1, lap(rho) < 0)
+  logical::sink_phimin=.false.              ! 'cell': also require a local minimum of the gravitational potential
+  logical::sink_absorb=.false.              ! absorb young sinks into an older accreting sink (absorb_young_sinks)
+  real(dp)::sink_absorb_tff=2.0d0           ! 'young': age < this many free-fall times at the formation threshold
+  real(dp)::sink_absorb_rjeans=0.0d0        ! >0: absorption radius = this many Jeans lengths at the formation
+                                            ! threshold density (sound speed of the birth cell); else sink_absorb_racc
+  real(dp)::sink_absorb_racc=4.0d0          ! absorption radius in accretion radii (ir_cloud*dx_min)
+  logical::sink_tidal=.false.               ! 'cell': also require a compressive tidal tensor (3 negative eigenvalues)
+  logical::sink_conv3d=.false.              ! 'cell': also require converging flow along all three principal
+                                            ! axes (symmetric velocity-gradient tensor negative definite)
+  real(dp)::sink_seed_frac=1d-10            ! 'cell': newborn mass as a fraction of the host cell's gas mass
+  real(dp)::resolve_jeans_by=1.0d0          ! form sinks if the Jeans length is smaller than this many cells
+                                            ! (used by the INDIVIDUAL_SINK_STARS clump check and by 'cell')
+
   type part_t
      ! We store these two things contiguously in memory
      ! because they are fetched at similar times
@@ -100,10 +123,7 @@ module pm_parameters
   real(dp) :: imf_m2 = 300.d0
   real(dp) :: imf_a1 = -1.3d0
   real(dp) :: imf_a2 = -2.3d0
-  integer :: uniform_rand_seed = 42 
-
-  real(dp) :: resolve_jeans_by = 1.0d0
-  ! form sink particles if the jeans length is not resolved by a cell size times this factor
-#endif 
+  integer :: uniform_rand_seed = 42
+#endif
 
 end module pm_parameters
