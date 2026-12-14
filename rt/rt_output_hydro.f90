@@ -29,8 +29,17 @@ subroutine rt_backup_hydro(filename, filename_desc)
   logical :: dump_info_flag
   character(len=100) :: field_name
   integer :: info_var_count
+  integer(kind=8) :: rt_nfloor_tot, rt_nrescale_tot
 !------------------------------------------------------------------------
   if (verbose) write(*,*)'Entering backup_rt'
+
+#ifndef WITHOUTMPI
+  call MPI_ALLREDUCE(rt_nfloor_hits,   rt_nfloor_tot,   1, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, info2)
+  call MPI_ALLREDUCE(rt_nrescale_hits, rt_nrescale_tot, 1, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, info2)
+#else
+  rt_nfloor_tot   = rt_nfloor_hits
+  rt_nrescale_tot = rt_nrescale_hits
+#endif
 
   if (myid == 1) then
      call title(ifout-1, nchar)
@@ -43,6 +52,9 @@ subroutine rt_backup_hydro(filename, filename_desc)
 
      rt_filename = TRIM(filedir)//'info_rt_'//TRIM(nchar)//'.txt'
      call output_rtInfo(rt_filename)
+     if (rt_second_order .or. rt_nfloor_tot > 0 .or. rt_nrescale_tot > 0) then
+        write(*,'(A,I12,A,I12)') ' [RT] floor_hits=', rt_nfloor_tot, ' rescale_hits=', rt_nrescale_tot
+     end if
 
      ! File descriptor
      open(newunit=unit_info, file=trim(filename_desc), form='formatted')

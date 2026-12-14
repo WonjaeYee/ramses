@@ -1101,6 +1101,7 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
                 * eV2erg / scale_d / scale_v**2 / scale_l**3
 
            rtuold(il,iNp) = rtuold(il,iNp) - work !Remove from rad density
+           if (rtuold(il,iNp) .lt. smallnp) rt_nfloor_hits = rt_nfloor_hits + 1
            rtuold(il,iNp) = max(rtuold(il,iNp),smallnp)
            ! Reduce the flux to c*Np if necessary:
            ! rt_c(ilevel) DIVIDES here: the reduced flux is |Fp|/(c*Np). Upstream
@@ -1110,8 +1111,10 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
            ! and the streaming IR carried essentially no momentum.
            fred = sqrt(sum(rtuold(il,iNp+1:iNp+ndim)**2)) &
                 / rtuold(il,iNp)/rt_c(ilevel)
-           if(fred .gt. 1.d0) &
+           if(fred .gt. 1.d0) then
+                rt_nrescale_hits = rt_nrescale_hits + 1
                 rtuold(il,iNp+1:iNp+ndim) = rtuold(il,iNp+1:iNp+ndim)/fred
+           endif
         enddo
      endif
 #endif

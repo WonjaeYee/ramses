@@ -56,6 +56,8 @@ subroutine read_hydro_params(nml_ok)
        & ,switch_solv_B,switch_solv_dens,switch_solv_min_dens &
 #endif
        & ,pressure_fix,beta_fix,scheme,riemann &
+       & ,thinc_bvd,thinc_qq,thinc_beta,thinc_beta2,thinc_only_contact,thinc_time_trace,char_limit &
+       & ,lowmach_mode,lowmach_mfloor,shock_pjump,thinc_contact_eps,thinc_scalars &
        & ,strict_equilibrium,passive_cma,passive_renorm,passive_tol
 
   ! Refinement parameters
@@ -196,6 +198,8 @@ subroutine read_hydro_params(nml_ok)
     iriemann = 2
   CASE ('hlld')
     iriemann = 3
+  CASE ('lhlld')
+    iriemann = 6
   CASE ('upwind')
     iriemann = 4
   CASE ('hydro')
@@ -292,6 +296,46 @@ subroutine read_hydro_params(nml_ok)
      nml_ok=.false.
   endif
 #endif
+
+  !--------------------------------------------------
+  ! Check THINC-BVD / low-Mach / char_limit parameters
+  !--------------------------------------------------
+  if(thinc_bvd)then
+     if(thinc_beta<=0.0d0)then
+        if(myid==1)write(*,*)'Error: thinc_beta must be > 0'
+        nml_ok=.false.
+     endif
+     if(scheme/='muscl')then
+        if(myid==1)write(*,*)'Error: thinc_bvd currently requires scheme=''muscl'''
+        nml_ok=.false.
+     endif
+#if NDIM==1
+     if(thinc_qq)then
+        if(myid==1)write(*,*)'WARNING: thinc_qq=.true. has no effect in 1D; using 1D THINC-BVD'
+     endif
+#endif
+     select case (trim(thinc_scalars))
+     case('all','density_gate','none')
+        ! valid
+     case default
+        if(myid==1)write(*,*)'Error: thinc_scalars must be ''all'', ''density_gate'', or ''none'''
+        nml_ok=.false.
+     end select
+  endif
+  if(char_limit)then
+     if(slope_type/=0 .and. slope_type/=1 .and. slope_type/=2)then
+        if(myid==1)write(*,*)'Error: char_limit supports slope_type=0, 1, or 2 only (got ',slope_type,')'
+        nml_ok=.false.
+     endif
+  endif
+  if(lowmach_mode/=0 .and. lowmach_mode/=1)then
+     if(myid==1)write(*,*)'Error: lowmach_mode must be 0 (lab-frame) or 1 (Galilean-invariant jump)'
+     nml_ok=.false.
+  endif
+  if(shock_pjump<=0.0d0)then
+     if(myid==1)write(*,*)'Error: shock_pjump must be > 0'
+     nml_ok=.false.
+  endif
 
   !--------------------------------------------------
   ! Check ind_rsink

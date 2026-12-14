@@ -3481,6 +3481,13 @@ subroutine read_sink_params()
         if(myid==1)write(*,*)'sink_formation=''cell'' needs a density threshold: set n_sink, rho_sink or d_sink'
         call clean_stop
      end if
+     if (nlevelmax_sink < nlevelmax)then
+        if(myid==1)write(*,*)'sink_formation=''cell'' requires nlevelmax_sink == nlevelmax (got ',nlevelmax_sink,' < ',nlevelmax,')'
+        call clean_stop
+     end if
+     if (accretion_scheme=='bondi')then
+        if(myid==1)write(*,*)'WARNING: sink_formation=''cell'' with accretion_scheme=''bondi'' will not grow tiny seeds; use accretion_scheme=''flux'''
+     end if
      if (sink_absorb .and. (sink_absorb_tff<=0d0 .or. sink_absorb_racc<=0d0))then
         if(myid==1)write(*,*)'sink_absorb needs sink_absorb_tff > 0 and sink_absorb_racc > 0'
         call clean_stop

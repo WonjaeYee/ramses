@@ -28,6 +28,7 @@ subroutine output_sink_csv(filename)
      write(123, '(A)', advance='no') ',1'
   end do
   write(123, *) ! Move to a new line
+  write(123,'(" # nindsink=",I10)') nindsink
   do isink=1,nsink
      write(123,'(I10,21(A1,ES20.10E3),A1,I10,A1,ES20.10E3,A1,I10,A1,ES20.10E3)',advance='no')idsink(isink),',',msink(isink),&
           ',',xsink(isink,1),',',xsink(isink,2),',',xsink(isink,3),&
@@ -48,6 +49,7 @@ subroutine output_sink_csv(filename)
 #else
   write(123,'(" # id,msink,x,y,z,vx,vy,vz,lx,ly,lz,tform,acc_rate,del_mass,rho_gas,cs**2,etherm,vx_gas,vy_gas,vz_gas,mbh,dmfsink,level ")')
   write(123,'(" # 1,m,l,l,l,l t**-1,l t**-1,l t**-1,m l**2 t**-1,m l**2 t**-1,m l**2 t**-1,t,m t**-1,m,m l**-3,l**2 t**-2,m l**2 t**-2,l t**-1,l t**-1,l t**-1,m,m,1")')
+  write(123,'(" # nindsink=",I10)') nindsink
   do isink=1,nsink
      write(123,'(I10,21(A1,ES21.10),A1,I10)')idsink(isink),',',msink(isink),&
           ',',xsink(isink,1),',',xsink(isink,2),',',xsink(isink,3),&

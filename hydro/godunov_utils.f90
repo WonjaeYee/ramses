@@ -1137,3 +1137,253 @@ end subroutine riemann_hllc
 !###########################################################
 !###########################################################
 !###########################################################
+subroutine riemann_lhllc(qleft,qright,fgdnv,ngrid)
+  use amr_parameters
+  use hydro_parameters
+  use const
+  implicit none
+
+  ! Low-Mach HLLC Riemann solver (Minoshima & Miyoshi 2021)
+  ! Uses the same wave-speed bounds as riemann_hllc and scales
+  ! the acoustic pressure-dissipation term in Ptotstar by
+  ! phi = M*(2-M) with M = min(1, max(|vL|,|vR|)/max(cL,cR)).
+  integer::ngrid
+  real(dp),dimension(1:nvector,1:nvar)::qleft,qright
+  real(dp),dimension(1:nvector,1:nvar+1)::fgdnv
+
+  REAL(dp)::SL,SR
+  REAL(dp)::entho
+  REAL(dp)::rl,pl,ul,ecinl,etotl,el,ptotl
+  REAL(dp)::rr,pr,ur,ecinr,etotr,er,ptotr
+  REAL(dp)::cfastl,rcl,rstarl,estarl
+  REAL(dp)::cfastr,rcr,rstarr,estarr
+  REAL(dp)::etotstarl,etotstarr
+  REAL(dp)::ustar,ptotstar
+  REAL(dp)::ro,uo,ptoto,etoto,eo
+  REAL(dp)::smallp,v2l,v2r,dv2,mach,phi
+  INTEGER::ivar,i
+#if NENER>0
+  REAL(dp),dimension(1:nener)::eradl,eradr,erado
+  REAL(dp),dimension(1:nener)::eradstarl,eradstarr
+  INTEGER::irad
+#endif
+
+  ! constants
+  smallp = smallc**2/gamma
+  entho = one/(gamma-one)
+
+  do i=1,ngrid
+
+     ! Left variables
+     rl=max(qleft (i,1),smallr)
+     Pl=max(qleft (i,3),rl*smallp)
+     ul=    qleft (i,2)
+
+     el=Pl*entho
+     v2l = ul*ul
+#if NDIM>1
+     v2l = v2l + qleft(i,4)**2
+#endif
+#if NDIM>2
+     v2l = v2l + qleft(i,5)**2
+#endif
+     ecinl = half*rl*v2l
+     etotl = el+ecinl
+#if NENER>0
+     do irad=1,nener
+        eradl(irad)=qleft(i,2+ndim+irad)/(gamma_rad(irad)-one)
+        etotl=etotl+eradl(irad)
+     end do
+#endif
+     Ptotl = Pl
+#if NENER>0
+     do irad=1,nener
+        Ptotl=Ptotl+qleft(i,2+ndim+irad)
+     end do
+#endif
+
+     ! Right variables
+     rr=max(qright(i,1),smallr)
+     Pr=max(qright(i,3),rr*smallp)
+     ur=    qright(i,2)
+
+     er=Pr*entho
+     v2r = ur*ur
+#if NDIM>1
+     v2r = v2r + qright(i,4)**2
+#endif
+#if NDIM>2
+     v2r = v2r + qright(i,5)**2
+#endif
+     ecinr = half*rr*v2r
+     etotr = er+ecinr
+#if NENER>0
+     do irad=1,nener
+        eradr(irad)=qright(i,2+ndim+irad)/(gamma_rad(irad)-one)
+        etotr=etotr+eradr(irad)
+     end do
+#endif
+     Ptotr = Pr
+#if NENER>0
+     do irad=1,nener
+        Ptotr=Ptotr+qright(i,2+ndim+irad)
+     end do
+#endif
+
+     ! Find the largest eigenvalues in the normal direction to the interface
+     cfastl=gamma*Pl
+#if NENER>0
+     do irad = 1,nener
+        cfastl = cfastl + gamma_rad(irad)*qleft(i,nhydro+irad)
+     end do
+#endif
+     cfastl=sqrt(max(cfastl/rl,smallc**2))
+
+     cfastr=gamma*Pr
+#if NENER>0
+     do irad = 1,nener
+        cfastr = cfastr + gamma_rad(irad)*qright(i,nhydro+irad)
+     end do
+#endif
+     cfastr=sqrt(max(cfastr/rr,smallc**2))
+
+     ! Compute HLL wave speed (same bounds as riemann_hllc)
+     SL=min(ul,ur)-max(cfastl,cfastr)
+     SR=max(ul,ur)+max(cfastl,cfastr)
+
+     ! Compute lagrangian sound speed
+     rcl=rl*(ul-SL)
+     rcr=rr*(SR-ur)
+
+     ! Low-Mach dissipation scaling factor (Minoshima & Miyoshi 2021)
+     ! lowmach_mode=0: lab-frame max(|V_L|,|V_R|)/c_max (default)
+     ! lowmach_mode=1: Galilean-invariant jump max(|V_R - V_L|/c_max, lowmach_mfloor)
+     ! Revert to full HLLC (phi=1) across compressive pressure jumps (shared shock sensor).
+     if(lowmach_mode==1)then
+        dv2 = (ur - ul)**2
+#if NDIM>1
+        dv2 = dv2 + (qright(i,4) - qleft(i,4))**2
+#endif
+#if NDIM>2
+        dv2 = dv2 + (qright(i,5) - qleft(i,5))**2
+#endif
+        mach = min(one, max(sqrt(dv2) / max(cfastl, cfastr), lowmach_mfloor))
+     else
+        mach = min(one, sqrt(max(v2l, v2r)) / max(cfastl, cfastr))
+     endif
+     phi  = mach * (two - mach)
+     if(abs(Ptotl - Ptotr) > shock_pjump * min(Ptotl, Ptotr) .and. (ul - ur) > zero) phi = one
+
+     ! Compute acoustic star state with low-Mach pressure dissipation scaling
+     ustar   =(rcr*ur   +rcl*ul   +    (Ptotl-Ptotr))/(rcr+rcl)
+     Ptotstar=(rcr*Ptotl+rcl*Ptotr+phi*rcl*rcr*(ul-ur))/(rcr+rcl)
+
+     ! Left star region variables
+     rstarl=rl*(SL-ul)/(SL-ustar)
+     etotstarl=((SL-ul)*etotl-Ptotl*ul+Ptotstar*ustar)/(SL-ustar)
+     estarl=el*(SL-ul)/(SL-ustar)
+#if NENER>0
+     do irad = 1,nener
+        eradstarl(irad)=eradl(irad)*(SL-ul)/(SL-ustar)
+     end do
+#endif
+
+     ! Right star region variables
+     rstarr=rr*(SR-ur)/(SR-ustar)
+     etotstarr=((SR-ur)*etotr-Ptotr*ur+Ptotstar*ustar)/(SR-ustar)
+     estarr=er*(SR-ur)/(SR-ustar)
+#if NENER>0
+     do irad = 1,nener
+        eradstarr(irad)=eradr(irad)*(SR-ur)/(SR-ustar)
+     end do
+#endif
+
+     ! Sample the solution at x/t=0
+     if(SL>0d0)then
+        ro=rl
+        uo=ul
+        Ptoto=Ptotl
+        etoto=etotl
+        eo=el
+#if NENER>0
+        do irad = 1,nener
+           erado(irad)=eradl(irad)
+        end do
+#endif
+     else if(ustar>0d0)then
+        ro=rstarl
+        uo=ustar
+        Ptoto=Ptotstar
+        etoto=etotstarl
+        eo=estarl
+#if NENER>0
+        do irad = 1,nener
+           erado(irad)=eradstarl(irad)
+        end do
+#endif
+     else if (SR>0d0)then
+        ro=rstarr
+        uo=ustar
+        Ptoto=Ptotstar
+        etoto=etotstarr
+        eo=estarr
+#if NENER>0
+        do irad = 1,nener
+           erado(irad)=eradstarr(irad)
+        end do
+#endif
+     else
+        ro=rr
+        uo=ur
+        Ptoto=Ptotr
+        etoto=etotr
+        eo=er
+#if NENER>0
+        do irad = 1,nener
+           erado(irad)=eradr(irad)
+        end do
+#endif
+     end if
+
+     !=========================
+     ! Compute the Godunov flux
+     !=========================
+     fgdnv(i,1) = ro*uo
+     fgdnv(i,2) = ro*uo*uo+Ptoto
+     fgdnv(i,3) = (etoto+Ptoto)*uo
+     ! Transverse velocities
+#if NDIM > 1
+     do ivar = 4,ndim+2
+        if(ustar>0)then
+           fgdnv(i,ivar) = ro*uo*qleft (i,ivar)
+        else
+           fgdnv(i,ivar) = ro*uo*qright(i,ivar)
+        endif
+     end do
+#endif
+     ! Non-thermal energies
+#if NENER>0
+     do irad = 1,nener
+        fgdnv(i,nhydro+irad) = uo*erado(irad)
+     end do
+#endif
+     ! Other passively advected quantities
+#if NVAR > NHYDRO+NENER
+     do ivar = 3+ndim+nener,nvar
+        if(ustar>0)then
+           fgdnv(i,ivar) = ro*uo*qleft (i,ivar)
+        else
+           fgdnv(i,ivar) = ro*uo*qright(i,ivar)
+        endif
+     end do
+#endif
+     ! Thermal energy
+     fgdnv(i,nvar+1) = uo*eo
+
+  end do
+
+end subroutine riemann_lhllc
+!###########################################################
+!###########################################################
+!###########################################################
+!###########################################################

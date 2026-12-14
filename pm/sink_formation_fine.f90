@@ -261,16 +261,14 @@ subroutine sink_formation_fine(ilevel)
            end if
            if(lamj>=x_jeans)cycle
 
-           ! 3b. virial test, the 'virial criterion simple model' of pm/star_formation.f90
-           ! (sf_model=3): alpha = (|grad v|^2 - c_s^2 lap(rho)/rho)/(4 pi G rho) < 1 and
-           ! lap(rho) < 0, with lap(rho) and |grad v|^2 = sig2/dx^2 built exactly as there
-           ! (face densities (d_nbor+d)/2, face spacing dx/2).
+           ! 3b. virial test: alpha = (|grad v|^2 - c_s^2 lap(rho)/rho)/(4 pi G rho) < 1 and
+           ! lap(rho) < 0, using the standard centered second-difference Laplacian.
            if(sink_virial_check)then
               lapld=0d0
               do idim=1,3
-                 lapld=lapld+(uold(nbr(1,2*idim-1),1)+d)/2d0-2d0*d+(uold(nbr(1,2*idim),1)+d)/2d0
+                 lapld=lapld+uold(nbr(1,2*idim-1),1)-2d0*d+uold(nbr(1,2*idim),1)
               end do
-              lapld=lapld/(dx_loc/2d0)**2
+              lapld=lapld/dx_loc**2
               alpha_vir=(sig2/dx_loc**2-cs2*lapld/d)/(4d0*pi*factG*d)
               if(alpha_vir>=1d0.or.lapld>=0d0)cycle
            else
@@ -1078,7 +1076,6 @@ subroutine sync_force_newborn(ilevel,ifirst)
      if(.not.direct_force_sink(isink))fsink_partial(isink,1:ndim,ilevel)=fsink_all(isink,1:ndim)
   end do
 end subroutine sync_force_newborn
-#endif
 !################################################################
 !################################################################
 subroutine sym3_eigenvalues(a,eig)
@@ -1280,3 +1277,4 @@ contains
     c(3)=a(1)*b(2)-a(2)*b(1)
   end function cross3
 end subroutine absorb_young_sinks
+#endif

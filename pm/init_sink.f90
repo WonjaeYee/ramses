@@ -23,11 +23,12 @@ subroutine init_sink
   character(LEN=80)::fileloc
   character(LEN=5)::nchar,ncharcpu
 
-  integer::sid,slevel
+  integer::sid,slevel,nindsink_file,ipos,ios_nind
   real(dp)::sm1,sx1,sx2,sx3,sv1,sv2,sv3,sl1,sl2,sl3
   real(dp)::stform,sacc_rate,sacc_mass,srho_gas,sc2_gas,seps_sink,svg1,svg2,svg3,sm2,dmf
   character::co
   character(LEN=200)::comment_line
+  character(LEN=5000)::line_buf
 #ifdef INDIVIDUAL_SINK_STARS
   real(dp)::sm1a,stms
   real(dp)::smet1,smet2,smet3,smet4,smet5,smet6,smet7,smet8,smet9,smet10
@@ -182,15 +183,27 @@ subroutine init_sink
 #endif
 
   nsink=0
+  nindsink_file=0
   open(10,file=fileloc,form='formatted')
   eof=.false.
   ! scrolling over the comment lines
   read(10,'(A200)')comment_line
   read(10,'(A200)')comment_line
   do
+     read(10,'(A)',end=104) line_buf
+     ipos = verify(line_buf, ' ')
+     if (ipos == 0) cycle
+     if (line_buf(ipos:ipos) == '#') then
+        ipos = index(line_buf, 'nindsink=')
+        if (ipos > 0) then
+           read(line_buf(ipos+9:), *, iostat=ios_nind) nindsink_file
+           if (ios_nind /= 0) nindsink_file = 0
+        end if
+        cycle
+     end if
 #ifdef INDIVIDUAL_SINK_STARS
      ! TODO(code): this is currently hardcoded for 10 metal species, need to generalize
-     read(10,'(I10,21(A1,ES20.10E3),A1,I10,A1,ES20.10E3,A1,I10,A1,ES20.10E3,10(A1,ES20.10E3))',end=104)sid,co, sm1,co,&
+     read(line_buf,'(I10,21(A1,ES20.10E3),A1,I10,A1,ES20.10E3,A1,I10,A1,ES20.10E3,10(A1,ES20.10E3))')sid,co, sm1,co,&
                         sx1,co,sx2,co,sx3,co, &
                         sv1,co,sv2,co,sv3,co, &
                         sl1,co,sl2,co,sl3,co, &
@@ -205,7 +218,7 @@ subroutine init_sink
                         smet7,co,smet8,co,smet9,co, &
                         smet10
 #else
-     read(10,'(I10,21(A1,ES21.10),A1,I10)',end=104)sid,co, sm1,co,&
+     read(line_buf,'(I10,21(A1,ES21.10),A1,I10)')sid,co, sm1,co,&
                         sx1,co,sx2,co,sx3,co, &
                         sv1,co,sv2,co,sv3,co, &
                         sl1,co,sl2,co,sl3,co, &
@@ -234,6 +247,7 @@ subroutine init_sink
      lsink(nsink,2)=sl2
      lsink(nsink,3)=sl3
      tsink(nsink)=stform
+     if(.not.cosmo) t_birth(nsink)=stform
      dMBHoverdt(nsink)=sacc_rate
      delta_mass(nsink)=sacc_mass
      rho_gas(nsink)=srho_gas
@@ -267,7 +281,9 @@ subroutine init_sink
 104  continue
   sinkint_level=slevel
   if(nsink>0)then
-     nindsink=idsink(nsink)
+     nindsink=max(nindsink_file, maxval(idsink(1:nsink)))
+  else
+     nindsink=nindsink_file
   end if
   close(10)
 
