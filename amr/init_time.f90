@@ -18,6 +18,7 @@ subroutine init_time
   use rtz_coolrates_module, only: initialize_high_temperature_metal_cooling, initialize_fine_structure_tables
   use metal_yields_module, only: initialize_SN_yields
   use molecules_module, only: initialize_SCO_table
+  use rtz_co_cooling, only: init_co_cooling
 #else
   use rt_cooling_module
 #endif
@@ -356,6 +357,9 @@ subroutine init_time
 
   ! Initialize tables for CO self-shielding
   call initialize_SCO_table()
+
+  ! CO line cooling table (rtz_co_cooling_model = 'nlte_table')
+  call init_co_cooling()
 
   ! Single-cell cooling test: replay a crash dump and stop before full sim init
   if (rtz_single_cell_test) then

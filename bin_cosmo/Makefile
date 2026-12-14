@@ -240,7 +240,7 @@ ifeq ($(RTZ),1)
              collisional_ionization_module.o recombination_module.o \
              cosmic_ray_ionization_module.o photoionization_UVB_module.o \
              dust_recombination_module.o molecules_module.o charge_exchange_module.o \
-             rtz_coolrates_module.o rtz_cooling_module.o
+             rtz_co_cooling.o rtz_coolrates_module.o rtz_cooling_module.o
 endif
 ifeq ($(USE_TURB),1)
    MODOBJ += turb_parameters.o turb_commons.o

@@ -13,6 +13,7 @@ recursive subroutine amr_step(ilevel,icount)
   use rt_cooling_module, only: update_UVrates
 #else
   use photoionization_UVB_module, only: update_UVB
+  use rtz_co_cooling, only: co_update_redshift
 #endif
 #endif
   use sink_feedback_parameters, only: sn_feedback_sink
@@ -508,6 +509,7 @@ recursive subroutine amr_step(ilevel,icount)
      if(cosmo) call update_coolrates_tables(dble(aexp))
 #else
      if(cosmo) call update_UVB(1d0/dble(aexp)-1d0)   ! HM12 UVB at the current redshift
+     if(cosmo) call co_update_redshift(dble(aexp))    ! the CO cooling table's slice ('nlte_table'; collective)
 #endif
                                call timer('radiative transfer','start')
      if(ilevel==levelmin) call output_rt_stats
