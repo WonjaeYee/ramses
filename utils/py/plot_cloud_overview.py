@@ -239,10 +239,10 @@ def process_chunk(args):
 
                         # Deposit onto 2D maps (covers multiple pixels if cell > pixel)
                         pix_dx = boxlen / npix
-                        x0 = np.clip(((xc - 0.5 * dx_code) / pix_dx).astype(np.int32), 0, npix - 1)
-                        x1 = np.clip(((xc + 0.5 * dx_code) / pix_dx).astype(np.int32), 0, npix - 1)
-                        y0 = np.clip(((yc - 0.5 * dx_code) / pix_dx).astype(np.int32), 0, npix - 1)
-                        y1 = np.clip(((yc + 0.5 * dx_code) / pix_dx).astype(np.int32), 0, npix - 1)
+                        x0 = np.clip(np.floor((xc - 0.5 * dx_code) / pix_dx + 1e-9).astype(np.int32), 0, npix - 1)
+                        x1 = np.clip(np.ceil((xc + 0.5 * dx_code) / pix_dx - 1e-9).astype(np.int32), 1, npix)
+                        y0 = np.clip(np.floor((yc - 0.5 * dx_code) / pix_dx + 1e-9).astype(np.int32), 0, npix - 1)
+                        y1 = np.clip(np.ceil((yc + 0.5 * dx_code) / pix_dx - 1e-9).astype(np.int32), 1, npix)
 
                         # Fast path when cell <= pixel (levels >= log2(npix))
                         if dx_code <= pix_dx * 1.001:
@@ -263,8 +263,8 @@ def process_chunk(args):
                             col_c = r_l * dx_code * col_factor
                             in_sl = np.abs(zc - z_mid) <= 0.5 * dx_code
                             for m in range(len(r_l)):
-                                ys = slice(y0[m], y1[m] + 1)
-                                xs = slice(x0[m], x1[m] + 1)
+                                ys = slice(y0[m], y1[m])
+                                xs = slice(x0[m], x1[m])
                                 col_map[ys, xs] += col_c[m]
                                 tnum_map[ys, xs] += col_c[m] * t_mu[m]
                                 tden_map[ys, xs] += col_c[m]

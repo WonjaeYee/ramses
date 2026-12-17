@@ -86,7 +86,7 @@ rtz_max_cool_timestep=1.d20
 !----------- Global CALIMA parameters -----------!
 dust_log=.false.
 dust_eq_test=.true.
-dust_solver_type=2
+dust_solver_type=4
 
 !----------- Dust evolution switches -----------!
 dust_coagulation=.true.

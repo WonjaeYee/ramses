@@ -72,6 +72,17 @@ subroutine sink_formation_fine(ilevel)
   real(dp),dimension(1:3)::eig,eigt
   real(dp),dimension(1:3,1:3)::tidal
   real(dp)::r2s,gm
+  integer,dimension(1:nvector,1:threetondim)::nbr27
+  integer::i1,j1,k1,kk,jj,cc
+  real(dp)::tff_c,vrel2,mtot,egrav,eth,ekin,emag_cv,ecell,rij2
+  real(dp),dimension(1:3)::vcm
+  real(dp),dimension(1:27)::mk
+  real(dp),dimension(1:3,1:27)::vk,xk
+  integer,dimension(1:nvector,1:threetondim)::nbr27b
+  integer::i2,j2,k2,ii,jj2,kk2,nshell
+  real(dp)::phi0
+  real(dp),dimension(-2:2,-2:2,-2:2)::phi5
+  logical,dimension(-2:2,-2:2,-2:2)::got5
   integer,parameter::ndiag=11
   integer::nrec0
   real(dp)::scale,dx,dx_loc,vol_loc,dx_min,r_acc,r_excl2,factG,d_thr,r_abs_c,r_excl2_c
@@ -275,6 +286,107 @@ subroutine sink_formation_fine(ilevel)
               alpha_vir=0d0
            end if
 
+           ! 3e. Gong & Ostriker (2013)-type checks on the 3^3 cube around the cell (cells from
+           ! get3cubefather; a missing neighbour is its father cell, treated as a cell of this level).
+           ! sink_cv_stencil: density maximum and potential minimum over the 26 neighbours and
+           ! dv_i/dx_i < 0 along each Cartesian axis.
+           ! sink_cv_energy: |E_grav| > 2 E_th and E_grav + E_th + E_kin + E_mag < 0, with
+           !   E_th  = (3/2) sum P V            (P from the same internal energy as cs2)
+           !   E_kin = (1/2) sum m |v - v_cm|^2 (v_cm of the cube)
+           !   E_grav= -G sum_{i<j} m_i m_j / r_ij - 0.9411 G sum_i m_i^2 / dx (uniform-cube self-energy)
+           ! The gas self-gravity of the cube only; existing sinks are not included.
+           if(sink_cv_stencil.or.sink_cv_energy)then
+              cellvec(1)=icell
+              call get3cubefather(cellvec,nbr27,1,ilevel)
+           end if
+           if(sink_cv_stencil)then
+              blocked=.false.
+              do kk=1,27
+                 if(kk==14)cycle
+                 if(uold(nbr27(1,kk),1)>d)blocked=.true.
+                 if(poisson)then
+                    if(phi(nbr27(1,kk))<phi(icell))blocked=.true.
+                 end if
+              end do
+              if(gradv(1,1)>=0d0.or.gradv(2,2)>=0d0.or.gradv(3,3)>=0d0)blocked=.true.
+              if(blocked)cycle
+           end if
+           if(sink_cv_energy)then
+              mtot=0d0; vcm=0d0; eth=0d0; emag_cv=0d0
+              do k1=0,2
+                 do j1=0,2
+                    do i1=0,2
+                       kk=1+i1+3*j1+9*k1
+                       cc=nbr27(1,kk)
+                       mk(kk)=uold(cc,1)*vol_loc
+                       vk(1:3,kk)=uold(cc,2:4)/uold(cc,1)
+                       xk(1,kk)=dble(i1-1)*dx_loc; xk(2,kk)=dble(j1-1)*dx_loc; xk(3,kk)=dble(k1-1)*dx_loc
+                       mtot=mtot+mk(kk)
+                       vcm=vcm+mk(kk)*vk(1:3,kk)
+                       ecell=uold(cc,neul)-0.5d0*uold(cc,1)*sum(vk(1:3,kk)**2)
+#ifdef SOLVERmhd
+                       emag=(uold(cc,6)+uold(cc,nvar+1))**2+(uold(cc,7)+uold(cc,nvar+2))**2 &
+                            & +(uold(cc,8)+uold(cc,nvar+3))**2
+                       ecell=ecell-emag/8d0
+                       emag_cv=emag_cv+emag/8d0*vol_loc
+#endif
+#if NENER>0
+                       do irad=0,nener-1
+                          ecell=ecell-uold(cc,inener+irad)
+                       end do
+#endif
+                       eth=eth+1.5d0*max(ecell*(gamma-1d0),uold(cc,1)*smallc**2)*vol_loc
+                    end do
+                 end do
+              end do
+              vcm=vcm/mtot
+              ekin=0d0; egrav=0d0
+              do kk=1,27
+                 ekin=ekin+0.5d0*mk(kk)*sum((vk(1:3,kk)-vcm)**2)
+              end do
+              if(sink_cv_phigrav.and.poisson)then
+                 ! Gong & Ostriker (2013): E_grav = sum m (phi - phi0), phi from the Poisson
+                 ! solver (all gas and cloud-deposited sinks), phi0 = mean phi over the 98 cells
+                 ! of the 5^3 cube outside the 3^3 cube (from get3cubefather of each shell cell)
+                 got5=.false.
+                 do k1=0,2
+                    do j1=0,2
+                       do i1=0,2
+                          kk=1+i1+3*j1+9*k1
+                          if(kk==14)cycle
+                          cellvec(1)=nbr27(1,kk)
+                          call get3cubefather(cellvec,nbr27b,1,ilevel)
+                          do k2=0,2
+                             do j2=0,2
+                                do i2=0,2
+                                   ii=i1+i2-2; jj2=j1+j2-2; kk2=k1+k2-2
+                                   if(max(abs(ii),abs(jj2),abs(kk2))<2)cycle
+                                   phi5(ii,jj2,kk2)=phi(nbr27b(1,1+i2+3*j2+9*k2))
+                                   got5(ii,jj2,kk2)=.true.
+                                end do
+                             end do
+                          end do
+                       end do
+                    end do
+                 end do
+                 nshell=count(got5)
+                 phi0=sum(phi5,mask=got5)/dble(max(nshell,1))
+                 do kk=1,27
+                    egrav=egrav+mk(kk)*(phi(nbr27(1,kk))-phi0)
+                 end do
+              else
+                 do kk=1,27
+                    egrav=egrav-0.9411d0*factG*mk(kk)**2/dx_loc
+                    do jj=kk+1,27
+                       rij2=sum((xk(1:3,kk)-xk(1:3,jj))**2)
+                       egrav=egrav-factG*mk(kk)*mk(jj)/sqrt(rij2)
+                    end do
+                 end do
+              end if
+              if(abs(egrav)<=2d0*eth)cycle
+              if(egrav+eth+ekin+emag_cv>=0d0)cycle
+           end if
+
            ! 3c. converging along all three principal axes
            strain=0.5d0*(gradv+transpose(gradv))
            call sym3_eigenvalues(strain,eig)
@@ -326,11 +438,36 @@ subroutine sink_formation_fine(ilevel)
               if(abs(evolution_flag(isink))/=1)cycle
 #endif
               if(sum(rel**2)<r_excl2_c)then
-                 blocked=.true.
-                 exit
+                 ! sink_excl_lamj>0: beyond sink_excl_rinner*r_acc the exclusion holds only while the
+                 ! cell is Jeans-resolved; once its thermal Jeans length is below sink_excl_lamj cells
+                 ! it may form anyway. Inside sink_excl_rinner*r_acc formation stays blocked (gas
+                 ! there is the sink's to accrete; lifting it makes a newborn every step that is
+                 ! absorbed at once, measured: 748 births, 682 absorbed, in the scaled BB test)
+                 if(sink_excl_lamj<=0d0 .or. sqrt(pi*cs2/(factG*d))>=sink_excl_lamj*dx_loc &
+                      & .or. sum(rel**2)<(sink_excl_rinner*r_acc)**2)then
+                    blocked=.true.
+                    exit
+                 end if
               end if
            end do
            if(blocked)cycle
+
+           ! 4b. (sink_tff_check) STARFORGE criterion vi (Grudic et al. 2021, eqs. 6-7): the
+           ! cell's free-fall time sqrt(3 pi/(32 G d)) is shorter than the approach time
+           ! r/|v_rel| and the two-body time sqrt(r^3/G(m_sink+m_cell)) for every sink
+           if(sink_tff_check)then
+              tff_c=sqrt(3d0*pi/(32d0*factG*d))
+              do isink=1,nsink
+                 if(msink(isink)<=0d0)cycle
+                 call min_image(xpos(1:3)-xsink(isink,1:3),rel,period)
+                 r2s=sum(rel**2)
+                 vrel2=sum((uold(icell,2:4)/d-vsink(isink,1:3))**2)
+                 if(tff_c**2*vrel2>=r2s)blocked=.true.
+                 if(tff_c**2*factG*(msink(isink)+d*vol_loc)>=r2s*sqrt(r2s))blocked=.true.
+                 if(blocked)exit
+              end do
+              if(blocked)cycle
+           end if
 
            ! Store the candidate
            if(ncand==size(cand,2))then
@@ -1240,6 +1377,9 @@ subroutine absorb_young_sinks
      lcom(1:3)=msink(isink)*msink(jsink)/mcom*cross3(r_rel,vsink(jsink,1:3)-vsink(isink,1:3))
      if(myid==1)write(*,'("   absorbed: dx_com/dx_min=",F7.3)')msink(jsink)*sqrt(sum(r_rel**2))/mcom/dx_min
      msink(isink)=mcom
+#ifdef INDIVIDUAL_SINK_STARS
+     sink_metallicity(isink,:)=sink_metallicity(isink,:)+sink_metallicity(jsink,:)
+#endif
      msmbh(isink)=msmbh(isink)+msmbh(jsink)
      dmfsink(isink)=dmfsink(isink)+dmfsink(jsink)
      delta_mass(isink)=delta_mass(isink)+delta_mass(jsink)
@@ -1260,6 +1400,7 @@ subroutine absorb_young_sinks
 #ifdef INDIVIDUAL_SINK_STARS
      ! no stellar feedback from the emptied slot until it is removed
      evolution_flag(jsink)=1
+     sink_metallicity(jsink,:)=0d0
 #endif
      if(stellar)then
         do istellar=1,nstellar

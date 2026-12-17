@@ -111,6 +111,7 @@ module dustbin_types
         real(dp),dimension(:,:),allocatable :: csr_pah ! PAH radiation pressure cross section
         real(dp),dimension(:),allocatable :: dustAbs ! Dust absorption rate [1/s]
         real(dp),dimension(:),allocatable :: pahAbs ! PAH absorption rate [1/s]
+        real(dp),dimension(:,:),allocatable :: pahAbs_bin ! Per-bin PAH absorption rate [1/s]
         real(dp),dimension(:,:),allocatable :: Coulomb_factor ! Coulomb enhancement factor
         real(dp),dimension(:),allocatable :: rat_torque ! Radiative torque on dust grains
         real(dp),dimension(:),allocatable :: IR_damp_factor ! Infrared damping factor for grain rotation
@@ -720,6 +721,10 @@ contains
         allocate(this%pahAbs(1:this%nGroups))
         this%pahAbs = 0d0
 
+        if (allocated(this%pahAbs_bin)) deallocate(this%pahAbs_bin)
+        allocate(this%pahAbs_bin(1:this%npah,1:this%nGroups))
+        this%pahAbs_bin = 0d0
+
         if (allocated(this%Coulomb_factor)) deallocate(this%Coulomb_factor)
         allocate(this%Coulomb_factor(1:this%ndust,-1:this%nion_charges))
         this%Coulomb_factor = 1d0
@@ -786,6 +791,7 @@ contains
         if (allocated(this%csr_pah)) this%csr_pah = 0d0
         if (allocated(this%dustAbs)) this%dustAbs = 0d0
         if (allocated(this%pahAbs)) this%pahAbs = 0d0
+        if (allocated(this%pahAbs_bin)) this%pahAbs_bin = 0d0
         if (allocated(this%Coulomb_factor)) this%Coulomb_factor = 1d0
         if (allocated(this%local_rad_ani)) this%local_rad_ani = 0d0
         if (allocated(this%local_solid_angle)) this%local_solid_angle = 0d0

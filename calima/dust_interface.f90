@@ -13,7 +13,7 @@ module dust_interface
     public :: compute_dust_rad_rates,compute_dust_precool,&
             compute_dust_coolrates,compute_local_anisotropy_factor,&
             compute_dust_update,rtgroups_reset_warm,store_pah_ion_fraction,&
-            rtgroups_derivative_calls,reset_cell_warm_starts
+            rtgroups_derivative_calls,reset_cell_warm_starts,invalidate_dust_caches
 
     ! Cache to avoid automatic array allocations in compute_dust_update
     real(dp), allocatable, save, target :: y_gas_cache(:,:), y_gas_out_cache(:,:)
@@ -88,6 +88,14 @@ contains
         real(dp), intent(in) :: x
         finite_dp = (x == x) .and. (abs(x) <= huge(x))
     end function finite_dp
+
+    subroutine invalidate_dust_caches()
+        ! Invalidate T_dust and WDB06rt Jacobian derivative linearizations (e.g. on ROS2 step retry
+        ! so rejected Stage-2 states are never served as y0 derivatives).
+        implicit none
+        td_valid = .false.
+        if (allocated(rtg_last)) rtg_last(:)%valid = .false.
+    end subroutine invalidate_dust_caches
 
     subroutine store_pah_ion_fraction(dinfo, icell)
         ! Keep the ion fraction of each PAH bin of cell icell of the cooling vector (pah_fion_vec), from the
@@ -255,7 +263,8 @@ contains
             do ii = 1, dinfo%nGroups
                 ra = 0d0; rs = 0d0; rr = 0d0
                 do i = 1, npah
-                    ra = ra + ((1d0-fi(i))*dinfo%csa_pah((i-1)*2+1,ii) + fi(i)*dinfo%csa_pah((i-1)*2+2,ii)) * npd(i)
+                    dinfo%pahAbs_bin(i,ii) = ((1d0-fi(i))*dinfo%csa_pah((i-1)*2+1,ii) + fi(i)*dinfo%csa_pah((i-1)*2+2,ii)) * npd(i)
+                    ra = ra + dinfo%pahAbs_bin(i,ii)
                     rs = rs + ((1d0-fi(i))*dinfo%css_pah((i-1)*2+1,ii) + fi(i)*dinfo%css_pah((i-1)*2+2,ii)) * npd(i)
                     rr = rr + ((1d0-fi(i))*dinfo%csr_pah((i-1)*2+1,ii) + fi(i)*dinfo%csr_pah((i-1)*2+2,ii)) * npd(i)
                 end do
@@ -542,6 +551,35 @@ contains
                 dinfo%Prad_pah(ii) = dinfo%Prad_pah(ii) * dinfo%n_pah(ii)
                 dinfo%Prec_pah(ii) = dinfo%Prec_pah(ii) * dinfo%n_pah(ii)
             end do
+
+            ! 9. Energy closure for RT absorption in ISRF-averaged (or no-PEH) PAH mode:
+            !    compute_dust_rad_rates depletes every RT group at rate pahAbs_bin(ii,g)
+            !    (evaluated with G0 = advected_G0 + UV_bg charge states), while Pinj_pah
+            !    in ISRF mode uses G0_total (with trans_dust). Re-emit the exact absorbed
+            !    RT power minus photoelectric injection into IR, matching compute_pah_peh_equilibrium.
+            if (present(Np) .and. ((pah_pe_heating .and. pah_pe_heating_isrf) .or. (.not. pah_pe_heating))) then
+                do ii = 1, dinfo%npah
+                    dinfo%Pabs_pah(ii,1:dinfo%nGroups) = dinfo%pahAbs_bin(ii,1:dinfo%nGroups) * dinfo%Erad(1:dinfo%nGroups)
+                    ! Only the RT-driven share of Pinj_pah is bounded by RT absorption Pabs_RT;
+                    ! preserve the external UV_background_G0 share (not present in Np/Erad).
+                    if (dinfo%G0_background <= 0d0) then
+                        dinfo%Pinj_pah(ii) = min(dinfo%Pinj_pah(ii), sum(dinfo%Pabs_pah(ii,1:dinfo%nGroups)))
+                        dinfo%Prad_pah(ii) = max(sum(dinfo%Pabs_pah(ii,1:dinfo%nGroups)) - dinfo%Pinj_pah(ii), 0d0)
+                    else
+                        if (G0_total > dinfo%G0_background) then
+                            ! Split Pinj_pah into background and RT shares
+                            dinfo%Prad_pah(ii) = max(sum(dinfo%Pabs_pah(ii,1:dinfo%nGroups)) &
+                                - min(dinfo%Pinj_pah(ii) * (1d0 - dinfo%G0_background / G0_total), &
+                                      sum(dinfo%Pabs_pah(ii,1:dinfo%nGroups))), 0d0)
+                            dinfo%Pinj_pah(ii) = dinfo%Pinj_pah(ii) * (dinfo%G0_background / G0_total) &
+                                + min(dinfo%Pinj_pah(ii) * (1d0 - dinfo%G0_background / G0_total), &
+                                      sum(dinfo%Pabs_pah(ii,1:dinfo%nGroups)))
+                        else
+                            dinfo%Prad_pah(ii) = sum(dinfo%Pabs_pah(ii,1:dinfo%nGroups))
+                        end if
+                    end if
+                end do
+            end if
         end if
     contains
 
@@ -611,16 +649,30 @@ contains
         logical :: no_local, predict, ok, lg_dg
         real(dp) :: lg_D(ISRF_ND), lg_zg
         real(dp) :: dgau(-1:3)                  ! the Gaussian Coulomb factors of impactor charges -1 .. 3 (ISRF_DCHARGE)
-        integer :: jd
+        integer :: jd, iel
 
         co%has_pe = .true.
         co%has_alpha = .true.
         ! Local-field charge balance on the RT photon groups (WDB06 yields),
         ! which also gives the PE heating, recombination cooling and the
-        ! grain-assisted ion recombination (rr%alpha; dust_ion_recombination: dinfo%rec_ion_rate, for the RTZ chemistry)
+        ! grain-assisted ion recombination (rr%alpha; dust_ion_recombination: dinfo%rec_ion_rate, for the RTZ chemistry).
+        ! All Z_k = +1 ions share the same DS87 Coulomb factor J(Z, 1, tau_ion(1)) and differ only
+        ! by thermal speed v_th ~ m_k^(-1/2), so metal ions collapse identically into effective
+        ! H+ (Z=+1) and He++ (Z=+2) densities while keeping the 3-slot pyCALIMA interface unchanged.
         n_Hp = nElement(1)*xelem_ions(1,2)
         n_Hep = nElement(2)*xelem_ions(2,2)
         n_Hepp = nElement(2)*xelem_ions(2,3)
+        do iel = 3, min(size(nElement), size(xelem_ions, 1))
+            if (nElement(iel) <= 0d0 .or. dinfo%el_atomic_mass_g(iel) <= 0d0) cycle
+            if (size(xelem_ions, 2) >= 2 .and. xelem_ions(iel,2) > 0d0) then
+                n_Hp = n_Hp + nElement(iel)*xelem_ions(iel,2) * &
+                       sqrt(dinfo%el_atomic_mass_g(1) / dinfo%el_atomic_mass_g(iel))
+            end if
+            if (size(xelem_ions, 2) >= 3 .and. xelem_ions(iel,3) > 0d0) then
+                n_Hepp = n_Hepp + nElement(iel)*xelem_ions(iel,3) * &
+                         sqrt(dinfo%el_atomic_mass_g(2) / dinfo%el_atomic_mass_g(iel))
+            end if
+        end do
         no_local = all(Np .le. dinfo%smallNp)
         if (.not. allocated(rtg_warm)) call rtg_allocate()
         ic = dinfo%icell

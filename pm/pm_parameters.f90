@@ -92,6 +92,18 @@ module pm_parameters
                                             ! threshold density (sound speed of the birth cell); else sink_absorb_racc
   real(dp)::sink_absorb_racc=4.0d0          ! absorption radius in accretion radii (ir_cloud*dx_min)
   logical::sink_tidal=.false.               ! 'cell': also require a compressive tidal tensor (3 negative eigenvalues)
+  logical::sink_tff_check=.false.           ! 'cell': STARFORGE criterion vi (Grudic et al. 2021): the cell's free-fall
+                                            ! time is shorter than r/|v_rel| and sqrt(r^3/G(m_sink+m_cell)) of every sink
+  logical::sink_cv_stencil=.false.          ! 'cell': on the 3^3 cube around the cell, density max and potential min over
+                                            ! the 26 neighbours, and dv_i/dx_i<0 along each axis
+  logical::sink_cv_energy=.false.           ! 'cell': Gong & Ostriker (2013)-type energies of the 3^3 cube around the cell:
+                                            ! |E_grav|>2E_th and E_grav+E_th+E_kin+E_mag<0 (E_kin relative to the cube's v_cm)
+  logical::sink_cv_phigrav=.false.          ! 'cell', with sink_cv_energy: E_grav = sum m (phi - phi0) with phi from the
+                                            ! Poisson solver and phi0 its mean over the surrounding 5^3 shell (Gong &
+                                            ! Ostriker 2013), instead of the cube's own pairwise self-gravity
+  real(dp)::sink_excl_lamj=0.0d0            ! 'cell': >0: the exclusion radius does not apply to a cell whose thermal
+                                            ! Jeans length is below this many cells (unresolved gas may always form)
+  real(dp)::sink_excl_rinner=4.0d0          ! 'cell': inside this many r_acc of a sink sink_excl_lamj never lifts the exclusion
   logical::sink_conv3d=.false.              ! 'cell': also require converging flow along all three principal
                                             ! axes (symmetric velocity-gradient tensor negative definite)
   real(dp)::sink_seed_frac=1d-10            ! 'cell': newborn mass as a fraction of the host cell's gas mass

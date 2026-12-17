@@ -108,7 +108,11 @@ module dust_surface_chemistry
 
         real(dp) :: a1,a2
 
-        a1 = 1D0 / (1D0 + (mu(dust_index)*F) / (2D0*beta_h2(Tgas,Td,dust_index)) + beta_hp_over_alphapc(Tgas,Td,dust_index))
+        if (H2_cold_grain_blocking) then
+            a1 = 1D0 / (1D0 + (mu(dust_index)*F) / (2D0*beta_h2(Tgas,Td,dust_index)) + beta_hp_over_alphapc(Tgas,Td,dust_index))
+        else
+            a1 = 1D0 / (1D0 + beta_hp_over_alphapc(Tgas,Td,dust_index))
+        end if
         a2 = high_temp_correction(Tgas,Td,F,dust_index)
         recombination_efficiency = a1 * a2
     end function recombination_efficiency

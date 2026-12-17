@@ -3410,7 +3410,7 @@ subroutine read_sink_params()
        epsilon_kin,AGN_fbk_mode_switch_threshold,kin_mass_loading,bondi_use_vrel,smbh,agn,max_mass_nsc,&
        agn_acc_method,agn_inj_method,sink_descent,gamma_grad_descent,fudge_graddescent, &
        sink_constant_phys_radius,&
-       sink_formation,sf_jeans_turb,sink_excl_racc,sink_seed_frac,resolve_jeans_by,sink_virial_check,sink_conv3d,sink_phimin,sink_tidal,sink_absorb,sink_absorb_tff,sink_absorb_racc,sink_absorb_rjeans,&
+       sink_formation,sf_jeans_turb,sink_excl_racc,sink_excl_lamj,sink_excl_rinner,sink_seed_frac,resolve_jeans_by,sink_virial_check,sink_conv3d,sink_phimin,sink_tidal,sink_tff_check,sink_cv_stencil,sink_cv_energy,sink_cv_phigrav,sink_absorb,sink_absorb_tff,sink_absorb_racc,sink_absorb_rjeans,&
 #ifdef INDIVIDUAL_SINK_STARS
        p3_mchar,z_crit_pop3,uniform_rand_seed, &
 #endif
@@ -3496,10 +3496,15 @@ subroutine read_sink_params()
         write(*,*)'Sink formation: per cell at nlevelmax_sink, every fine step (sink_formation=''cell'')'
         write(*,*)'  d_sink set below; resolve_jeans_by =',resolve_jeans_by,' sf_jeans_turb =',sf_jeans_turb
         write(*,*)'  exclusion radius [r_acc] =',sink_excl_racc,' seed fraction =',sink_seed_frac
+        write(*,*)'  exclusion lifted below lambda_J [dx] =',sink_excl_lamj,' beyond [r_acc] =',sink_excl_rinner
         write(*,*)'  virial check (sf_model=3 of star_formation) =',sink_virial_check
         write(*,*)'  converging along all three principal axes   =',sink_conv3d
         write(*,*)'  local minimum of the potential               =',sink_phimin
         write(*,*)'  compressive tidal tensor                     =',sink_tidal
+        write(*,*)'  free-fall vs approach/orbital time of sinks  =',sink_tff_check
+        write(*,*)'  3^3 cube: density max, phi min, per-axis conv=',sink_cv_stencil
+        write(*,*)'  3^3 cube: Jeans-unstable and bound          =',sink_cv_energy
+        write(*,*)'  3^3 cube: E_grav from phi - phi0(5^3 shell) =',sink_cv_phigrav
         write(*,*)'  absorb young sinks =',sink_absorb,' age < [t_ff(d_sink)]',sink_absorb_tff, &
              & ' radius [r_acc]',sink_absorb_racc,' radius [lambda_J(d_sink)]',sink_absorb_rjeans
      end if

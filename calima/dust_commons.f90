@@ -51,6 +51,7 @@ module dust_commons
     logical ::ratd_only_rtadv=.false.            ! Only allow for RATD if the rt_advect=.true.
     logical ::poppe_ice_enhancement=.false.      ! Whether to use the empirical enhancement in coagulation threshold due to ice mantel
     logical ::H2ondust=.false.                   ! Activate H2 formation on dust
+    logical ::H2_cold_grain_blocking=.false.     ! Include CT02 mu*F/(2*beta_H2) cold-grain site-blocking term (false = CS09/KROME)
     logical ::dust_turbulent_model=.false.       ! Activate the subgrid model of turbulent shattering and coagulation
     logical ::pah_accretion=.false.              ! Activate the simple growth of PAH mass by accretion of gas phase C atoms
     logical ::pah_acc_spu=.false.                ! Activate the destruction of PAHs by accretion of C+

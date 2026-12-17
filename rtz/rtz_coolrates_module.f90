@@ -21,7 +21,10 @@ module rtz_coolrates_module
   real(dp):: KB = 1.380649d-16 ! erg/K
   real(dp):: C_CGS = 2.9979246d10 ! cm/s
   real(dp):: H_PLANCK = 6.626196d-27 ! erg * s
-  real(dp):: EV_2_ERG = 1.602d-12 
+  real(dp):: EV_2_ERG = 1.602d-12
+  real(dp), parameter:: G_GRAV_CGS = 6.67430d-8       ! cm^3 g^-1 s^-2
+  real(dp), parameter:: MH_CGS = 1.6735575d-24        ! g
+  real(dp), parameter:: PI_CGS = 3.1415926535897932d0
 
   ! Initialize the relevant arrays
   integer, parameter:: N_HIGH_T_COOLING_TEMP = 121
@@ -1064,11 +1067,37 @@ FUNCTION fine_structure_ion(i, j, T, n_ion, nH, nHp, ne, nH2, nHe, nHep, nHepp, 
     end select
 END FUNCTION fine_structure_ion
 
+FUNCTION lvg_escape_prob(tau) result(beta)
+    ! Smooth LVG / Sobolev escape probability beta(tau) = (1 - exp(-tau)) / tau.
+    implicit none
+    real(dp), intent(in):: tau
+    real(dp):: beta
+    if (tau .le. 0.d0) then
+       beta = 1.d0
+    else if (tau .lt. 1.d-4) then
+       beta = 1.d0 - 0.5d0*tau + (tau*tau)/6.d0
+    else if (tau .gt. 50.d0) then
+       beta = 1.d0 / tau
+    else
+       beta = (1.d0 - exp(-tau)) / tau
+    end if
+END FUNCTION lvg_escape_prob
+
+FUNCTION fs_dvdr(dvdr_strain, T, mass_amu, L_cap) result(dvdr)
+    ! Effective 1D velocity gradient [s^-1] combining resolved symmetric strain and
+    ! static thermal-width floor v_th / L_cap for a species of mass mass_amu.
+    implicit none
+    real(dp), intent(in):: dvdr_strain, T, mass_amu, L_cap
+    real(dp):: dvdr, v_th
+    v_th = sqrt(2.d0 * KB * max(T, 1.d0) / (mass_amu * MH_CGS))
+    dvdr = sqrt(dvdr_strain*dvdr_strain + (v_th / max(L_cap, 1.d-30))**2)
+END FUNCTION fs_dvdr
+
 FUNCTION three_level(g_0, g_1, g_2, lam_10, lam_20, lam_21, &
                      A_10, A_20, A_21, z, T, n_ion, ne, nH, &
                      nHp, nHe, nHep, nHepp, nH2, &
-                     idx_0, idx_1, idx_2) result(rate)
-    ! Harley's three-level ion solver
+                     idx_0, idx_1, idx_2, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
+    ! Harley's three-level ion solver (with optional LVG escape probability & diluted T_rad background)
     implicit none
     real(dp), intent(in):: g_0, g_1, g_2
     real(dp), intent(in):: lam_10, lam_20, lam_21
@@ -1076,9 +1105,10 @@ FUNCTION three_level(g_0, g_1, g_2, lam_10, lam_20, lam_21, &
     real(dp), intent(in):: z, T, n_ion
     real(dp), intent(in):: ne, nH, nHp, nHe, nHep, nHepp, nH2
     integer, intent(in):: idx_0, idx_1, idx_2
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
-    real(dp):: T_cmb, logT, tmin, tmax, delta_temp
+    real(dp):: T_cmb, T_bg, W_bg, B_ir_10, B_ir_20, B_ir_21, logT, tmin, tmax, delta_temp
     real(dp):: nu_10, nu_20, nu_21
     real(dp):: E_10, E_20, E_21
     real(dp):: B_01, B_02, B_12, B_10, B_20, B_21
@@ -1093,14 +1123,18 @@ FUNCTION three_level(g_0, g_1, g_2, lam_10, lam_20, lam_21, &
     real(dp):: q10_Hep, q20_Hep, q21_Hep
     real(dp):: q10_Hepp, q20_Hepp, q21_Hepp
     real(dp):: C_10, C_20, C_21, C_01, C_02, C_12
+    real(dp):: C_10_col, C_20_col, C_21_col, C_01_col, C_02_col, C_12_col
+    real(dp):: A10_eff, A20_eff, A21_eff
+    real(dp):: beta_10, beta_20, beta_21, tau_10, tau_20, tau_21
+    real(dp):: fac_10, fac_20, fac_21
     real(dp):: n2_n1_top, n2_n1_bot, n2_n1
     real(dp):: n1_n0_top, n1_n0_bot, n1_n0
     real(dp):: n_0, n_1, n_2
     real(dp):: cool_0, cool_1, cool_2
     real(dp):: heat_0, heat_1, heat_2
     real(dp):: lam_10_scaled, lam_20_scaled, lam_21_scaled
-
-    integer:: itemp_low, itemp_high
+    logical:: use_esc
+    integer:: itemp_low, itemp_high, iter_esc, n_esc_iter
 
     ! Initialize the result
     rate = 1d-50
@@ -1157,7 +1191,7 @@ FUNCTION three_level(g_0, g_1, g_2, lam_10, lam_20, lam_21, &
        B_21 = fs3_c(12,idx_0)
     end if
 
-    ! CMB black body spectrum
+    ! Background radiation field: CMB plus optional diluted dust/IR blackbody W_bg * B_nu(T_bg)
     if (z /= cmb3_z(idx_0)) then
        cmb3_z(idx_0) = z
        cmb3_Bnu(1,idx_0) = (2.d0 * H_PLANCK * (nu_10 * nu_10 * nu_10) / (C_CGS*C_CGS)) / (safe_exp(H_PLANCK * nu_10 / (KB * T_cmb)) - 1.d0)
@@ -1167,6 +1201,21 @@ FUNCTION three_level(g_0, g_1, g_2, lam_10, lam_20, lam_21, &
     B_nu_10 = cmb3_Bnu(1,idx_0)
     B_nu_20 = cmb3_Bnu(2,idx_0)
     B_nu_21 = cmb3_Bnu(3,idx_0)
+    if (present(T_rad_bg_in)) then
+       if (T_rad_bg_in > T_cmb) then
+          W_bg = 1.d0
+          if (present(W_rad_bg_in)) W_bg = min(max(W_rad_bg_in, 0.d0), 1.d0)
+          if (W_bg > 0.d0) then
+             T_bg = T_rad_bg_in
+             B_ir_10 = (2.d0 * H_PLANCK * (nu_10 * nu_10 * nu_10) / (C_CGS*C_CGS)) / max(safe_exp(H_PLANCK * nu_10 / (KB * T_bg)) - 1.d0, 1.d-300)
+             B_ir_20 = (2.d0 * H_PLANCK * (nu_20 * nu_20 * nu_20) / (C_CGS*C_CGS)) / max(safe_exp(H_PLANCK * nu_20 / (KB * T_bg)) - 1.d0, 1.d-300)
+             B_ir_21 = (2.d0 * H_PLANCK * (nu_21 * nu_21 * nu_21) / (C_CGS*C_CGS)) / max(safe_exp(H_PLANCK * nu_21 / (KB * T_bg)) - 1.d0, 1.d-300)
+             B_nu_10 = B_nu_10 + W_bg * max(B_ir_10 - B_nu_10, 0.d0)
+             B_nu_20 = B_nu_20 + W_bg * max(B_ir_20 - B_nu_20, 0.d0)
+             B_nu_21 = B_nu_21 + W_bg * max(B_ir_21 - B_nu_21, 0.d0)
+          end if
+       end if
+    end if
 
     ! Find temperature index
     itemp_low = floor((logT - tmin)/delta_temp) + 1
@@ -1220,40 +1269,76 @@ FUNCTION three_level(g_0, g_1, g_2, lam_10, lam_20, lam_21, &
     C_20 = (q20_e * ne) + (q20_H * nH) + (q20_Hp * nHp) + (q20_oH2 * 0.75d0 * nH2) + (q20_pH2 * 0.25d0 * nH2) + (q20_He * nHe) + (q20_Hep * nHep) + (q20_Hepp * nHepp)
     C_21 = (q21_e * ne) + (q21_H * nH) + (q21_Hp * nHp) + (q21_oH2 * 0.75d0 * nH2) + (q21_pH2 * 0.25d0 * nH2) + (q21_He * nHe) + (q21_Hep * nHep) + (q21_Hepp * nHepp)
 
-    C_01 = C_10 * (g_1/g_0) * safe_exp(-1.d0 * E_10 / T)
-    C_02 = C_20 * (g_2/g_0) * safe_exp(-1.d0 * E_20 / T)
-    C_12 = C_21 * (g_2/g_1) * safe_exp(-1.d0 * E_21 / T)
+    C_10_col = C_10
+    C_20_col = C_20
+    C_21_col = C_21
+    C_01_col = C_10_col * (g_1/g_0) * safe_exp(-1.d0 * E_10 / T)
+    C_02_col = C_20_col * (g_2/g_0) * safe_exp(-1.d0 * E_20 / T)
+    C_12_col = C_21_col * (g_2/g_1) * safe_exp(-1.d0 * E_21 / T)
 
-    C_01 = C_01 + (B_01*B_nu_10)
-    C_02 = C_02 + (B_02*B_nu_20)
-    C_12 = C_12 + (B_12*B_nu_21)
+    use_esc = .false.
+    if (present(dvdr_in)) then
+       if (dvdr_in > 0.d0) use_esc = .true.
+    end if
+    beta_10 = 1.d0; beta_20 = 1.d0; beta_21 = 1.d0
+    if (use_esc) then
+       lam_10_scaled = lam_10 * 1.d-4
+       lam_20_scaled = lam_20 * 1.d-4
+       lam_21_scaled = lam_21 * 1.d-4
+       fac_10 = (A_10 * lam_10_scaled**3 * n_ion) / (8.d0 * PI_CGS * dvdr_in)
+       fac_20 = (A_20 * lam_20_scaled**3 * n_ion) / (8.d0 * PI_CGS * dvdr_in)
+       fac_21 = (A_21 * lam_21_scaled**3 * n_ion) / (8.d0 * PI_CGS * dvdr_in)
+       n_esc_iter = 4
+    else
+       n_esc_iter = 1
+    end if
 
-    C_10 = C_10 + (B_10*B_nu_10)
-    C_20 = C_20 + (B_20*B_nu_20)
-    C_21 = C_21 + (B_21*B_nu_21)
+    do iter_esc = 1, n_esc_iter
+       A10_eff = beta_10 * A_10
+       A20_eff = beta_20 * A_20
+       A21_eff = beta_21 * A_21
 
-    ! Analytic solution to the 3 level system (see paul goldsmith papers)
-    ! Done this way to avoid numerical errors
-    n2_n1_top = (C_12 * (C_01 + C_02)) + (C_02 * (A_10 + C_10))
-    n2_n1_bot = ((A_21 + C_21 + C_20) * (C_01 + C_02)) - (C_20 * C_02)
-    n2_n1 = n2_n1_top / n2_n1_bot
+       C_01 = C_01_col + beta_10 * (B_01 * B_nu_10)
+       C_02 = C_02_col + beta_20 * (B_02 * B_nu_20)
+       C_12 = C_12_col + beta_21 * (B_12 * B_nu_21)
 
-    n1_n0_top = ((A_21 + C_21 + C_20) * (C_01 + C_02)) - (C_20*C_02)
-    n1_n0_bot = ((A_21 + C_21 + C_20) * (A_10 + C_10)) + (C_20*C_12)
-    n1_n0 = n1_n0_top / n1_n0_bot
+       C_10 = C_10_col + beta_10 * (B_10 * B_nu_10)
+       C_20 = C_20_col + beta_20 * (B_20 * B_nu_20)
+       C_21 = C_21_col + beta_21 * (B_21 * B_nu_21)
 
-    n_0 = 1.d0 / (1.d0 + n1_n0 + (n2_n1 * n1_n0))
-    n_1 = 1.d0 / (1.d0 + n2_n1 + (1.d0/n1_n0))
-    n_2 = 1.d0 / (1.d0 + (1.d0/n2_n1) + ((1.d0/n2_n1)*(1.d0/n1_n0)))
+       ! Analytic solution to the 3 level system (see Paul Goldsmith papers)
+       ! Done this way to avoid numerical errors
+       n2_n1_top = (C_12 * (C_01 + C_02)) + (C_02 * (A10_eff + C_10))
+       n2_n1_bot = ((A21_eff + C_21 + C_20) * (C_01 + C_02)) - (C_20 * C_02)
+       n2_n1 = n2_n1_top / n2_n1_bot
 
-    ! Cooling and heating rates
-    cool_0 = (A_10 + (B_10 * B_nu_10)) * E_10 * KB * n_1 * n_ion
-    cool_1 = (A_20 + (B_20 * B_nu_20)) * E_20 * KB * n_2 * n_ion
-    cool_2 = (A_21 + (B_21 * B_nu_21)) * E_21 * KB * n_2 * n_ion
+       n1_n0_top = ((A21_eff + C_21 + C_20) * (C_01 + C_02)) - (C_20 * C_02)
+       n1_n0_bot = ((A21_eff + C_21 + C_20) * (A10_eff + C_10)) + (C_20 * C_12)
+       n1_n0 = n1_n0_top / n1_n0_bot
 
-    heat_0 = B_01 * B_nu_10 * E_10 * KB * n_0 * n_ion
-    heat_1 = B_02 * B_nu_20 * E_20 * KB * n_0 * n_ion
-    heat_2 = B_12 * B_nu_21 * E_21 * KB * n_1 * n_ion
+       n_0 = 1.d0 / (1.d0 + n1_n0 + (n2_n1 * n1_n0))
+       n_1 = 1.d0 / (1.d0 + n2_n1 + (1.d0/n1_n0))
+       n_2 = 1.d0 / (1.d0 + (1.d0/n2_n1) + ((1.d0/n2_n1)*(1.d0/n1_n0)))
+
+       if (use_esc .and. iter_esc < n_esc_iter) then
+          tau_10 = fac_10 * ((g_1/g_0)*n_0 - n_1)
+          tau_20 = fac_20 * ((g_2/g_0)*n_0 - n_2)
+          tau_21 = fac_21 * ((g_2/g_1)*n_1 - n_2)
+          if (iter_esc == 1 .and. max(tau_10, tau_20, tau_21) < 1.d-7) exit
+          beta_10 = lvg_escape_prob(tau_10)
+          beta_20 = lvg_escape_prob(tau_20)
+          beta_21 = lvg_escape_prob(tau_21)
+       end if
+    end do
+
+    ! Cooling and heating rates (both scaled by beta_ul for exact detailed balance at T = T_bg)
+    cool_0 = beta_10 * (A_10 + (B_10 * B_nu_10)) * E_10 * KB * n_1 * n_ion
+    cool_1 = beta_20 * (A_20 + (B_20 * B_nu_20)) * E_20 * KB * n_2 * n_ion
+    cool_2 = beta_21 * (A_21 + (B_21 * B_nu_21)) * E_21 * KB * n_2 * n_ion
+
+    heat_0 = beta_10 * B_01 * B_nu_10 * E_10 * KB * n_0 * n_ion
+    heat_1 = beta_20 * B_02 * B_nu_20 * E_20 * KB * n_0 * n_ion
+    heat_2 = beta_21 * B_12 * B_nu_21 * E_21 * KB * n_1 * n_ion
 
     ! Total cooling rate
     rate = (cool_0 + cool_1 + cool_2) - (heat_0 + heat_1 + heat_2)
@@ -1262,8 +1347,8 @@ END FUNCTION three_level
 
 FUNCTION two_level(g_0, g_1, lam_10, A_10, z, T, &
                 n_ion, ne, nH,  nHp,  nHe,  nHep, & 
-                nHepp,  nH2, idx_0) result(rate)
-    !Harley's two-level ion solver
+                nHepp,  nH2, idx_0, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
+    ! Harley's two-level ion solver (with optional LVG escape probability & diluted T_rad background)
     implicit none
     real(dp), intent(in):: g_0, g_1
     real(dp), intent(in):: lam_10
@@ -1271,9 +1356,10 @@ FUNCTION two_level(g_0, g_1, lam_10, A_10, z, T, &
     real(dp), intent(in):: z, T, n_ion
     real(dp), intent(in):: ne, nH, nHp, nHe, nHep, nHepp, nH2
     integer, intent(in):: idx_0
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
-    real(dp):: T_cmb, logT, tmin, tmax, delta_temp
+    real(dp):: T_cmb, T_bg, W_bg, B_ir_10, logT, tmin, tmax, delta_temp
     real(dp):: nu_10
     real(dp):: E_10
     real(dp):: B_01, B_10
@@ -1294,8 +1380,9 @@ FUNCTION two_level(g_0, g_1, lam_10, A_10, z, T, &
     real(dp):: heat_0
     real(dp):: t1, t2
     real(dp):: lam_10_scaled
-
-    integer:: itemp_low, itemp_high
+    real(dp):: beta_10, tau_10, fac_10
+    logical:: use_esc
+    integer:: itemp_low, itemp_high, iter_esc, n_esc_iter
 
     ! Initialize the result
     rate = 1d-50
@@ -1334,12 +1421,23 @@ FUNCTION two_level(g_0, g_1, lam_10, A_10, z, T, &
        B_10 = fs2_c(4,idx_0)
     end if
 
-    ! CMB black body spectrum
+    ! Background radiation field: CMB plus optional diluted dust/IR blackbody W_bg * B_nu(T_bg)
     if (z /= cmb2_z(idx_0)) then
        cmb2_z(idx_0) = z
        cmb2_Bnu(idx_0) = (2.d0 * H_PLANCK * (nu_10 * nu_10 * nu_10) / (C_CGS*C_CGS)) / (safe_exp(H_PLANCK * nu_10 / (KB * T_cmb)) - 1.d0)
     end if
     B_nu_10 = cmb2_Bnu(idx_0)
+    if (present(T_rad_bg_in)) then
+       if (T_rad_bg_in > T_cmb) then
+          W_bg = 1.d0
+          if (present(W_rad_bg_in)) W_bg = min(max(W_rad_bg_in, 0.d0), 1.d0)
+          if (W_bg > 0.d0) then
+             T_bg = T_rad_bg_in
+             B_ir_10 = (2.d0 * H_PLANCK * (nu_10 * nu_10 * nu_10) / (C_CGS*C_CGS)) / max(safe_exp(H_PLANCK * nu_10 / (KB * T_bg)) - 1.d0, 1.d-300)
+             B_nu_10 = B_nu_10 + W_bg * max(B_ir_10 - B_nu_10, 0.d0)
+          end if
+       end if
+    end if
 
     ! Find temperature index.
     itemp_low = floor((logT - tmin)/delta_temp) + 1
@@ -1377,19 +1475,39 @@ FUNCTION two_level(g_0, g_1, lam_10, A_10, z, T, &
     
     C_01 = C_10 * (g_1/g_0) * safe_exp(-1.d0 * E_10 / T)
 
-    ! Analytic solution to the 2 level system (modified version of paul goldsmith papers)
-    ! Done this way to avoid numerical errors
-    t1 = ( (B_01*B_nu_10) + C_01 )
-    t2 = ( A_10 + (B_10*B_nu_10) + C_10 )
+    use_esc = .false.
+    if (present(dvdr_in)) then
+       if (dvdr_in > 0.d0) use_esc = .true.
+    end if
+    beta_10 = 1.d0
+    if (use_esc) then
+       lam_10_scaled = lam_10 * 1.d-4
+       fac_10 = (A_10 * lam_10_scaled**3 * n_ion) / (8.d0 * PI_CGS * dvdr_in)
+       n_esc_iter = 4
+    else
+       n_esc_iter = 1
+    end if
 
-    nu_over_nl = t1 / t2
-    n_0 = 1.d0 / (nu_over_nl + 1.d0)
-    n_1 = 1.d0 / ((1.d0/nu_over_nl) + 1.d0)
+    do iter_esc = 1, n_esc_iter
+       ! Analytic solution to the 2 level system (modified version of Paul Goldsmith papers)
+       t1 = (beta_10 * (B_01 * B_nu_10) + C_01)
+       t2 = (beta_10 * (A_10 + B_10 * B_nu_10) + C_10)
 
-    ! Cooling and heating rates
-    cool_0 = (A_10 + (B_10 * B_nu_10)) * E_10 * KB * n_1 * n_ion
+       nu_over_nl = t1 / t2
+       n_0 = 1.d0 / (nu_over_nl + 1.d0)
+       n_1 = 1.d0 / ((1.d0/nu_over_nl) + 1.d0)
 
-    heat_0 = B_01 * B_nu_10 * E_10 * KB * n_0 * n_ion
+       if (use_esc .and. iter_esc < n_esc_iter) then
+          tau_10 = fac_10 * ((g_1/g_0)*n_0 - n_1)
+          if (iter_esc == 1 .and. tau_10 < 1.d-7) exit
+          beta_10 = lvg_escape_prob(tau_10)
+       end if
+    end do
+
+    ! Cooling and heating rates (both scaled by beta_10 for exact detailed balance at T = T_bg)
+    cool_0 = beta_10 * (A_10 + (B_10 * B_nu_10)) * E_10 * KB * n_1 * n_ion
+
+    heat_0 = beta_10 * B_01 * B_nu_10 * E_10 * KB * n_0 * n_ion
 
     ! Total cooling rate
     rate = cool_0 - heat_0
@@ -1399,10 +1517,11 @@ END FUNCTION two_level
 ! OI fine structure calculation function 
 FUNCTION OI_fine_structure(T, n_ion, nH, nHp, &
                            ne, nH2, nHe, nHep, &
-                           nHepp, z) result(rate)
+                           nHepp, z, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
     implicit none
     real(dp), intent(in):: T, z, n_ion, nH, nHp
     real(dp), intent(in):: ne, nH2, nHe, nHep, nHepp
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
     real(dp):: g_0, g_1, g_2 ! Degeneracy variables
@@ -1427,18 +1546,18 @@ FUNCTION OI_fine_structure(T, n_ion, nH, nHp, &
                         A_10, A_20, A_21, &
                         z, T, &
                         n_ion, ne, nH, nHp, nHe, nHep, nHepp, nH2, &
-                        8, 9, 10)
+                        8, 9, 10, dvdr_in=dvdr_in, T_rad_bg_in=T_rad_bg_in, W_rad_bg_in=W_rad_bg_in)
 
-    rate = MAX(rate,1.d-100)
 END FUNCTION OI_fine_structure
 
 ! OIII fine structure calculation function 
 FUNCTION OIII_fine_structure(T, n_ion, nH, nHp, &
                            ne, nH2, nHe, nHep, &
-                           nHepp, z) result(rate)
+                           nHepp, z, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
     implicit none
     real(dp), intent(in):: T, z, n_ion, nH, nHp
     real(dp), intent(in):: ne, nH2, nHe, nHep, nHepp
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
     real(dp):: g_0, g_1, g_2 ! Degeneracy variables
@@ -1463,17 +1582,17 @@ FUNCTION OIII_fine_structure(T, n_ion, nH, nHp, &
                        A_10, A_20, A_21, &
                        z, T, &
                        n_ion, ne, nH, nHp, nHe, nHep, nHepp, nH2, &
-                       13, 14, 15)
+                       13, 14, 15, dvdr_in=dvdr_in, T_rad_bg_in=T_rad_bg_in, W_rad_bg_in=W_rad_bg_in)
     
-    rate = MAX(rate,1.d-100)
 END FUNCTION OIII_fine_structure
 
 FUNCTION CI_fine_structure(T, n_ion, nH, nHp, &
                            ne, nH2, nHe, nHep, &
-                           nHepp, z) result(rate)
+                           nHepp, z, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
     implicit none
     real(dp), intent(in):: T, z, n_ion, nH, nHp
     real(dp), intent(in):: ne, nH2, nHe, nHep, nHepp
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
     real(dp):: g_0, g_1, g_2 ! Degeneracy variables
@@ -1498,17 +1617,17 @@ FUNCTION CI_fine_structure(T, n_ion, nH, nHp, &
                        A_10, A_20, A_21, &
                        z, T, &
                        n_ion, ne, nH, nHp, nHe, nHep, nHepp, nH2, &
-                       2, 3, 4)
+                       2, 3, 4, dvdr_in=dvdr_in, T_rad_bg_in=T_rad_bg_in, W_rad_bg_in=W_rad_bg_in)
 
-    rate = MAX(rate,1.d-100)
 END FUNCTION CI_fine_structure
 
 FUNCTION CII_fine_structure(T, n_ion, nH, nHp, &
                            ne, nH2, nHe, nHep, &
-                           nHepp, z) result(rate)
+                           nHepp, z, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
     implicit none
     real(dp), intent(in):: T, z, n_ion, nH, nHp
     real(dp), intent(in):: ne, nH2, nHe, nHep, nHepp
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
     real(dp):: g_0, g_1 ! Degeneracy variables
@@ -1528,17 +1647,17 @@ FUNCTION CII_fine_structure(T, n_ion, nH, nHp, &
                     A_10, &
                     z, T, &
                     n_ion, ne, nH, nHp, nHe, nHep, nHepp, nH2, &
-                    1)
+                    1, dvdr_in=dvdr_in, T_rad_bg_in=T_rad_bg_in, W_rad_bg_in=W_rad_bg_in)
 
-    rate = MAX(rate,1.d-100)
 END FUNCTION CII_fine_structure
 
 FUNCTION NII_fine_structure(T, n_ion, nH, nHp, &
                            ne, nH2, nHe, nHep, &
-                           nHepp, z) result(rate)
+                           nHepp, z, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
     implicit none
     real(dp), intent(in):: T, z, n_ion, nH, nHp
     real(dp), intent(in):: ne, nH2, nHe, nHep, nHepp
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
     real(dp):: g_0, g_1, g_2 ! Degeneracy variables
@@ -1563,17 +1682,17 @@ FUNCTION NII_fine_structure(T, n_ion, nH, nHp, &
                        A_10, A_20, A_21, &
                        z, T, &
                        n_ion, ne, nH, nHp, nHe, nHep, nHepp, nH2, &
-                       5, 6, 7)
+                       5, 6, 7, dvdr_in=dvdr_in, T_rad_bg_in=T_rad_bg_in, W_rad_bg_in=W_rad_bg_in)
 
-    rate = MAX(rate,1.d-100)
 END FUNCTION NII_fine_structure
 
 FUNCTION SiI_fine_structure(T, n_ion, nH, nHp, &
                            ne, nH2, nHe, nHep, &
-                           nHepp, z) result(rate)
+                           nHepp, z, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
     implicit none
     real(dp), intent(in):: T, z, n_ion, nH, nHp
     real(dp), intent(in):: ne, nH2, nHe, nHep, nHepp
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
     real(dp):: g_0, g_1, g_2 ! Degeneracy variables
@@ -1598,17 +1717,17 @@ FUNCTION SiI_fine_structure(T, n_ion, nH, nHp, &
                        A_10, A_20, A_21, &
                        z, T, &
                        n_ion, ne, nH, nHp, nHe, nHep, nHepp, nH2, &
-                       22, 23, 24)
+                       22, 23, 24, dvdr_in=dvdr_in, T_rad_bg_in=T_rad_bg_in, W_rad_bg_in=W_rad_bg_in)
 
-    rate = MAX(rate,1.d-100)
 END FUNCTION SiI_fine_structure
 
 FUNCTION SiII_fine_structure(T, n_ion, nH, nHp, &
                            ne, nH2, nHe, nHep, &
-                           nHepp, z) result(rate)
+                           nHepp, z, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
     implicit none
     real(dp), intent(in):: T, z, n_ion, nH, nHp
     real(dp), intent(in):: ne, nH2, nHe, nHep, nHepp
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
     real(dp):: g_0, g_1 ! Degeneracy variables
@@ -1628,17 +1747,17 @@ FUNCTION SiII_fine_structure(T, n_ion, nH, nHp, &
                     A_10, &
                     z, T, &
                     n_ion, ne, nH, nHp, nHe, nHep, nHepp, nH2, &
-                    12)
+                    12, dvdr_in=dvdr_in, T_rad_bg_in=T_rad_bg_in, W_rad_bg_in=W_rad_bg_in)
 
-    rate = MAX(rate,1.d-100)
 END FUNCTION SiII_fine_structure
 
 FUNCTION NeII_fine_structure(T, n_ion, nH, nHp, &
                            ne, nH2, nHe, nHep, &
-                           nHepp, z) result(rate)
+                           nHepp, z, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
     implicit none
     real(dp), intent(in):: T, z, n_ion, nH, nHp
     real(dp), intent(in):: ne, nH2, nHe, nHep, nHepp
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
     real(dp):: g_0, g_1 ! Degeneracy variables
@@ -1658,17 +1777,17 @@ FUNCTION NeII_fine_structure(T, n_ion, nH, nHp, &
                     A_10, &
                     z, T, &
                     n_ion, ne, nH, nHp, nHe, nHep, nHepp, nH2, &
-                    11)
+                    11, dvdr_in=dvdr_in, T_rad_bg_in=T_rad_bg_in, W_rad_bg_in=W_rad_bg_in)
 
-    rate = MAX(rate,1.d-100)
 END FUNCTION NeII_fine_structure
 
 FUNCTION FeI_fine_structure(T, n_ion, nH, nHp, &
                            ne, nH2, nHe, nHep, &
-                           nHepp, z) result(rate)
+                           nHepp, z, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
     implicit none
     real(dp), intent(in):: T, z, n_ion, nH, nHp
     real(dp), intent(in):: ne, nH2, nHe, nHep, nHepp
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
     real(dp):: g_0, g_1, g_2 ! Degeneracy variables
@@ -1693,17 +1812,17 @@ FUNCTION FeI_fine_structure(T, n_ion, nH, nHp, &
                        A_10, A_20, A_21, &
                        z, T, &
                        n_ion, ne, nH, nHp, nHe, nHep, nHepp, nH2, &
-                       17, 16, 18)
+                       17, 16, 18, dvdr_in=dvdr_in, T_rad_bg_in=T_rad_bg_in, W_rad_bg_in=W_rad_bg_in)
 
-    rate = MAX(rate,1.d-100)
 END FUNCTION FeI_fine_structure
 
 FUNCTION FeII_fine_structure(T, n_ion, nH, nHp, &
                            ne, nH2, nHe, nHep, &
-                           nHepp, z) result(rate)
+                           nHepp, z, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
     implicit none
     real(dp), intent(in):: T, z, n_ion, nH, nHp
     real(dp), intent(in):: ne, nH2, nHe, nHep, nHepp
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
     real(dp):: g_0, g_1, g_2 ! Degeneracy variables
@@ -1728,17 +1847,17 @@ FUNCTION FeII_fine_structure(T, n_ion, nH, nHp, &
                        A_10, A_20, A_21, &
                        z, T, &
                        n_ion, ne, nH, nHp, nHe, nHep, nHepp, nH2, &
-                       19, 20, 21)
+                       19, 20, 21, dvdr_in=dvdr_in, T_rad_bg_in=T_rad_bg_in, W_rad_bg_in=W_rad_bg_in)
 
-    rate = MAX(rate,1.d-100)
 END FUNCTION FeII_fine_structure
 
 FUNCTION SI_fine_structure(T, n_ion, nH, nHp, &
                            ne, nH2, nHe, nHep, &
-                           nHepp, z) result(rate)
+                           nHepp, z, dvdr_in, T_rad_bg_in, W_rad_bg_in) result(rate)
     implicit none
     real(dp), intent(in):: T, z, n_ion, nH, nHp
     real(dp), intent(in):: ne, nH2, nHe, nHep, nHepp
+    real(dp), intent(in), optional:: dvdr_in, T_rad_bg_in, W_rad_bg_in
     real(dp):: rate
 
     real(dp):: g_0, g_1, g_2 ! Degeneracy variables
@@ -1763,9 +1882,8 @@ FUNCTION SI_fine_structure(T, n_ion, nH, nHp, &
                        A_10, A_20, A_21, &
                        z, T, &
                        n_ion, ne, nH, nHp, nHe, nHep, nHepp, nH2, &
-                       26, 25, 27)
+                       26, 25, 27, dvdr_in=dvdr_in, T_rad_bg_in=T_rad_bg_in, W_rad_bg_in=W_rad_bg_in)
 
-    rate = MAX(rate,1.d-100)
 END FUNCTION SI_fine_structure
 
 FUNCTION dust_recombination_cooling(T, G0, ne, f_dg, nH) result(rate)
@@ -1917,8 +2035,10 @@ FUNCTION cosmic_ray_heating(xe, n_HI, n_HeI, n_H2, ne, xi_h_cr, &
     rate = rate + (ne * xi_h_cr * 287.d0 * EV_2_ERG) ! erg/s/cm^3
 
     ! Cosmic ray heating on metals
-    ! --> Here we skip H and He as it's done separately above
-    induced_UV_heat_scale_fac = H2_cosmic_ray_ionization_rate_primary / 1d-16
+    ! --> Here we skip H and He as it's done separately above.
+    ! CR-induced UV comes from H2 Lyman-Werner excitation, so scale by the molecular fraction.
+    induced_UV_heat_scale_fac = (H2_cosmic_ray_ionization_rate_primary / 1d-16) &
+                              * min(max(2.d0 * n_H2 / max(n_HI + 2.d0 * n_H2, 1.d-30), 0.d0), 1.d0)
 
     do i = 3, 27
        ! Skip unused elements
@@ -2195,24 +2315,32 @@ FUNCTION CT_heat_cool(T, element_number_densities, element_ion_fractions) result
 
 END FUNCTION CT_heat_cool
 
-FUNCTION local_photoheating(dNp, element_number_densities, element_ion_fractions, ilevel) result(rate)
-    ! Heating due to photoionization from the local radiation field
+FUNCTION local_photoheating(dNp, element_number_densities, element_ion_fractions, ilevel, trans_dust_in) result(rate)
+    ! Heating due to photoionization from the local radiation field.
+    ! Sub-ionizing FUV groups (< 13.6 eV) on metals (ii >= 3) are attenuated by in-cell
+    ! dust transmission trans_dust_in to stay consistent with metal photoionization.
     use rtz_module, only: elements, active_elements, n_active
-    use rt_parameters, only: nGroups, PHrate
+    use rt_parameters, only: nGroups, PHrate, group_egy
     implicit none
     real(dp), intent(in):: element_number_densities(27)
     real(dp), intent(in):: element_ion_fractions(27,27)
     real(dp), dimension(nGroups), intent(in):: dNp
     integer, intent(in):: ilevel
-    real(dp):: rate
+    real(dp), intent(in), optional:: trans_dust_in
+    real(dp):: rate, td_fuv, fuv_att
     integer:: i_act,ii,jj,kk
+
+    td_fuv = 1.d0
+    if (present(trans_dust_in)) td_fuv = trans_dust_in
 
     rate = 0.d0
     do i_act=1,n_active
        ii = active_elements(i_act)
        do jj=1,elements(ii)%n_ions - 1
           do kk=1,nGroups
-             rate = rate + dNp(kk) * element_number_densities(ii) &
+             fuv_att = 1.d0
+             if (ii >= 3 .and. group_egy(kk) < 13.6d0) fuv_att = td_fuv
+             rate = rate + dNp(kk) * fuv_att * element_number_densities(ii) &
                     * element_ion_fractions(ii,jj) * PHrate(kk,ii,jj)
           end do
        end do
@@ -2247,9 +2375,139 @@ FUNCTION CO_cooling_koyama_00(n, nH2, nHI, nCO, T) result(rate)
     rate = MAX(rate,1.d-100)
 END FUNCTION CO_cooling_koyama_00
 
+FUNCTION CO_cooling_lvg_raw(n_eff, nH2, nHI, nCO, T, dvdr_eff) result(rate)
+    ! Optically thick LVG CO rovibrational cooling [erg cm^-3 s^-1]:
+    !   - Rotational: exact rigid-rotor LTE LVG sum over J=1..100 with beta(tau_J) = (1-exp(-tau_J))/tau_J
+    !     using a single-exp recurrence, bridged to the Hollenbach & McKee (1979) / Koyama & Inutsuka (2000)
+    !     low-density limit L_0(T) via the Hollenbach & McKee harmonic bridge (matches CO_cooling_koyama_00
+    !     in the optically thin, low-density limit).
+    !   - Vibrational (v=1->0): 2-level LTE saturation + LVG escape probability.
+    implicit none
+    real(dp), intent(in):: n_eff, nH2, nHI, nCO, T, dvdr_eff
+    real(dp):: rate
+
+    ! CO rigid-rotor constants: B0 = 2.7657 K, A10 = 7.203e-8 s^-1,
+    ! (8 * pi^3 * mu_d^2) / (3 * h) = 3 * A10 * lam_10^3 / (8 * pi) = 1.513e-10 cm^3 s^-1
+    integer, parameter:: J_MAX_CO = 100
+    real(dp), parameter:: B0_CO = 2.7657d0
+    real(dp), parameter:: A10_CO = 7.203d-8
+    real(dp), parameter:: TAU_CO_CONST = 1.513d-10
+    ! Vibrational v=1->0: E_v/kB = 3080 K, A_vib = 30.3 s^-1, A_vib*lam^3/(8*pi) = 1.23e-10 cm^3 s^-1
+    real(dp), parameter:: T_PIVOT = 3080.d0
+    real(dp), parameter:: A_VIB_CO = 30.3d0
+    real(dp), parameter:: TAU_VIB_CONST = 1.23d-10
+    real(dp):: T_scaled, L0, Z_part, q_step, e_dE_cur, e_EJ_cur
+    real(dp):: e_EJ_arr(J_MAX_CO), e_dE_arr(J_MAX_CO)
+    real(dp):: f_J, A_J, tau_J, beta_J, L_LTE
+    real(dp):: L_rot, rot, C_vib, tau_vib, beta_vib, A_vib_eff, vib
+    real(dp):: nCO_over_dvdr, rJ, twoJp1
+    integer:: J, J_top
+
+    if (nCO <= 0.d0 .or. n_eff <= 0.d0 .or. T <= 1.d0) then
+       rate = 0.d0
+       return
+    end if
+
+    ! 1. Low-density limit L_0(T) matching CO_cooling_koyama_00 (Hollenbach & McKee 1979)
+    T_scaled = T * 1.d-3
+    L0 = (4.d0 * KB * T * T * 9.7d-8) / (2.76d0 * 3.3d6 * sqrt(T_scaled * sqrt(T_scaled)))
+
+    ! 2. Exact rigid-rotor LTE LVG cooling per CO molecule L_LTE(T, N_CO/dv)
+    !    Single-exp recurrence: q = exp(-2*B0/T), exp(-dE_J) = q^J, exp(-E_J) = exp(-E_{J-1})*exp(-dE_J).
+    nCO_over_dvdr = nCO / max(dvdr_eff, 1.d-30)
+    q_step = safe_exp(-2.d0 * B0_CO / T)
+    Z_part = 1.d0
+    e_dE_cur = 1.d0
+    e_EJ_cur = 1.d0
+    J_top = 0
+    do J = 1, J_MAX_CO
+       e_dE_cur = e_dE_cur * q_step
+       e_EJ_cur = e_EJ_cur * e_dE_cur
+       if (e_EJ_cur < 1.d-14) exit
+       J_top = J
+       e_dE_arr(J) = e_dE_cur
+       e_EJ_arr(J) = e_EJ_cur
+       Z_part = Z_part + dble(2*J + 1) * e_EJ_cur
+    end do
+
+    L_LTE = 0.d0
+    do J = 1, J_top
+       rJ = dble(J)
+       twoJp1 = dble(2*J + 1)
+       f_J = twoJp1 * e_EJ_arr(J) / Z_part
+       A_J = 3.d0 * A10_CO * (rJ**4) / twoJp1
+       tau_J = TAU_CO_CONST * (rJ / twoJp1) * nCO_over_dvdr * f_J * max((1.d0 / e_dE_arr(J)) - 1.d0, 0.d0)
+       beta_J = lvg_escape_prob(tau_J)
+       L_LTE = L_LTE + f_J * beta_J * A_J * (2.d0 * KB * B0_CO * rJ)
+    end do
+
+    ! 3. Hollenbach & McKee (1979) bridge between low-density L_0 and optically thick L_LTE
+    if (L_LTE > 0.d0 .and. L0 > 0.d0) then
+       L_rot = 1.d0 / (1.d0/L0 + n_eff/L_LTE + 1.5d0 * sqrt(n_eff / (L0 * L_LTE)))
+       rot = nCO * n_eff * L_rot
+    else
+       rot = 0.d0
+    end if
+
+    ! 4. Vibrational v=1->0 cooling with 2-level LTE cap & LVG escape probability
+    C_vib = nH2 * (4.3d-14 * T * safe_exp(-(3.14d5/T)**(1.d0/3.d0))) &
+          + nHI * (3.0d-12 * sqrt(T) * safe_exp(-(2000.d0/T)**3.43d0))
+    tau_vib = TAU_VIB_CONST * nCO_over_dvdr
+    beta_vib = lvg_escape_prob(tau_vib)
+    A_vib_eff = max(beta_vib * A_VIB_CO, 1.d-30)
+    vib = nCO * T_PIVOT * KB * safe_exp(-T_PIVOT/T) * (C_vib / (1.d0 + C_vib / A_vib_eff))
+
+    rate = rot + vib
+END FUNCTION CO_cooling_lvg_raw
+
+FUNCTION CO_cooling_lvg(n, nH2, nHI, nCO, T, dvdr_strain, T_cmb, T_rad_bg, W_rad_bg, L_max) result(rate)
+    ! Net optically thick LVG CO cooling with capped static Jeans-length floor and
+    ! diluted background subtraction: rate_bg = rate(T_cmb) + W * max(rate(T_rad_bg) - rate(T_cmb), 0),
+    ! matching the CMB + W*B_nu(T_d) background used in the fine-structure solvers with no cutoff jump.
+    implicit none
+    real(dp), intent(in):: n, nH2, nHI, nCO, T, dvdr_strain, T_cmb
+    real(dp), intent(in), optional:: T_rad_bg, W_rad_bg, L_max
+    real(dp):: rate
+    real(dp):: n_eff, rho_g, L_jeans, v_th_co, dvdr_eff, rate_T, rate_cmb, rate_ir, rate_bg, W_bg
+
+    if (nCO <= 0.d0 .or. T <= 1.d0) then
+       rate = 1.d-100
+       return
+    end if
+
+    n_eff = max(nH2 + nHI, 1.d-30)
+    rho_g = max(1.4d0 * MH_CGS * max(n, 1.d-30), 1.d-40)
+    L_jeans = sqrt(PI_CGS * KB * T / (G_GRAV_CGS * 2.33d0 * MH_CGS * rho_g))
+    if (present(L_max)) then
+       if (L_max > 0.d0) L_jeans = min(L_jeans, L_max)
+    end if
+    v_th_co = sqrt(2.d0 * KB * T / (28.d0 * MH_CGS))
+    dvdr_eff = sqrt(dvdr_strain*dvdr_strain + (v_th_co / max(L_jeans, 1.d-30))**2)
+
+    rate_T = CO_cooling_lvg_raw(n_eff, nH2, nHI, nCO, T, dvdr_eff)
+    if (T_cmb > 1.d0) then
+       rate_cmb = CO_cooling_lvg_raw(n_eff, nH2, nHI, nCO, T_cmb, dvdr_eff)
+    else
+       rate_cmb = 0.d0
+    end if
+    rate_bg = rate_cmb
+    if (present(T_rad_bg)) then
+       if (T_rad_bg > T_cmb) then
+          W_bg = 1.d0
+          if (present(W_rad_bg)) W_bg = min(max(W_rad_bg, 0.d0), 1.d0)
+          if (W_bg > 0.d0) then
+             rate_ir = CO_cooling_lvg_raw(n_eff, nH2, nHI, nCO, T_rad_bg, dvdr_eff)
+             rate_bg = rate_cmb + W_bg * max(rate_ir - rate_cmb, 0.d0)
+          end if
+       end if
+    end if
+    rate = max(rate_T - rate_bg, 1.d-100)
+END FUNCTION CO_cooling_lvg
+
 SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fractions, &
                      nCO, f_shd, trans_dust, local_G0, background_G0, f_dg, xe, xi_h_cr, xi_h2_cr, ss_factor, dNp, ilevel, rate, &
-                     saved_cooling_rates, saved_cooling_rates_names, t_indep_out, t_indep_in)
+                     saved_cooling_rates, saved_cooling_rates_names, t_indep_out, t_indep_in, &
+                     dvdr_in, T_rad_bg_in, W_rad_bg_in, L_max_in, L_ion_in)
     ! Main cooling driver
     ! 
     ! T --> Temperature [K]
@@ -2266,7 +2524,7 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     use rt_parameters, only: nGroups, isH2_rtz, rt_advect, rtz_include_charge_exchange, &
                              rtz_include_cosmic_ray_ionization, rtz_include_HM12_UVB, &
                              rtz_include_photoionization, rtz_equilibrium_test, isLW, &
-                             group_csn, rt_c_cgs
+                             group_csn, rt_c_cgs, rtz_optically_thick_lines
 #ifdef CALIMA
     use dust_commons, only: dust_helper,dust_pe_heating,dust_coll_cooling,pah_pe_heating
     use dust_interface, only: compute_dust_coolrates
@@ -2284,6 +2542,8 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     ! with every argument but T the same (rtz_cool_step's call at T, for its T(1 +- 1e-5) calls)
     type(TIndepHeat), intent(out), optional :: t_indep_out
     type(TIndepHeat), intent(in),  optional :: t_indep_in
+    real(dp), intent(in), optional :: dvdr_in, T_rad_bg_in, W_rad_bg_in, L_max_in, L_ion_in
+    real(dp) :: dvdr_strain, T_rad_bg, W_rad_bg, T_bg_line, rho_g_lvg, L_jeans_lvg, L_ion_lvg, L_max_lvg, dvdr_eff_fs
     logical :: reuse
     real(dp):: nH_I, nH_II, nH2, nHe_I, nHe_II, nHe_III, nH, xHI, xHII, xH2
     real(dp):: metal_cool_smooth_f1, metal_cool_smooth_f2
@@ -2390,9 +2650,39 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
        saved_cooling_rates(save_cooling_counter) = high_T_metal_cooling; saved_cooling_rates_names(save_cooling_counter) = 'high_T_metal_cool'; save_cooling_counter = save_cooling_counter + 1
     end if
 
-    ! Metal line cooling -- low temperature (fine structure)
+    ! Metal line cooling -- low temperature (fine structure; LVG escape probability & IR background
+    ! active only when rtz_optically_thick_lines = .true.)
     z = (1.d0 / aexp) - 1.d0
     total_fine_structure = 0.d0
+    dvdr_strain = 0.d0
+    T_rad_bg = 0.d0
+    W_rad_bg = 0.d0
+    L_max_lvg = 0.d0
+    L_jeans_lvg = 1.d30
+    L_ion_lvg = 1.d30
+    if (rtz_optically_thick_lines) then
+       if (present(dvdr_in)) dvdr_strain = max(dvdr_in, 0.d0)
+       if (present(T_rad_bg_in)) T_rad_bg = max(T_rad_bg_in, 0.d0)
+       if (present(W_rad_bg_in)) then
+          W_rad_bg = min(max(W_rad_bg_in, 0.d0), 1.d0)
+       else if (T_rad_bg > 0.d0) then
+          W_rad_bg = 1.d0
+       end if
+       rho_g_lvg = max(1.4d0 * MH_CGS * max(nH, 1.d-30), 1.d-40)
+       L_jeans_lvg = max(sqrt(PI_CGS * KB * max(T, 1.d0) / (G_GRAV_CGS * 2.33d0 * MH_CGS * rho_g_lvg)), 1.d-30)
+       if (present(L_max_in)) then
+          if (L_max_in > 0.d0) then
+             L_max_lvg = L_max_in
+             L_jeans_lvg = min(L_jeans_lvg, L_max_lvg)
+          end if
+       end if
+       ! Ionized H II coolants ([N II], [O III], [Ne II]) are not Jeans-bounded:
+       ! cap their static escape length at the local cell size L_ion_in (dx_cgs).
+       L_ion_lvg = L_jeans_lvg
+       if (present(L_ion_in)) then
+          if (L_ion_in > 0.d0) L_ion_lvg = min(L_jeans_lvg, L_ion_in)
+       end if
+    end if
 
     ! Only below 1.1e4 K, but every column is saved at every T (zero above it), so that the
     ! coolrates.dat columns do not shift with temperature
@@ -2401,9 +2691,12 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
         n_ion_fs = element_number_densities(6) * element_ion_fractions(6,1)
         cooling_fine_structure_CI = 0.d0
         if (n_ion_fs .gt. MIN_COOL_ION .and. T .lt. 1.1d4) then
+            dvdr_eff_fs = 0.d0
+            if (rtz_optically_thick_lines) dvdr_eff_fs = fs_dvdr(dvdr_strain, T, 12.d0, L_jeans_lvg)
             cooling_fine_structure_CI = CI_fine_structure(T, n_ion_fs, nH_I, nH_II, &
                                                         ne, nH2, nHe_I, nHe_II, &
-                                                        nHe_III, z)
+                                                        nHe_III, z, &
+                                                        dvdr_in=dvdr_eff_fs, T_rad_bg_in=T_rad_bg, W_rad_bg_in=W_rad_bg)
             total_fine_structure = total_fine_structure + cooling_fine_structure_CI
         end if
         ! Save cooling rates
@@ -2415,9 +2708,12 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
         n_ion_fs = element_number_densities(6) * element_ion_fractions(6,2)
         cooling_fine_structure_CII = 0.d0
         if (n_ion_fs .gt. MIN_COOL_ION .and. T .lt. 1.1d4) then 
+            dvdr_eff_fs = 0.d0
+            if (rtz_optically_thick_lines) dvdr_eff_fs = fs_dvdr(dvdr_strain, T, 12.d0, L_jeans_lvg)
             cooling_fine_structure_CII = CII_fine_structure(T, n_ion_fs, nH_I, nH_II, &
                                                             ne, nH2, nHe_I, nHe_II, &
-                                                            nHe_III, z)
+                                                            nHe_III, z, &
+                                                            dvdr_in=dvdr_eff_fs, T_rad_bg_in=T_rad_bg, W_rad_bg_in=W_rad_bg)
             total_fine_structure = total_fine_structure + cooling_fine_structure_CII
         end if
         ! Save cooling rates
@@ -2431,9 +2727,12 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
         n_ion_fs = element_number_densities(7) * element_ion_fractions(7,2)
         cooling_fine_structure_NII = 0.d0
         if (n_ion_fs .gt. MIN_COOL_ION .and. T .lt. 1.1d4) then
+            dvdr_eff_fs = 0.d0
+            if (rtz_optically_thick_lines) dvdr_eff_fs = fs_dvdr(dvdr_strain, T, 14.d0, L_ion_lvg)
             cooling_fine_structure_NII = NII_fine_structure(T, n_ion_fs, nH_I, nH_II, &
                                                             ne, nH2, nHe_I, nHe_II, &
-                                                            nHe_III, z)
+                                                            nHe_III, z, &
+                                                            dvdr_in=dvdr_eff_fs, T_rad_bg_in=T_rad_bg, W_rad_bg_in=W_rad_bg)
             total_fine_structure = total_fine_structure + cooling_fine_structure_NII
         end if
         ! Save cooling rates
@@ -2447,9 +2746,12 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
         n_ion_fs = element_number_densities(8) * element_ion_fractions(8,1)
         cooling_fine_structure_OI = 0.d0
         if (n_ion_fs .gt. MIN_COOL_ION .and. T .lt. 1.1d4) then
+            dvdr_eff_fs = 0.d0
+            if (rtz_optically_thick_lines) dvdr_eff_fs = fs_dvdr(dvdr_strain, T, 16.d0, L_jeans_lvg)
             cooling_fine_structure_OI = OI_fine_structure(T, n_ion_fs, nH_I, nH_II, &
                                                         ne, nH2, nHe_I, nHe_II, &
-                                                        nHe_III, z)
+                                                        nHe_III, z, &
+                                                        dvdr_in=dvdr_eff_fs, T_rad_bg_in=T_rad_bg, W_rad_bg_in=W_rad_bg)
             total_fine_structure = total_fine_structure + cooling_fine_structure_OI
         end if
         ! Save cooling rates
@@ -2461,9 +2763,12 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
         n_ion_fs = element_number_densities(8) * element_ion_fractions(8,3)
         cooling_fine_structure_OIII = 0.d0
         if (n_ion_fs .gt. MIN_COOL_ION .and. T .lt. 1.1d4) then
+            dvdr_eff_fs = 0.d0
+            if (rtz_optically_thick_lines) dvdr_eff_fs = fs_dvdr(dvdr_strain, T, 16.d0, L_ion_lvg)
             cooling_fine_structure_OIII = OIII_fine_structure(T, n_ion_fs, nH_I, nH_II, &
                                                             ne, nH2, nHe_I, nHe_II, &
-                                                            nHe_III, z)
+                                                            nHe_III, z, &
+                                                            dvdr_in=dvdr_eff_fs, T_rad_bg_in=T_rad_bg, W_rad_bg_in=W_rad_bg)
             total_fine_structure = total_fine_structure + cooling_fine_structure_OIII
         end if
         ! Save cooling rates
@@ -2477,9 +2782,12 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
         n_ion_fs = element_number_densities(10) * element_ion_fractions(10,2)
         cooling_fine_structure_NeII = 0.d0
         if (n_ion_fs .gt. MIN_COOL_ION .and. T .lt. 1.1d4) then
+            dvdr_eff_fs = 0.d0
+            if (rtz_optically_thick_lines) dvdr_eff_fs = fs_dvdr(dvdr_strain, T, 20.d0, L_ion_lvg)
             cooling_fine_structure_NeII = NeII_fine_structure(T, n_ion_fs, nH_I, nH_II, &
                                                             ne, nH2, nHe_I, nHe_II, &
-                                                            nHe_III, z)
+                                                            nHe_III, z, &
+                                                            dvdr_in=dvdr_eff_fs, T_rad_bg_in=T_rad_bg, W_rad_bg_in=W_rad_bg)
             total_fine_structure = total_fine_structure + cooling_fine_structure_NeII
         end if
         ! Save cooling rates
@@ -2493,9 +2801,12 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
         n_ion_fs = element_number_densities(14) * element_ion_fractions(14,1)
         cooling_fine_structure_SiI = 0.d0
         if (n_ion_fs .gt. MIN_COOL_ION .and. T .lt. 1.1d4) then
+            dvdr_eff_fs = 0.d0
+            if (rtz_optically_thick_lines) dvdr_eff_fs = fs_dvdr(dvdr_strain, T, 28.d0, L_jeans_lvg)
             cooling_fine_structure_SiI = SiI_fine_structure(T, n_ion_fs, nH_I, nH_II, &
                                                             ne, nH2, nHe_I, nHe_II, &
-                                                            nHe_III, z)
+                                                            nHe_III, z, &
+                                                            dvdr_in=dvdr_eff_fs, T_rad_bg_in=T_rad_bg, W_rad_bg_in=W_rad_bg)
             total_fine_structure = total_fine_structure + cooling_fine_structure_SiI
         end if
         ! Save cooling rates
@@ -2507,9 +2818,12 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
         n_ion_fs = element_number_densities(14) * element_ion_fractions(14,2)
         cooling_fine_structure_SiII = 0.d0
         if (n_ion_fs .gt. MIN_COOL_ION .and. T .lt. 1.1d4) then
+            dvdr_eff_fs = 0.d0
+            if (rtz_optically_thick_lines) dvdr_eff_fs = fs_dvdr(dvdr_strain, T, 28.d0, L_jeans_lvg)
             cooling_fine_structure_SiII = SiII_fine_structure(T, n_ion_fs, nH_I, nH_II, &
                                                             ne, nH2, nHe_I, nHe_II, &
-                                                            nHe_III, z)
+                                                            nHe_III, z, &
+                                                            dvdr_in=dvdr_eff_fs, T_rad_bg_in=T_rad_bg, W_rad_bg_in=W_rad_bg)
             total_fine_structure = total_fine_structure + cooling_fine_structure_SiII
         end if
         ! Save cooling rates
@@ -2523,9 +2837,12 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
         n_ion_fs = element_number_densities(16) * element_ion_fractions(16,1)
         cooling_fine_structure_SI = 0.d0
         if (n_ion_fs .gt. MIN_COOL_ION .and. T .lt. 1.1d4) then
+            dvdr_eff_fs = 0.d0
+            if (rtz_optically_thick_lines) dvdr_eff_fs = fs_dvdr(dvdr_strain, T, 32.d0, L_jeans_lvg)
             cooling_fine_structure_SI = SI_fine_structure(T, n_ion_fs, nH_I, nH_II, &
                                                           ne, nH2, nHe_I, nHe_II, &
-                                                          nHe_III, z)
+                                                          nHe_III, z, &
+                                                          dvdr_in=dvdr_eff_fs, T_rad_bg_in=T_rad_bg, W_rad_bg_in=W_rad_bg)
             total_fine_structure = total_fine_structure + cooling_fine_structure_SI
         end if
         ! Save cooling rates
@@ -2539,9 +2856,12 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
         n_ion_fs = element_number_densities(26) * element_ion_fractions(26,1)
         cooling_fine_structure_FeI = 0.d0
         if (n_ion_fs .gt. MIN_COOL_ION .and. T .lt. 1.1d4) then 
+            dvdr_eff_fs = 0.d0
+            if (rtz_optically_thick_lines) dvdr_eff_fs = fs_dvdr(dvdr_strain, T, 56.d0, L_jeans_lvg)
             cooling_fine_structure_FeI = FeI_fine_structure(T, n_ion_fs, nH_I, nH_II, &
                                                             ne, nH2, nHe_I, nHe_II, &
-                                                            nHe_III, z)
+                                                            nHe_III, z, &
+                                                            dvdr_in=dvdr_eff_fs, T_rad_bg_in=T_rad_bg, W_rad_bg_in=W_rad_bg)
             total_fine_structure = total_fine_structure + cooling_fine_structure_FeI
         end if 
         ! Save cooling rates
@@ -2553,9 +2873,12 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
         n_ion_fs = element_number_densities(26) * element_ion_fractions(26,2)
         cooling_fine_structure_FeII = 0.d0
         if (n_ion_fs .gt. MIN_COOL_ION .and. T .lt. 1.1d4) then
+            dvdr_eff_fs = 0.d0
+            if (rtz_optically_thick_lines) dvdr_eff_fs = fs_dvdr(dvdr_strain, T, 56.d0, L_jeans_lvg)
             cooling_fine_structure_FeII = FeII_fine_structure(T, n_ion_fs, nH_I, nH_II, &
                                                             ne, nH2, nHe_I, nHe_II, &
-                                                            nHe_III, z)
+                                                            nHe_III, z, &
+                                                            dvdr_in=dvdr_eff_fs, T_rad_bg_in=T_rad_bg, W_rad_bg_in=W_rad_bg)
             total_fine_structure = total_fine_structure + cooling_fine_structure_FeII
         end if  
         ! Save cooling rates
@@ -2598,7 +2921,18 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
     end if
 
 #ifdef CO
-    CO_cooling = CO_cooling_koyama_00(nH, nH2, nH_I, nCO, T)
+    T_bg_line = 2.725d0 * (1.d0 + z)
+    if (rtz_optically_thick_lines) then
+       CO_cooling = CO_cooling_lvg(nH, nH2, nH_I, nCO, T, dvdr_strain, T_bg_line, &
+                                   T_rad_bg=T_rad_bg, W_rad_bg=W_rad_bg, L_max=L_max_lvg)
+    else
+       if (T > T_bg_line) then
+          CO_cooling = max(CO_cooling_koyama_00(nH, nH2, nH_I, nCO, T) &
+                         - CO_cooling_koyama_00(nH, nH2, nH_I, nCO, T_bg_line), 1.d-100)
+       else
+          CO_cooling = 1.d-100
+       end if
+    end if
     if (rtz_equilibrium_test > 0) then
        saved_cooling_rates(save_cooling_counter) = CO_cooling; saved_cooling_rates_names(save_cooling_counter) = 'cool_CO'; save_cooling_counter = save_cooling_counter + 1
     end if
@@ -2647,11 +2981,13 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
        saved_cooling_rates(save_cooling_counter) = uvb_photoheat; saved_cooling_rates_names(save_cooling_counter) = 'heat_UVB'; save_cooling_counter = save_cooling_counter + 1
     end if
 
-    ! Photoheating from the G0 FUV background
+    ! Photoheating from the G0 FUV background ONLY (advected FUV metal photoheating
+    ! is already counted in local_photoheating(dNp) when rt_advect=.true.).
     if (reuse) then
        uvb_photoheat_G0 = t_indep_in%uvb_G0
     else
-       uvb_photoheat_G0 = photoheating_UVB_G0(G0_shd, element_number_densities,element_ion_fractions)
+       uvb_photoheat_G0 = photoheating_UVB_G0(background_G0 * merge(trans_dust, 1.d0, rtz_equilibrium_test .eq. 3), &
+                                              element_number_densities, element_ion_fractions)
        if (present(t_indep_out)) t_indep_out%uvb_G0 = uvb_photoheat_G0
     end if
 
@@ -2700,7 +3036,7 @@ SUBROUTINE all_cooling(T, ne, aexp, element_number_densities, element_ion_fracti
        if (reuse) then
           photoheating = t_indep_in%local
        else
-          photoheating = local_photoheating(dNp, element_number_densities, element_ion_fractions, ilevel)
+          photoheating = local_photoheating(dNp, element_number_densities, element_ion_fractions, ilevel, trans_dust_in=trans_dust)
           if (present(t_indep_out)) t_indep_out%local = photoheating
        end if
 

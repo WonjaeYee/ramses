@@ -278,13 +278,11 @@ FUNCTION alpha_H2_prim(T, xe, H2_cosmic_ray_ionization_rate, G0, xHI, xHII, nH) 
   k13 = -1.801849334d1 + lnTe * (2.36085220d0 + lnTe * (-2.82744300d-1 + lnTe * (1.62331664d-2 + lnTe * (-3.36501203d-2 + lnTe * (1.17832978d-2 + lnTe * (-1.65619470d-3 + lnTe * (1.06827520d-4 - 2.63128581d-6 * lnTe)))))))
   k13 = safe_exp(max(k13,-92.d0)) ! Max needed to prevent result from diverging at low temperature
 
-  ! H- + H --> H + H + e-
-  ! I think this reaction was broken in glover so I took the results from
-  ! https://www.aanda.org/articles/aa/pdf/2016/02/aa27262-15.pdf Table A1
+  ! H- + H --> H + H + e- [cm^3 s^-1] (converted from m^3 s^-1 in aa27262-15 Table A1)
   ! Harley added the fudge factor for continuity
-  k14 = 1.357772745525155d0 * 2.5634d-15 * (Te**1.78186d0) ! Note that T must be in eV for this reaction to make sense
+  k14 = 1.357772745525155d0 * 2.5634d-9 * (Te**1.78186d0) ! Note that T must be in eV for this reaction to make sense
   if (T .gt. 1160.d0) then
-     k14 = -3.388464953d1 + lnTe * (1.13944933d0 + lnTe * (-1.4210135d-1 + lnTe * (8.4644554d-3 + lnTe * (-1.4328641d-3 + lnTe * (2.0122503d-4 + lnTe * (8.6639632d-5 + lnTe * (-2.5850097d-5 + lnTe * (2.4555012d-6 - 8.0683825d-8 * lnTe))))))))
+     k14 = -2.006913897d1 + lnTe * (1.13944933d0 + lnTe * (-1.4210135d-1 + lnTe * (8.4644554d-3 + lnTe * (-1.4328641d-3 + lnTe * (2.0122503d-4 + lnTe * (8.6639632d-5 + lnTe * (-2.5850097d-5 + lnTe * (2.4555012d-6 - 8.0683825d-8 * lnTe))))))))
      k14 = safe_exp(k14)
   end if
 
@@ -409,12 +407,18 @@ FUNCTION beta_H2(T, nH, xHI, xH2, xHe, ne, nHI, nH2, nHeI) result(rate)
   real(dp):: k8, k9, k9L, k10, k10L, k11, k11L
   real(dp):: lk8, lk9, lk10, lk11
 
+  ! Collisional H2 dissociation is negligible (< 1e-24 s^-1 even at nH2=1e8) below 1000 K
+  if (T < 1.d3) then
+     rate = 1.d-100
+     return
+  end if
+
   T4 = T / 1d4
 
-  ! Critical number densities.  See eqns 15, 16, and 17
-  ncrH =  10.d0**(3.d0 - 0.416d0*log10(T4) - 0.327d0*log10(T4)*log10(T4))
-  ncrH2 = 10.d0**(4.845d0 - 1.3d0*log10(T4) + 1.62d0*log10(T4)*log10(T4))
-  ncrHe = 10.d0**(5.0792d0*(1.d0 - 1.23d-5*(T - 2000.d0)))
+  ! Critical number densities.  See eqns 15, 16, and 17 of Glover & Abel (2008)
+  ncrH  = max(10.d0**(3.d0 - 0.416d0*log10(T4) - 0.327d0*log10(T4)*log10(T4)), 1.d-10)
+  ncrH2 = max(10.d0**(4.845d0 - 1.3d0*log10(T4) + 1.62d0*log10(T4)*log10(T4)), 1.d-10)
+  ncrHe = max(10.d0**(5.0792d0*(1.d0 - 1.23d-5*(T - 2000.d0))), 1.d-10)
 
   ! 1/ncr.  see eqn 14
   invncr = (xHI/ncrH) + (xH2/ncrH2) + (xHe/ncrHe)
@@ -422,10 +426,6 @@ FUNCTION beta_H2(T, nH, xHI, xH2, xHe, ne, nHI, nH2, nHeI) result(rate)
   ! prefactors for LTE and NLTE collision rates  see eqn 13
   LTEfac = (nH*invncr)/(1.d0 + (nH*invncr))
   NLTEfac = 1.d0/(1.d0 + (nH*invncr))
-  if (ne .gt. nHI) then
-     LTEfac = 1.d0
-     NLTEfac = 0.d0
-  end if
 
   !reaction rates from the appendix:
   !H2 + e- --> H + H + e-

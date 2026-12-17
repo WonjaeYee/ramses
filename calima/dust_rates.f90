@@ -880,6 +880,9 @@ module dust_rates
                 kk2 = ii2
                 do kk = kk1, kk2
                     kk_loc = kk - ii1 + 1
+                    idest = dustbins_props(ii)%idend_coag(kk_loc)
+                    ! Skip no-op intra-bin coagulation (e.g. small+small -> small in 2-bin setups)
+                    if (ii == idest .and. kk == idest) cycle
                     
                     v_stick = cached_v_stick_dust_dust(ii,kk)
                     if (v_stick <= 0d0) cycle
@@ -898,7 +901,6 @@ module dust_rates
                         rate2 = 0.5d0 * rate2
                     end if
 
-                    idest = dustbins_props(ii)%idend_coag(kk_loc)
                     loss_ii = rate2 * rc_coag_fi(ii, kk)
                     loss_kk = rate2 * rc_coag_fk(ii, kk)
 
@@ -1184,7 +1186,7 @@ module dust_rates
 
                 ! 5c. Return destroyed material to the gas phase
                 ! Return destroyed material to the gas phase based on the elemental composition of the dust grain
-                if (chi_frag_dest > 1d-10) then
+                if (chi_frag_dest > 0d0) then
                     rate_dest = rate1 * chi_frag_dest * y_dust(index)
                     do iel = 1, dustbins_props(jj)%nelements
                         dydt_gas(dustbins_props(jj)%el_index(iel),1) = dydt_gas(dustbins_props(jj)%el_index(iel),1) + &
@@ -1284,7 +1286,7 @@ module dust_rates
                         end do
                     end if
 
-                    if (chi_frag_dest > 1d-10) then
+                    if (chi_frag_dest > 0d0) then
                         rate_dest = mass_rate * chi_frag_dest
                         do iel = 1, dustbins_props(ii)%nelements
                             dydt_gas(dustbins_props(ii)%el_index(iel),1) = dydt_gas(dustbins_props(ii)%el_index(iel),1) + &
@@ -1323,7 +1325,7 @@ module dust_rates
                         end do
                     end if
 
-                    if (chi_frag_dest > 1d-10) then
+                    if (chi_frag_dest > 0d0) then
                         rate_dest = mass_rate * chi_frag_dest
                         do iel = 1, dustbins_props(jj)%nelements
                             dydt_gas(dustbins_props(jj)%el_index(iel),1) = dydt_gas(dustbins_props(jj)%el_index(iel),1) + &
@@ -1724,7 +1726,7 @@ module dust_rates
             if (pahbins_props(pp)%is_cluster) cycle
 
             reduced_mass = 5d-1 * pahbins_props(pp)%mpah
-            C_eff = 1d0 / (1d0 + 9.92807181d-7 * (rc_lT)**1.37933821d1)
+            C_eff = 1d0 / (1d0 + 9.92807181d-7 * (max(rc_lT, 0d0))**1.37933821d1)
             dV_thermal = sqrt(8d0 * kB * dust_info%local_Tk / (pi * reduced_mass))
             coll_section = 4d0 * pi * (pahbins_props(pp)%apah_cm)**2d0
             rate1 = coll_section * dV_thermal * C_eff * y_dust(pp) / pahbins_props(pp)%mpah

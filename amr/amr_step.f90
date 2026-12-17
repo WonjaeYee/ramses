@@ -318,9 +318,9 @@ recursive subroutine amr_step(ilevel,icount)
      end if
   end if
 
-  ! to use sink with poisson=.false., comment this line
+  ! to use sink with poisson=.false., keep this fallback (avoids duplicate call when poisson=.true.)
 #if NDIM==3
-  if(sink.and.hydro)call collect_acczone_avg(ilevel)
+  if(.not.poisson.and.sink.and.hydro)call collect_acczone_avg(ilevel)
 #endif
 
 #ifdef RT

@@ -654,7 +654,9 @@ contains
                   (ddt(icell)*dFpdt(idim,igroup,icell)+dFp(idim,igroup)) &
 #ifdef CALIMA
                   /(1d0+ddt(icell)*(phAbs(igroup)+phSc(igroup)            &
-                                    +dustAbs_den(igroup)+dustSc_den(igroup)))
+                                    +merge(dustRp(igroup),                &
+                                           dustAbs_den(igroup)+dustSc_den(igroup), &
+                                           calima_optics .and. rt_isIR .and. igroup == iIR)))
 #else
                   /(1d0+ddt(icell)*(phAbs(igroup)+phSc(igroup)))
 #endif

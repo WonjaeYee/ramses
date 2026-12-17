@@ -42,18 +42,21 @@ module dust_utils
         if (allocated(x)) alloc_bytes_s7 = size(x, kind=8) * storage_size(x) / 8
     end function alloc_bytes_s7
 
-    subroutine cmp_sigma_turb(icell,sigma2,ilevel)
+    subroutine cmp_sigma_turb(icell,sigma2,ilevel,sigma2_strain)
         use amr_commons
         use hydro_commons
         implicit none
         integer::ilevel,icell,ncell
-        real(dp)::d,ul,ur
-        real(dp)::sigma2,sigma2_comp,sigma2_sole
+        real(dp)::d,ul,ur,dv1,dv2
+        real(dp)::sigma2,sigma2_comp,sigma2_sole,sigma2_sym
+        real(dp),intent(out),optional::sigma2_strain
         integer ,dimension(1:nvector)::ind_cell2
         integer ,dimension(1:nvector,0:twondim)::ind_nbor
         real(dp),dimension(1:twondim)::dn
-        integer::idim,jdim,k
+        integer::idim,jdim,k,ipair
         ! the curl terms (direction of the difference, velocity component), in the 3D order
+        ! paired as (3,2)/(2,3), (3,1)/(1,3), (2,1)/(1,2) so symmetric strain S_ij = 0.5*(dv_j/dx_i + dv_i/dx_j)
+        ! is computed alongside the full Frobenius norm ||grad v||_F.
         integer,parameter,dimension(6)::cdir=(/3,2,3,1,2,1/), ccmp=(/2,3,1,3,1,2/)
 
         ! We need to estimate the norm of the gradient of the velocity field in the cell (tensor of 2nd rank)
@@ -76,7 +79,7 @@ module dust_utils
         do k = 1, twondim
             dn(k) = uold(ind_nbor(1,k),1)
         end do
-        sigma2       = 0d0 ; sigma2_comp = 0d0 ; sigma2_sole = 0d0
+        sigma2       = 0d0 ; sigma2_comp = 0d0 ; sigma2_sole = 0d0 ; sigma2_sym = 0d0
         !!!!!!!!!!!!!!!!!!
         ! Divergence terms
         !!!!!!!!!!!!!!!!!!
@@ -85,17 +88,27 @@ module dust_utils
             ur        = (uold(ind_nbor(1,2*idim-1),1+idim) + uold(icell,1+idim))/(dn(2*idim-1)+d)
             sigma2_comp = sigma2_comp + (ur-ul)**2
         end do
-        !!!!!!!!!!!!
-        ! Curl terms
-        !!!!!!!!!!!!
-        do k = 1, 6
+        !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+        ! Off-diagonal (shear/curl) terms
+        !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+        do ipair = 1, 3
+            k = 2*ipair - 1
             idim = cdir(k); jdim = ccmp(k)
             if (idim > ndim .or. jdim > ndim) cycle
-            ul        = (uold(ind_nbor(1,2*idim),1+jdim) + uold(icell,1+jdim))/(dn(2*idim)+d)
-            ur        = (uold(ind_nbor(1,2*idim-1),1+jdim) + uold(icell,1+jdim))/(dn(2*idim-1)+d)
-            sigma2_sole = sigma2_sole + (ur-ul)**2
+            ul  = (uold(ind_nbor(1,2*idim),1+jdim) + uold(icell,1+jdim))/(dn(2*idim)+d)
+            ur  = (uold(ind_nbor(1,2*idim-1),1+jdim) + uold(icell,1+jdim))/(dn(2*idim-1)+d)
+            dv1 = ur - ul
+            k = 2*ipair
+            idim = cdir(k); jdim = ccmp(k)
+            ul  = (uold(ind_nbor(1,2*idim),1+jdim) + uold(icell,1+jdim))/(dn(2*idim)+d)
+            ur  = (uold(ind_nbor(1,2*idim-1),1+jdim) + uold(icell,1+jdim))/(dn(2*idim-1)+d)
+            dv2 = ur - ul
+            sigma2_sole = sigma2_sole + dv1**2 + dv2**2
+            ! Symmetric strain contribution: 2 * S_ij^2 = 0.5 * (dv_j/dx_i + dv_i/dx_j)^2
+            sigma2_sym  = sigma2_sym  + 0.5d0 * (dv1 + dv2)**2
         end do
         sigma2    = sigma2_comp+sigma2_sole
+        if (present(sigma2_strain)) sigma2_strain = sigma2_comp + sigma2_sym
         
     end subroutine cmp_sigma_turb
 

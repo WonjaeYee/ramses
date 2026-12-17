@@ -1050,6 +1050,8 @@ module dust_charging
         rN = ne/st%ane
         rT = T/st%aT
         if (rS > et .or. rS*et < 1d0 .or. rN > et .or. rN*et < 1d0 .or. rT > et .or. rT*et < 1d0) return
+        ! Note: n_Hp / n_Hepp (and st%anion(1)/(3)) may hold effective thermal-speed-weighted
+        ! Z=+1 / Z=+2 ion densities (H+ + sum m-scaled metal+ ions, He++ + sum m-scaled metal++ ions).
         nion = (/n_Hp, n_Hep, n_Hepp/)
         do j = 1, 3
             if (max(nion(j), st%anion(j)) > 1d-6*ne) then
@@ -1558,6 +1560,8 @@ module dust_charging
         gm_next = 1
         cell%ne = ne
         cell%G0 = G0_bg
+        ! Note: n_Hp and n_Hepp may hold effective Z=+1 and Z=+2 densities including metal ions
+        ! scaled by sqrt(m_H/m_k) and sqrt(m_He/m_k), since J(Z, z_ion, tau_ion) depends only on z_ion.
         cell%nion = (/ n_Hp, n_Hep, n_Hepp /)
         cell%zion = (/ 1d0, 1d0, 2d0 /)
         call set_cell_T(cell, T)

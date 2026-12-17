@@ -229,6 +229,7 @@ module rt_parameters
   logical::rtz_include_charge_exchange=.true.
   logical::rtz_include_dust_recombination=.true.
   logical::rtz_include_HM12_UVB=.true.
+  logical::rtz_optically_thick_lines=.false.   ! LVG escape probability for fine-structure & CO line cooling
   logical::isH2_rtz=.false.
   integer,dimension(1:NGROUPS)::isLW=0
   logical::isCO_rtz=.false.

@@ -30,7 +30,7 @@ module cool_queue_m
   integer::cq_nrec                                ! reals per record
   integer::cq_nion,cq_nel                         ! tracked ion slots (with H2) and elements
   integer,allocatable,dimension(:)::cq_ion_ii,cq_ion_jj,cq_el_ii
-  integer::o_T2,o_ion,o_el,o_CO,o_Np,o_Fp,o_pg,o_dNp,o_dFp,o_dx,o_sig,o_dust,o_pah,o_hwd,o_wd,o_fion
+  integer::o_T2,o_ion,o_el,o_CO,o_Np,o_Fp,o_pg,o_dNp,o_dFp,o_dx,o_sig,o_strain,o_dust,o_pah,o_hwd,o_wd,o_fion
   integer::o_stat,o_cost,o_rank
   integer::cq_nhome                               ! T2, nH, ekk, err, emag, T2min, Zsolar, the rt_vc boosts
   real(kind=8),pointer,contiguous,dimension(:,:)::cq_rec=>null()   ! (cq_nrec, cell): this rank's records
@@ -95,6 +95,7 @@ contains
     o_dFp=n+1;  if(rt_smooth)n=n+ndim*nGroups
     o_dx=n+1;   n=n+1
     o_sig=n+1;  n=n+1
+    o_strain=n+1; n=n+1
     o_dust=n+1; n=n+cq_ndust
     o_pah=n+1;  n=n+cq_npah
     o_hwd=n+1;  n=n+1
@@ -363,7 +364,7 @@ contains
     real(dp),dimension(1:ndim,1:nGroups,1:nvector)::Fp,dFpdt
     real(dp),dimension(1:ndim,1:nvector)::p_gas
 #ifdef CALIMA
-    real(dp),dimension(1:nvector)::sigma
+    real(dp),dimension(1:nvector)::sigma,sigma_strain
     real(dp),dimension(1:nvector,1:ndust)::rho_dust
     real(dp),dimension(1:nvector,1:npah)::rho_pah
 #endif
@@ -396,6 +397,7 @@ contains
     dx_SS_H2(1)=r(o_dx)
 #ifdef CALIMA
     sigma(1)=r(o_sig)
+    sigma_strain(1)=r(o_strain)
     rho_dust(1,:)=r(o_dust:o_dust+ndust-1)
     rho_pah(1,:)=r(o_pah:o_pah+npah-1)
     if(r(o_hwd)>0d0)then
@@ -411,7 +413,7 @@ contains
                           ,p_gas, dNpdt, dFpdt, cq_ilevel, cq_dtcool, 1    &
                           ,dx_SS_H2, err_idx &
 #ifdef CALIMA
-                          ,sigma=sigma, rho_dust=rho_dust, rho_pah=rho_pah &
+                          ,sigma=sigma, sigma_strain=sigma_strain, rho_dust=rho_dust, rho_pah=rho_pah &
 #endif
                           )
     r(o_cost)=wallclock()-t0
@@ -550,8 +552,8 @@ subroutine cooling_fine(ilevel)
   real(kind=8)::wallclock,t_ph
 #ifdef CALIMA
   integer::ivar
-  real(dp)::sigma2
-  real(dp),allocatable,dimension(:,:)::sigma_turb
+  real(dp)::sigma2,sigma2_strain
+  real(dp),allocatable,dimension(:,:)::sigma_turb,sigma_strain_grid
 #endif
 #if NVARNOADVECT>0
   real(kind=8)::t0,dt_cell
@@ -573,6 +575,9 @@ subroutine cooling_fine(ilevel)
   ! substep's cooling), so refresh their density and momenta first; otherwise sigma
   ! depends on the cell order and the domain decomposition.
   allocate(sigma_turb(1:twotondim,1:ncache))
+  allocate(sigma_strain_grid(1:twotondim,1:ncache))
+  sigma_turb = 0d0
+  sigma_strain_grid = 0d0
   if(comp_sigma_turb)then
      do ivar=1,ndim+1
         call make_virtual_fine_dp(uold(1,ivar),ilevel)
@@ -584,8 +589,9 @@ subroutine cooling_fine(ilevel)
 #ifdef RTZ_ONE_CELL_TEST
            icell=1   ! coolfine1 reads the first row for every cell
 #endif
-           call cmp_sigma_turb(icell,sigma2,ilevel)
+           call cmp_sigma_turb(icell,sigma2,ilevel,sigma2_strain)
            sigma_turb(ind,igrid)=sqrt(sigma2)   ! code velocity units
+           sigma_strain_grid(ind,igrid)=sqrt(sigma2_strain)   ! code velocity units
         end do
      end do
   end if
@@ -615,7 +621,7 @@ subroutine cooling_fine(ilevel)
            ind_grid(i)=active(ilevel)%igrid(igrid+i-1)
         end do
 #ifdef CALIMA
-        call coolfine1(ind_grid,ngrid,ilevel,CF_PRE,sigma_turb(1,igrid))
+        call coolfine1(ind_grid,ngrid,ilevel,CF_PRE,sigma_turb(1,igrid),sigma_strain_grid(1,igrid))
 #else
         call coolfine1(ind_grid,ngrid,ilevel,CF_PRE)
 #endif
@@ -644,14 +650,14 @@ subroutine cooling_fine(ilevel)
            ind_grid(i)=active(ilevel)%igrid(igrid+i-1)
         end do
 #ifdef CALIMA
-        call coolfine1(ind_grid,ngrid,ilevel,CF_POST,sigma_turb(1,igrid))
+        call coolfine1(ind_grid,ngrid,ilevel,CF_POST,sigma_turb(1,igrid),sigma_strain_grid(1,igrid))
 #else
         call coolfine1(ind_grid,ngrid,ilevel,CF_POST)
 #endif
      end do
      cq_st(6)=cq_st(6)+wallclock()-t_ph
 #ifdef CALIMA
-     deallocate(sigma_turb)
+     deallocate(sigma_turb,sigma_strain_grid)
 #endif
 #if defined(RT) && defined(RTZ)
      rtg_consts_level = -1
@@ -676,7 +682,7 @@ subroutine cooling_fine(ilevel)
      if(cost_measured>0d0)t0=wall_seconds()
 #endif
 #ifdef CALIMA
-     call coolfine1(ind_grid,ngrid,ilevel,CF_LEGACY,sigma_turb(1,igrid))
+     call coolfine1(ind_grid,ngrid,ilevel,CF_LEGACY,sigma_turb(1,igrid),sigma_strain_grid(1,igrid))
 #else
      call coolfine1(ind_grid,ngrid,ilevel,CF_LEGACY)
 #endif
@@ -708,7 +714,7 @@ subroutine cooling_fine(ilevel)
 #endif
   end do
 #ifdef CALIMA
-  deallocate(sigma_turb)
+  deallocate(sigma_turb,sigma_strain_grid)
 #endif
 
 #ifndef RTZ
@@ -752,7 +758,7 @@ end subroutine cooling_fine
 !###########################################################
 !###########################################################
 #ifdef CALIMA
-subroutine coolfine1(ind_grid,ngrid,ilevel,iphase,sigma_grid)
+subroutine coolfine1(ind_grid,ngrid,ilevel,iphase,sigma_grid,sigma_strain_grid)
 #else
 subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
 #endif
@@ -800,7 +806,7 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
   integer::ilevel,ngrid,iphase
   integer,dimension(1:nvector)::ind_grid
 #ifdef CALIMA
-  real(dp),dimension(1:twotondim,1:ngrid)::sigma_grid   ! from cooling_fine, if comp_sigma_turb
+  real(dp),dimension(1:twotondim,1:ngrid)::sigma_grid,sigma_strain_grid   ! from cooling_fine, if comp_sigma_turb
 #endif
   !-------------------------------------------------------------------
   !-------------------------------------------------------------------
@@ -851,7 +857,7 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
   integer:: n
 #endif
 #ifdef CALIMA
-  real(dp),dimension(1:nvector) :: sigma
+  real(dp),dimension(1:nvector) :: sigma,sigma_strain
   real(dp),dimension(1:nvector,1:ndust) :: rho_dust
   real(dp),dimension(1:nvector,1:npah) :: rho_pah
   integer :: jbin, ileaf
@@ -1337,12 +1343,14 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
       ! The local velocity dispersion sigma in cm/s, computed in cooling_fine for all the
       ! leaf cells before any of them is cooled (in the order of the leaf gather above)
       sigma(1:nvector) = 0.0d0
+      sigma_strain(1:nvector) = 0.0d0
       if (comp_sigma_turb) then
          ileaf = 0
          do i=1,ngrid
             if(son(ind_cell(i))==0)then
                ileaf = ileaf + 1
                sigma(ileaf) = sigma_grid(ind,i) * scale_v   ! sigma_grid is in code velocity units
+               sigma_strain(ileaf) = sigma_strain_grid(ind,i) * scale_v   ! symmetric strain ||S||_F * dx [cm/s]
             end if
          end do
       endif
@@ -1599,6 +1607,7 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
                  cq_rec(o_dx,n)=dx_SS_H2(i)
 #ifdef CALIMA
                  cq_rec(o_sig,n)=sigma(i)
+                 cq_rec(o_strain,n)=sigma_strain(i)
                  cq_rec(o_dust:o_dust+ndust-1,n)=rho_dust(i,:)
                  cq_rec(o_pah:o_pah+npah-1,n)=rho_pah(i,:)
                  cq_rec(o_hwd,n)=0d0
@@ -1671,6 +1680,7 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
                                  ,dx_SS_H2, err_idx &
 #ifdef CALIMA
                                  ,sigma=sigma &
+                                 ,sigma_strain=sigma_strain &
                                  ,rho_dust=rho_dust &
                                  ,rho_pah=rho_pah &
 #endif
@@ -1773,18 +1783,17 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
            uold(ind_leaf(i),neul) = uold(ind_leaf(i),neul)           &
                                   - ekk(i) + ekk_new(i)
         end do
-        do i=1,nleaf
-           ekk(i)=ekk_new(i)
-        end do
-
 #if NGROUPS>0
-        if(rt_vc) then ! Photon work: subtract from the IR ONLY radiation
+        if(rt_vc) then ! Photon work: subtract from the IR ONLY radiation (before overwriting ekk)
            do i=1,nleaf
               Np(iIR,i) = Np(iIR,i) + (ekk(i) - ekk_new(i))              &
-                   /scale_d/scale_v**2 / group_egy(iIR) / eV2erg
+                   * scale_d * scale_v**2 / group_egy(iIR) / eV2erg
            end do
         endif
 #endif
+        do i=1,nleaf
+           ekk(i)=ekk_new(i)
+        end do
         ! End energy update ==============================================
      endif ! if(.not. static)
 #endif

@@ -757,6 +757,8 @@ module dust_optics
             do kk = 1, k
                 wav_tmp(kk) = exp(dustbins_props(i)%cs_abs_tab%tab1d(kk,1) * ln10) * 1.0d-8 ! cm
                 cabs_tmp(kk) = exp(dustbins_props(i)%cs_abs_tab%tab1d(kk,2) * ln10)
+                ! cs_ext_tab stores crp = C_abs + (1 - g) * C_sca (transport extinction)
+                cext_tmp(kk) = exp(dustbins_props(i)%cs_ext_tab%tab1d(kk,2) * ln10)
             end do
 
             ! 2.a Allocate and initialize Rosseland mean table
@@ -812,8 +814,9 @@ module dust_optics
                 dustbins_props(i)%Rosseland_tab%tab1d(j,1) = log10(T_val)
                 dustbins_props(i)%Planck_tab%tab1d(j,1) = log10(T_val)
 
-                ! Compute and store Rosseland means
-                call rosseland_mean(wav_tmp, cabs_tmp, &
+                ! Compute and store Rosseland mean of transport extinction crp = C_abs + (1-g)*C_sca
+                ! (Note: summing per-bin Rosseland means <= Rosseland mean of the sum when spectral shapes differ.)
+                call rosseland_mean(wav_tmp, cext_tmp, &
                                     T_val, dustbins_props(i)%Rosseland_tab%tab1d(j,2))
 
                 ! Compute and store Planck means
@@ -2419,7 +2422,7 @@ module dust_radiation
         integer :: i,j
         real(dp) :: P_abs, Tmin, T0, H_coll_at_Tgas, T0_lin, dHdT, Pd, flux_bh80
         real(dp) :: dPd_fin            ! d P_emit / d T_dust at the root, from solve_Tdust_fast
-        real(dp) :: u0                 ! log10 T0 of the start (tdust_radeq_u)
+        real(dp) :: u0, P_rad_net      ! log10 T0 of the start (tdust_radeq_u); net non-collisional power
         logical :: have_dP, h0_known
         logical :: rt_field
         type(CollHeatPre) :: pre      ! the collisional heating of bin j at Tgas, at any T_dust
@@ -2443,8 +2446,9 @@ module dust_radiation
                     P_abs = P_abs + Erad(i) * cs_abs(j,i) ! [erg/s]
                 end do
             endif
-            ! --- Initial guess: radiative equilibrium ---
-            call tdust_radeq_u(j, P_abs, Tmin, T0, u0)
+            ! --- Initial guess: radiative + charge-exchange (recomb - PE) equilibrium ---
+            P_rad_net = max(P_abs + recomb_heat(j) - pe_heat(j), 0d0)
+            call tdust_radeq_u(j, P_rad_net, Tmin, T0, u0)
             ! --- Check collisional heating at Tgas ---
             ! If collisional heating dominates radiation, start closer to Tgas
             if (dust_coll_cooling) then
@@ -2452,18 +2456,16 @@ module dust_radiation
                 H_coll_at_Tgas = coll_heating_eval_at(pre,T0,at0)
                 coll_heat(j) = H_coll_at_Tgas
                 h0_known = .true.                ! H_coll at T0, unless the start moves
-                if (H_coll_at_Tgas > P_abs) then
+                if (H_coll_at_Tgas > P_rad_net) then
                     h0_known = .false.
                     ! Collisional heating dominates the initial guess
                     call tdust_radeq_u(j, H_coll_at_Tgas, Tmin, T0, u0)
                     ! H_coll at the new start (solve_Tdust_fast's H0), and its T_d factors for lin_state
                     H_coll_at_Tgas = coll_heating_eval_at(pre,T0,at0)
                     h0_known = .true.
-                else if (abs(H_coll_at_Tgas) < 1d-4 * P_abs) then
-                    ! Radiative heating is much larger than collisional.
-                    ! At pure radiative equilibrium P_emit = P_abs; evaluate the
-                    ! emission at the equilibrium temperature from the tabulated
-                    ! Planck power so P_rad is consistent with T_dust.
+                else if (P_rad_net > 0d0 .and. abs(H_coll_at_Tgas) < 1d-4 * P_rad_net) then
+                    ! Non-collisional heating (P_abs + recomb_heat - pe_heat) dominates H_coll.
+                    ! Evaluate emission at T0 consistent with P_rad_net so energy is conserved.
                     T_dust(j) = max(T0, Tmin)
                     call dust_emission_log(j, u0, T_dust(j), P_rad(j))
                     if (present(lin)) then

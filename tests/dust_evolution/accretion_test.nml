@@ -105,7 +105,7 @@ test_ne=1.0d-4
 test_mu=1.4d0
 test_nsteps=1000
 test_dt=1.0d4
-dust_solver_type=2
+dust_solver_type=4
 
 dust_accretion=.true. ! Allow gas-phase accretion
 accretion_model='LeBourlot2012'
