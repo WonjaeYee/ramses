@@ -178,6 +178,7 @@ SUBROUTINE read_rt_params(nml_ok)
 !-------------------------------------------------------------------------
   namelist/rt_params/rt_star, rt_esc_frac, rt_flux_scheme, rt_smooth     &
        & ,rt_second_order, rt_slope_type, rt_time_trace, rt_divf_gate    &
+       & ,rt_is_vacuum_bound &
        & ,rt_is_outflow_bound, rt_TConst, rt_courant_factor              &
        & ,rt_c_fraction, rt_nsubcycle, rt_otsa, sedprops_update          &
        & ,rt_c_ramp_nstep, rt_c_ramp_start                               &
@@ -239,6 +240,9 @@ SUBROUTINE read_rt_params(nml_ok)
   rewind(1)
   read(1,NML=rt_params,END=101)
  101 continue                                   ! No harm if no rt namelist
+
+  ! it might be good to check rt_is_vacuum_bound and other parameters
+  ! e.g., periodic boundary but rt_is_vacuum_bound is set -> warning
 
 #ifdef RTZ
   if (trim(rtz_ode_solver) /= 'legacy' .and. trim(rtz_ode_solver) /= 'ros2_core') then

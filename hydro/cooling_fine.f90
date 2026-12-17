@@ -1754,7 +1754,7 @@ subroutine coolfine1(ind_grid,ngrid,ilevel,iphase)
 #endif
 
 #ifdef RT
-     if(.not. static) then
+     if(.not. (static .or. static_gas)) then
         ! Update gas momentum and kinetic energy:
         do i=1,nleaf
            uold(ind_leaf(i),2:ndim+1) = p_gas(:,i) /scale_d /scale_v   ! the ndim momenta (MHD always has 3)

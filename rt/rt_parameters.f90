@@ -68,6 +68,10 @@ module rt_parameters
   real(dp)::rt_divf_gate=0.25d0        ! div(f)/(ndim-1) threshold for 1st-order near srcs !
   integer(kind=8)::rt_nfloor_hits=0    ! Diagnostic count of Np < smallNp floor hits     !
   integer(kind=8)::rt_nrescale_hits=0  ! Diagnostic count of |F| > c*Np rescales         !
+  
+  logical::rt_is_vacuum_bound=.false.
+  !! if true, boundary ghost cells are treated as vacuum to prevent any artificial inward flux
+
   logical::rt_is_outflow_bound=.false. ! Make all boundaries=outflow for RT              !
   real(dp)::rt_courant_factor=0.8d0    ! Courant factor for RT timesteps                 !
   logical::rt_refine=.false.           ! Refine on RT-related conditions?                !

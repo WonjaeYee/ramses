@@ -4,6 +4,7 @@
 !################################################################
 subroutine rt_make_boundary_hydro(ilevel)
   use amr_commons
+  use rt_parameters, only: smallNp, rt_is_vacuum_bound
   use rt_hydro_commons
   implicit none
   integer::ilevel
@@ -108,6 +109,19 @@ subroutine rt_make_boundary_hydro(ilevel)
                  do i=1,ngrid
                     rtuold(ind_cell(i),ivar)=uu(i,ivar)*switch
                  end do
+
+                 ! set vacuum when the boundary is outflow
+                 if (rt_is_vacuum_bound .and. boundary_type(ibound)/10==1) then
+                    if (rtType==0) then
+                       do i=1,ngrid
+                          rtuold(ind_cell(i),ivar) = smallNp
+                       end do
+                    else
+                       do i=n,ngrid
+                          rtuold(ind_cell(i),ivar) = 0d0
+                       end do
+                    end if
+                 end if
               end do
 
               ! Imposed boundary conditions
