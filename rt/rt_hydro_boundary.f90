@@ -117,7 +117,7 @@ subroutine rt_make_boundary_hydro(ilevel)
                           rtuold(ind_cell(i),ivar) = smallNp
                        end do
                     else
-                       do i=n,ngrid
+                       do i=1,ngrid
                           rtuold(ind_cell(i),ivar) = 0d0
                        end do
                     end if
